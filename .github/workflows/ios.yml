@@ -25,12 +25,13 @@ jobs:
       - name: Extract iOS project
         run: |
           set -euo pipefail
-          ZIP="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)"
+          ZIP="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name 'YTD_Studio*.zip' -print -quit)"
           if [ -z "$ZIP" ]; then
-            echo "ERROR: Source ZIP not found in repository root"
+            echo "ERROR: No YTD_Studio*.zip source archive found in repository root"
             ls -la "$GITHUB_WORKSPACE"
             exit 1
           fi
+          echo "Using source archive: $(basename "$ZIP")"
           mkdir -p "$RUNNER_TEMP/ytd-source"
           unzip -oq "$ZIP" -d "$RUNNER_TEMP/ytd-source"
           PROJECT="$(find "$RUNNER_TEMP/ytd-source" -type d -name 'YTDPocketViewer.xcodeproj' -print -quit)"
