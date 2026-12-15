@@ -53,6 +53,26 @@ jobs:
             exit 1
           fi
 
+      - name: Inspect source around compiler errors
+        run: |
+          set -euo pipefail
+          for spec in \
+            "ImportedFileWorkspaceView.swift:270:315" \
+            "GenericAssetInspectorView.swift:1:55" \
+            "TextureDDSDecoder.swift:125:160"; do
+            file="${spec%%:*}"
+            rest="${spec#*:}"
+            start="${rest%%:*}"
+            end="${rest##*:}"
+            path="$PROJECT_DIR/YTDPocketViewer/$file"
+            echo "===== $file lines $start-$end ====="
+            if [ -f "$path" ]; then
+              nl -ba "$path" | sed -n "${start},${end}p"
+            else
+              echo "MISSING: $path"
+            fi
+          done
+
       - name: Inspect available Xcode schemes
         run: |
           set -euo pipefail
