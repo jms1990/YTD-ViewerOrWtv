@@ -198,7 +198,7 @@ jobs:
                               .foregroundStyle(.white.opacity(0.45))
                           Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 340)
                               .frame(maxWidth: .infinity).padding(12)
-                              .background(checkerboard, in: RoundedRectangle(cornerRadius: 12))
+                              .background { checkerboard.clipShape(RoundedRectangle(cornerRadius: 12)) }
                       }
                   }
                   if let textPreview {
