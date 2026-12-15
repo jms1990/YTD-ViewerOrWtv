@@ -59,6 +59,23 @@ jobs:
           import re, sys
           root = Path(sys.argv[1])
 
+          # Make DDS channel scaling explicit; Swift otherwise times out type-checking this expression.
+          dds = root / "TextureDDSDecoder.swift"
+          source = dds.read_text()
+          old = "        return UInt8(min(255, (((raw & mask) >> shift) * 255 + maxValue/2) / max(1,maxValue)))"
+          new = """        let scaled = UInt64((raw & mask) >> shift)
+                  let maximum = UInt64(maxValue)
+                  let numerator = scaled * 255 + maximum / 2
+                  let denominator = max(UInt64(1), maximum)
+                  let normalized = numerator / denominator
+                  return UInt8(min(UInt64(255), normalized))"""
+          if old in source:
+              source = source.replace(old, new, 1)
+              dds.write_text(source)
+              print("Replaced complex DDS channel expression with explicit UInt64 steps")
+          elif "let normalized = numerator / denominator" not in source:
+              raise SystemExit("Could not locate DDS channel expression for compiler fix")
+
           # The RPF archive item initializer does not accept an rpfIndex parameter.
           imported = root / "ImportedFileWorkspaceView.swift"
           source = imported.read_text()
