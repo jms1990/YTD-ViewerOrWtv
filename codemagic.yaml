@@ -1,4 +1,3 @@
-
 workflows:
   ytd-studio-ios:
     name: YTD Studio iOS IPA
@@ -9,39 +8,70 @@ workflows:
       xcode: latest
 
     scripts:
-      - name: Extract iOS project
+      - name: Locate and extract the iOS project
         script: |
-          set -e
-          ZIP=$(find . -maxdepth 1 -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' | head -n 1)
-          test -n "$ZIP"
-             mkdir -p /tmp/ytdstudio
-             unzip -o "$CM_PROJECT_PATH/YTD_STUDIO_iOS_Milestone_6_Build_Hardened.zip" - d /tmpytdstudio
+          set -euo pipefail
+          REPO_DIR="$PWD"
+          ZIP="$(find "$REPO_DIR" -maxdepth 1 -type f -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)"
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: Milestone 6 source ZIP was not found in $REPO_DIR"
+            ls -la "$REPO_DIR"
+            exit 1
+          fi
+          EXTRACT_DIR="$REPO_DIR/build-source"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -oq "$ZIP" -d "$EXTRACT_DIR"
+          PROJECT="$(find "$EXTRACT_DIR" -type d -name 'YTDPocketViewer.xcodeproj' -print -quit)"
+          if [ -z "$PROJECT" ]; then
+            echo "ERROR: YTDPocketViewer.xcodeproj was not found after extraction"
+            find "$EXTRACT_DIR" -maxdepth 5 -print
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PROJECT")"
+          echo "Project directory: $PROJECT_DIR"
+          echo "$PROJECT_DIR" > "$REPO_DIR/.ytd_project_dir"
 
-      - name: Build YTD Studio
+      - name: Verify Xcode project and scheme
         script: |
-          set -e
-          PROJECT=$(find "$CM_BUILD_DIR/source" -name 'YTDPocketViewer.xcodeproj' -type d | head -n 1)
-          test -n "$PROJECT"
-          cd "$(dirname "$PROJECT")"
+          set -euo pipefail
+          PROJECT_DIR="$(cat "$PWD/.ytd_project_dir")"
+          cd "$PROJECT_DIR"
+          xcodebuild -list -project YTDPocketViewer.xcodeproj
+
+      - name: Build unsigned iOS app
+        script: |
+          set -euo pipefail
+          PROJECT_DIR="$(cat "$PWD/.ytd_project_dir")"
+          DERIVED="$PWD/build-derived"
+          cd "$PROJECT_DIR"
           xcodebuild \
             -project YTDPocketViewer.xcodeproj \
             -scheme YTDPocketViewer \
             -configuration Release \
             -sdk iphoneos \
-            -derivedDataPath "$CM_BUILD_DIR/build" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED" \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
             build
 
-      - name: Package IPA
+      - name: Package and verify IPA
         script: |
-          set -e
-          APP="$CM_BUILD_DIR/build/Build/Products/Release-iphoneos/YTDPocketViewer.app"
-          test -d "$APP"
-          mkdir -p "$CM_BUILD_DIR/package/Payload"
-          cp -R "$APP" "$CM_BUILD_DIR/package/Payload/YTDStudio.app"
-          cd "$CM_BUILD_DIR/package"
-          zip -qry "$CM_BUILD_DIR/YTDStudio.ipa" Payload
+          set -euo pipefail
+          APP="$(find "$PWD/build-derived/Build/Products" -type d -name 'YTDPocketViewer.app' -print -quit)"
+          if [ -z "$APP" ]; then
+            echo "ERROR: Built YTDPocketViewer.app was not found"
+            find "$PWD/build-derived/Build/Products" -maxdepth 4 -print
+            exit 1
+          fi
+          PACKAGE="$PWD/ipa-package"
+          mkdir -p "$PACKAGE/Payload"
+          ditto "$APP" "$PACKAGE/Payload/YTDStudio.app"
+          cd "$PACKAGE"
+          /usr/bin/zip -qry "$PWD/../YTDStudio.ipa" Payload
+          /usr/bin/unzip -t "$PWD/../YTDStudio.ipa"
+          test -s "$PWD/../YTDStudio.ipa"
 
     artifacts:
       - YTDStudio.ipa
-      - /tmp/xcodebuild_logs/*.log
