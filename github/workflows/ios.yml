@@ -1,0 +1,71 @@
+
+name: Build YTD Studio IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract Milestone 6 project
+        run: |
+          set -euo pipefail
+          ZIP=$(find . -maxdepth 1 -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)
+          test -n "$ZIP"
+          mkdir -p "$RUNNER_TEMP/ytd-source"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/ytd-source"
+          PROJECT_DIR=$(find "$RUNNER_TEMP/ytd-source" -name 'YTDPocketViewer.xcodeproj' -type d -print -quit)
+          test -n "$PROJECT_DIR"
+          echo "PROJECT_DIR=$(dirname "$PROJECT_DIR")" >> "$GITHUB_ENV"
+
+      - name: Check Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep iOS
+
+      - name: Build iOS app
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          xcodebuild \
+            -project YTDPocketViewer.xcodeproj \
+            -scheme YTDPocketViewer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/YTDStudioBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/YTDStudioBuild/Build/Products/Release-iphoneos/YTDPocketViewer.app"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          ditto "$APP" "$RUNNER_TEMP/package/Payload/YTDStudio.app"
+          cd "$RUNNER_TEMP/package"
+          zip -qry "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" Payload
+          unzip -t "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTDStudio-LiveContainer-IPA
+          path: YTDStudio-LiveContainer.ipa
+          if-no-files-found: error
+          compression-level: 0
