@@ -1,4 +1,3 @@
-
 name: Build YTD Studio IPA
 
 on:
@@ -11,26 +10,48 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: macos-15
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Extract project
+      - name: Verify Xcode
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep iOS
+
+      - name: Extract iOS project
         run: |
           set -euo pipefail
-          ZIP=$(find . -maxdepth 1 -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)
-          test -n "$ZIP"
+          ZIP="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)"
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: Source ZIP not found in repository root"
+            ls -la "$GITHUB_WORKSPACE"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/ytd-source"
-          unzip -q "$ZIP" -d "$RUNNER_TEMP/ytd-source"
-          PROJECT=$(find "$RUNNER_TEMP/ytd-source" -name 'YTDPocketViewer.xcodeproj' -type d -print -quit)
-          test -n "$PROJECT"
-          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> "$GITHUB_ENV"
+          unzip -oq "$ZIP" -d "$RUNNER_TEMP/ytd-source"
+          PROJECT="$(find "$RUNNER_TEMP/ytd-source" -type d -name 'YTDPocketViewer.xcodeproj' -print -quit)"
+          if [ -z "$PROJECT" ]; then
+            echo "ERROR: YTDPocketViewer.xcodeproj not found in source ZIP"
+            find "$RUNNER_TEMP/ytd-source" -maxdepth 6 -print
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PROJECT")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found project at $PROJECT_DIR"
 
-      - name: Build app
+      - name: Inspect available Xcode schemes
         run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          xcodebuild -list -project YTDPocketViewer.xcodeproj
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
           xcodebuild \
             -project YTDPocketViewer.xcodeproj \
@@ -40,21 +61,31 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/YTDStudioBuild" \
             CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
             build
 
-      - name: Package IPA
+      - name: Package and verify IPA
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/YTDStudioBuild/Build/Products/Release-iphoneos/YTDPocketViewer.app"
-          test -d "$APP"
+          if [ ! -d "$APP" ]; then
+            echo "ERROR: Built app bundle not found at $APP"
+            find "$RUNNER_TEMP/YTDStudioBuild/Build/Products" -maxdepth 5 -print
+            exit 1
+          fi
+          test -f "$APP/Info.plist"
           mkdir -p "$RUNNER_TEMP/package/Payload"
           ditto "$APP" "$RUNNER_TEMP/package/Payload/YTDStudio.app"
           cd "$RUNNER_TEMP/package"
-          zip -qry "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" Payload
-          unzip -t "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" Payload
+          /usr/bin/unzip -t "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
+          test -s "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
 
-      - name: Upload IPA
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: YTDStudio-LiveContainer-IPA
           path: YTDStudio-LiveContainer.ipa
+          if-no-files-found: error
+          compression-level: 0
