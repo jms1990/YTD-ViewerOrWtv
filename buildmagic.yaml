@@ -8,7 +8,7 @@ workflows:
         script: |
           set -euo pipefail
           ROOT="$PWD"
-          SOURCE_ZIP="$(find "$ROOT" -maxdepth 1 -type f -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)"
+          SOURCE_ZIP="$(find "$ROOT" -maxdepth 1 -type f -name 'YTD_Studio*.zip' -print -quit)"
           if [ -z "$SOURCE_ZIP" ]; then
             echo "ERROR: Source ZIP not found at repository root."
             ls -la "$ROOT"
