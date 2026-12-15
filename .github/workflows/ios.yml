@@ -53,12 +53,37 @@ jobs:
             exit 1
           fi
 
+          # Apply narrow Swift compiler fixes to the source archive before building.
+          python3 - "$PROJECT_DIR/YTDPocketViewer" <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+
+          imported = root / "ImportedFileWorkspaceView.swift"
+          s = imported.read_text()
+          s = s.replace(", encrypted: item.encrypted, rpfIndex: item.index)",
+                        ", encrypted: item.encrypted)")
+          imported.write_text(s)
+
+          dds = root / "TextureDDSDecoder.swift"
+          s = dds.read_text()
+          old = "        return UInt8(min(255, (((raw & mask) >> shift) * 255 + maxValue/2) / max(1,maxValue)))"
+          new = """        let masked = (raw & mask) >> shift
+                  let denominator = max(UInt32(1), maxValue)
+                  let scaled = (masked * 255 + denominator / 2) / denominator
+                  let clamped = min(UInt32(255), scaled)
+                  return UInt8(clamped)"""
+          if old in s:
+              s = s.replace(old, new)
+          dds.write_text(s)
+          PY
+
       - name: Inspect source around compiler errors
         run: |
           set -euo pipefail
           for spec in \
             "ImportedFileWorkspaceView.swift:270:315" \
-            "GenericAssetInspectorView.swift:1:55" \
+            "GenericAssetInspectorView.swift:1:260" \
             "TextureDDSDecoder.swift:125:160"; do
             file="${spec%%:*}"
             rest="${spec#*:}"
