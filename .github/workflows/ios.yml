@@ -44,6 +44,15 @@ jobs:
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Found project at $PROJECT_DIR"
 
+          # Fix the SceneKit / Model I/O bridge used by the 3D asset preview.
+          MODEL_FILE="$PROJECT_DIR/YTDPocketViewer/ModelWorkshopView.swift"
+          if [ -f "$MODEL_FILE" ]; then
+            python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); s=p.read_text(); s=s if "import SceneKit.ModelIO" in s else s.replace("import SceneKit\\n", "import SceneKit\\nimport SceneKit.ModelIO\\n", 1); p.write_text(s)' "$MODEL_FILE"
+          else
+            echo "ERROR: ModelWorkshopView.swift not found at $MODEL_FILE"
+            exit 1
+          fi
+
       - name: Inspect available Xcode schemes
         run: |
           set -euo pipefail
