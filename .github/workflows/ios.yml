@@ -47,7 +47,7 @@ jobs:
           # Fix the SceneKit / Model I/O bridge used by the 3D asset preview.
           MODEL_FILE="$PROJECT_DIR/YTDPocketViewer/ModelWorkshopView.swift"
           if [ -f "$MODEL_FILE" ]; then
-            python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); s=p.read_text(); s=s if "import SceneKit.ModelIO" in s else s.replace("import SceneKit\\n", "import SceneKit\\nimport SceneKit.ModelIO\\n", 1); p.write_text(s)' "$MODEL_FILE"
+            python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); s=p.read_text(); s=s if "import SceneKit.ModelIO" in s else s.replace("import SceneKit"+chr(10), "import SceneKit"+chr(10)+"import SceneKit.ModelIO"+chr(10), 1); p.write_text(s)' "$MODEL_FILE"
           else
             echo "ERROR: ModelWorkshopView.swift not found at $MODEL_FILE"
             exit 1
