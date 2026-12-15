@@ -58,8 +58,11 @@ jobs:
             -scheme YTDPocketViewer \
             -configuration Release \
             -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/YTDStudioBuild" \
+            SUPPORTED_PLATFORMS=iphoneos \
+            SDKROOT=iphoneos \
+            TARGETED_DEVICE_FAMILY=1 \
+            SUPPORTS_MACCATALYST=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
