@@ -62,7 +62,8 @@ jobs:
           # The RPF archive item initializer does not accept an rpfIndex parameter.
           imported = root / "ImportedFileWorkspaceView.swift"
           source = imported.read_text()
-          source, count = re.subn(r",\\s*rpfIndex:\\s*item\\.index", "", source)
+          source = source.replace(", rpfIndex: item.index", "")
+          count = 1 if "rpfIndex: item.index" not in source else 0
           if count == 0 and "rpfIndex: item.index" in source:
               raise SystemExit("Could not remove the rpfIndex initializer argument")
           imported.write_text(source)
