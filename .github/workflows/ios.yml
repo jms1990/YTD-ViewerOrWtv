@@ -40,9 +40,34 @@ jobs:
             find "$RUNNER_TEMP/ytd-source" -maxdepth 6 -print
             exit 1
           fi
-          PROJECT_DIR="$(dirname "$PROJECT")"
+          SOURCE_ROOT="$(dirname "$PROJECT")"
+
+          # The archive's folder label is stale (_8), but the source must contain
+          # the Milestone 17 implementation before we allow an IPA build.
+          for required in \
+            "MILESTONE_17_MOD_SLIMMER.md" \
+            "Tests/test_milestone17_mod_slimmer.py" \
+            "YTDPocketViewer/ModSlimmerView.swift"; do
+            if [ ! -f "$SOURCE_ROOT/$required" ]; then
+              echo "ERROR: Expected Milestone 17 source file is missing: $required"
+              echo "Archive root: $SOURCE_ROOT"
+              find "$RUNNER_TEMP/ytd-source" -maxdepth 3 -type f | sort | head -200
+              exit 1
+            fi
+          done
+
+          ROOT_NAME="$(basename "$SOURCE_ROOT")"
+          if [ "$ROOT_NAME" = "YTDStudio_iOS_Milestone_8" ]; then
+            NORMALIZED_ROOT="$RUNNER_TEMP/ytd-source/YTDStudio_iOS_Milestone_17"
+            mv "$SOURCE_ROOT" "$NORMALIZED_ROOT"
+            PROJECT="$NORMALIZED_ROOT/YTDPocketViewer.xcodeproj"
+            SOURCE_ROOT="$NORMALIZED_ROOT"
+            echo "Normalized stale archive folder label from _8 to _17"
+          fi
+
+          PROJECT_DIR="$SOURCE_ROOT"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found project at $PROJECT_DIR"
+          echo "Verified Milestone 17 source at $PROJECT_DIR"
 
           # Fix the SceneKit / Model I/O bridge used by the 3D asset preview.
           MODEL_FILE="$PROJECT_DIR/YTDPocketViewer/ModelWorkshopView.swift"
