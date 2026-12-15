@@ -53,29 +53,217 @@ jobs:
             exit 1
           fi
 
-          # Apply narrow Swift compiler fixes to the source archive before building.
+          # Apply targeted Swift compiler fixes to the extracted source archive.
           python3 - "$PROJECT_DIR/YTDPocketViewer" <<'PY'
           from pathlib import Path
-          import sys
+          import re, sys
           root = Path(sys.argv[1])
 
+          # The RPF archive item initializer does not accept an rpfIndex parameter.
           imported = root / "ImportedFileWorkspaceView.swift"
-          s = imported.read_text()
-          s = s.replace(", encrypted: item.encrypted, rpfIndex: item.index)",
-                        ", encrypted: item.encrypted)")
-          imported.write_text(s)
+          source = imported.read_text()
+          source, count = re.subn(r",\\s*rpfIndex:\\s*item\\.index", "", source)
+          if count == 0 and "rpfIndex: item.index" in source:
+              raise SystemExit("Could not remove the rpfIndex initializer argument")
+          imported.write_text(source)
+          print(f"Removed unsupported rpfIndex argument ({count} replacement(s))")
 
-          dds = root / "TextureDDSDecoder.swift"
-          s = dds.read_text()
-          old = "        return UInt8(min(255, (((raw & mask) >> shift) * 255 + maxValue/2) / max(1,maxValue)))"
-          new = """        let masked = (raw & mask) >> shift
-                  let denominator = max(UInt32(1), maxValue)
-                  let scaled = (masked * 255 + denominator / 2) / denominator
-                  let clamped = min(UInt32(255), scaled)
-                  return UInt8(clamped)"""
-          if old in s:
-              s = s.replace(old, new)
-          dds.write_text(s)
+          # Break the large SwiftUI inspector body into smaller independently-typed views.
+          inspector = root / "GenericAssetInspectorView.swift"
+          source = inspector.read_text()
+          begin = source.index("    var body: some View {")
+          finish = source.index("    private var capabilityDescription: String {", begin)
+          replacement = """    var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 14) {
+                              headerSection
+                              detectionSection
+                              characterSection
+                              textureActionSection
+                              modControlButton
+                              previewSection
+                              modelActionSection
+                              metadataActionSection
+                              ddsSection
+                              fileDetailsSection
+                              Text(footerDescription)
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(.orange.opacity(0.9))
+                              ShareLink(item: fileURL) {
+                                  Label("Export / Share original file", systemImage: "square.and.arrow.up")
+                                      .font(.system(size: 13, weight: .bold))
+                                      .frame(maxWidth: .infinity)
+                                      .padding(14)
+                                      .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                                      .foregroundStyle(.black)
+                              }
+                          }
+                          .padding(16)
+                      }
+                      .background(Color(red: 0.035, green: 0.045, blue: 0.06).ignoresSafeArea())
+                      .navigationTitle("Asset Details")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button("Done") { dismiss() }
+                          }
+                      }
+                      .task { loadPreview() }
+                      .sheet(isPresented: $showModelWorkshop) { ModelWorkshopView(initialURL: fileURL) }
+                      .sheet(isPresented: $showMetadataEditor) { MetadataResourceEditorView(fileURL: fileURL) }
+                      .sheet(isPresented: $showModControlCenter) { ModFormatControlCenterView(fileURL: fileURL) }
+                      .sheet(isPresented: $showTextureOptimizer) { TextureOptimizationView(sourceURL: fileURL) }
+                      .alert("Could not inspect file", isPresented: Binding(
+                          get: { errorMessage != nil },
+                          set: { if !$0 { errorMessage = nil } }
+                      )) {
+                          Button("OK", role: .cancel) { errorMessage = nil }
+                      } message: {
+                          Text(errorMessage ?? "Unknown error")
+                      }
+                  }
+              }
+
+              private var headerSection: some View {
+                  VStack(alignment: .leading, spacing: 7) {
+                      Label("ASSET INSPECTOR", systemImage: "doc.text.magnifyingglass")
+                          .font(.system(size: 10, weight: .black)).tracking(1.7)
+                          .foregroundStyle(.cyan)
+                      Text(fileURL.lastPathComponent)
+                          .font(.system(size: 18, weight: .bold))
+                          .textSelection(.enabled)
+                      Text(capabilityDescription)
+                          .font(.system(size: 12)).foregroundStyle(.white.opacity(0.58))
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .padding(16)
+                  .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+              }
+
+              @ViewBuilder private var detectionSection: some View {
+                  if let detection {
+                      VStack(alignment: .leading, spacing: 8) {
+                          HStack {
+                              Text("FORMAT DETECTION")
+                                  .font(.system(size: 10, weight: .black)).tracking(1.4)
+                                  .foregroundStyle(.white.opacity(0.45))
+                              Spacer()
+                              Text(detection.confidence.rawValue.uppercased())
+                                  .font(.system(size: 9, weight: .bold))
+                                  .foregroundStyle(detection.confidence == .signatureVerified ? .green : .orange)
+                          }
+                          Text(detection.displayName).font(.system(size: 15, weight: .bold))
+                          Text(detection.explanation)
+                              .font(.system(size: 11)).foregroundStyle(.white.opacity(0.68))
+                      }
+                      .padding(15)
+                      .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+                  }
+              }
+
+              @ViewBuilder private var characterSection: some View {
+                  if CharacterAssetSetDetector.isCharacterResource(ext) {
+                      CharacterAssetSetPanel(files: characterFiles, currentURL: fileURL)
+                  }
+              }
+
+              @ViewBuilder private var textureActionSection: some View {
+                  if ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "heic", "heif"].contains(ext) {
+                      Button { showTextureOptimizer = true } label: {
+                          Label("Optimize Texture / Image", systemImage: "arrow.down.right.and.arrow.up.left")
+                              .font(.system(size: 13, weight: .bold))
+                              .frame(maxWidth: .infinity).padding(13)
+                              .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                              .foregroundStyle(.black)
+                      }
+                  }
+              }
+
+              private var modControlButton: some View {
+                  Button { showModControlCenter = true } label: {
+                      Label("Open Mod Control Center", systemImage: "slider.horizontal.3")
+                          .font(.system(size: 13, weight: .bold))
+                          .frame(maxWidth: .infinity).padding(13)
+                          .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                  }
+              }
+
+              @ViewBuilder private var previewSection: some View {
+                  if let image {
+                      VStack(alignment: .leading, spacing: 8) {
+                          Text("IMAGE PREVIEW")
+                              .font(.system(size: 10, weight: .black)).tracking(1.4)
+                              .foregroundStyle(.white.opacity(0.45))
+                          Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 340)
+                              .frame(maxWidth: .infinity).padding(12)
+                              .background(checkerboard, in: RoundedRectangle(cornerRadius: 12))
+                      }
+                  }
+                  if let textPreview {
+                      VStack(alignment: .leading, spacing: 8) {
+                          Text("TEXT PREVIEW")
+                              .font(.system(size: 10, weight: .black)).tracking(1.4)
+                              .foregroundStyle(.white.opacity(0.45))
+                          ScrollView(.horizontal) {
+                              Text(textPreview).font(.system(size: 11, design: .monospaced))
+                                  .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                          .padding(12).background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+                      }
+                  }
+              }
+
+              @ViewBuilder private var modelActionSection: some View {
+                  if ["obj", "dae", "scn", "usdz", "stl", "ply"].contains(ext) {
+                      Button { showModelWorkshop = true } label: {
+                          Label("Open in 3D Model Workshop", systemImage: "cube.transparent")
+                              .font(.system(size: 13, weight: .bold))
+                              .frame(maxWidth: .infinity).padding(14)
+                              .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                              .foregroundStyle(.black)
+                      }
+                  }
+              }
+
+              @ViewBuilder private var metadataActionSection: some View {
+                  if ["xml", "meta", "ini", "cfg", "json", "txt", "dat", "ymt", "mtl", "lua", "cs", "js"].contains(ext) {
+                      Button { showMetadataEditor = true } label: {
+                          Label("Open Metadata Editor", systemImage: "chevron.left.forwardslash.chevron.right")
+                              .font(.system(size: 13, weight: .bold))
+                              .frame(maxWidth: .infinity).padding(14)
+                              .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                              .foregroundStyle(.black)
+                      }
+                  }
+              }
+
+              @ViewBuilder private var ddsSection: some View {
+                  if let ddsDetails {
+                      Text(ddsDetails).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                  }
+              }
+
+              private var fileDetailsSection: some View {
+                  VStack(alignment: .leading, spacing: 10) {
+                      Text("FILE DETAILS")
+                          .font(.system(size: 10, weight: .black)).tracking(1.4)
+                          .foregroundStyle(.white.opacity(0.45))
+                      detail("Extension", ext.isEmpty ? "(none)" : "." + ext)
+                      detail("Detected format", detection?.displayName ?? "Unavailable")
+                      detail("Detection", detection?.confidence.rawValue ?? "Unavailable")
+                      detail("Size", ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))
+                      detail("Header", headerHex.isEmpty ? "Unavailable" : headerHex)
+                      detail("Processing", processingDescription)
+                  }
+                  .padding(15)
+                  .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+              }
+
+              """
+          source = source[:begin] + replacement + source[finish:]
+          inspector.write_text(source)
+          print("Split GenericAssetInspectorView body into smaller view properties")
           PY
 
       - name: Inspect source around compiler errors
