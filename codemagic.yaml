@@ -51,6 +51,11 @@ workflows:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$DERIVED" \
+            SUPPORTED_PLATFORMS=iphoneos \
+            SDKROOT=iphoneos \
+            TARGETED_DEVICE_FAMILY=1 \
+            SUPPORTS_MACCATALYST=NO \
+            PRODUCT_BUNDLE_IDENTIFIER=com.ytdstudio.ios \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
