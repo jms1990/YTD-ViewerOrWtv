@@ -50,9 +50,7 @@ workflows:
             -scheme YTDPocketViewer \
             -configuration Release \
             -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
             -derivedDataPath "$DERIVED" \
-            -allowProvisioningUpdates \
             SUPPORTED_PLATFORMS=iphoneos \
             SDKROOT=iphoneos \
             TARGETED_DEVICE_FAMILY=1 \
