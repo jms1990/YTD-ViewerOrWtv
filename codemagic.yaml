@@ -14,8 +14,8 @@ workflows:
           set -e
           ZIP=$(find . -maxdepth 1 -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' | head -n 1)
           test -n "$ZIP"
-          mkdir -p "$CM_BUILD_DIR/source"
-          unzip -q "$ZIP" -d "$CM_BUILD_DIR/source"
+             mkdir -p /tmp/ytdstudio
+             unzip -o "$CM_PROJECT_PATH/YTD_STUDIO_iOS_Milestone_6_Build_Hardened.zip" - d /tmpytdstudio
 
       - name: Build YTD Studio
         script: |
