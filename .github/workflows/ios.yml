@@ -61,6 +61,7 @@ jobs:
             -sdk iphoneos \
             -derivedDataPath "$RUNNER_TEMP/YTDStudioBuild" \
             SUPPORTED_PLATFORMS=iphoneos \
+            PRODUCT_BUNDLE_IDENTIFIER=com.ytdstudio.ios \
             SDKROOT=iphoneos \
             TARGETED_DEVICE_FAMILY=1 \
             SUPPORTS_MACCATALYST=NO \
