@@ -12,7 +12,7 @@ workflows:
         script: |
           set -euo pipefail
           REPO_DIR="$PWD"
-          ZIP="$(find "$REPO_DIR" -maxdepth 1 -type f -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' -print -quit)"
+          ZIP="$(find "$REPO_DIR" -maxdepth 1 -type f -name 'YTD_Studio*.zip' -print -quit)"
           if [ -z "$ZIP" ]; then
             echo "ERROR: Milestone 6 source ZIP was not found in $REPO_DIR"
             ls -la "$REPO_DIR"
