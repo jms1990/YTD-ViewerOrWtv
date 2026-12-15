@@ -1,0 +1,1 @@
+Trigger a fresh Xcode compile to inspect and fix the two remaining Swift type-check errors in GenericAssetInspectorView.swift and TextureDDSDecoder.swift.
