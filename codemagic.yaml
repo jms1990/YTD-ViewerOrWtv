@@ -1,1 +1,47 @@
-l
+
+workflows:
+  ytd-studio-ios:
+    name: YTD Studio iOS IPA
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+
+    environment:
+      xcode: latest
+
+    scripts:
+      - name: Extract iOS project
+        script: |
+          set -e
+          ZIP=$(find . -maxdepth 1 -name 'YTD_Studio_iOS_Milestone_6_Build_Hardened*.zip' | head -n 1)
+          test -n "$ZIP"
+          mkdir -p "$CM_BUILD_DIR/source"
+          unzip -q "$ZIP" -d "$CM_BUILD_DIR/source"
+
+      - name: Build YTD Studio
+        script: |
+          set -e
+          PROJECT=$(find "$CM_BUILD_DIR/source" -name 'YTDPocketViewer.xcodeproj' -type d | head -n 1)
+          test -n "$PROJECT"
+          cd "$(dirname "$PROJECT")"
+          xcodebuild \
+            -project YTDPocketViewer.xcodeproj \
+            -scheme YTDPocketViewer \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$CM_BUILD_DIR/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        script: |
+          set -e
+          APP="$CM_BUILD_DIR/build/Build/Products/Release-iphoneos/YTDPocketViewer.app"
+          test -d "$APP"
+          mkdir -p "$CM_BUILD_DIR/package/Payload"
+          cp -R "$APP" "$CM_BUILD_DIR/package/Payload/YTDStudio.app"
+          cd "$CM_BUILD_DIR/package"
+          zip -qry "$CM_BUILD_DIR/YTDStudio.ipa" Payload
+
+    artifacts:
+      - YTDStudio.ipa
+      - /tmp/xcodebuild_logs/*.log
