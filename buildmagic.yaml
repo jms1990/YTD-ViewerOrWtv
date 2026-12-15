@@ -28,6 +28,13 @@ workflows:
           printf '%s\n' "$PROJECT_DIR" > "$ROOT/.ytd_project_dir"
           echo "Native Xcode project: $PROJECT"
           echo "Project directory: $PROJECT_DIR"
+          MODEL_FILE="$PROJECT_DIR/YTDPocketViewer/ModelWorkshopView.swift"
+          if [ -f "$MODEL_FILE" ]; then
+            python3 -c "from pathlib import Path; import sys; p=Path(sys.argv[1]); s=p.read_text(); s=s if 'import SceneKit.ModelIO' in s else s.replace('import SceneKit'+chr(10), 'import SceneKit'+chr(10)+'import SceneKit.ModelIO'+chr(10), 1); p.write_text(s)" "$MODEL_FILE"
+          else
+            echo "ERROR: ModelWorkshopView.swift not found at $MODEL_FILE"
+            exit 1
+          fi
 
       - name: Inspect Xcode project and available schemes
         script: |
