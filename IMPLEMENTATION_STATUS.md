@@ -54,7 +54,7 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 
 ## Tests (Session 4, Linux)
 - `python3 -m unittest discover -s Tests` → **124 OK** (118 earlier + 5 engine contract + updated M21 contract).
-- `Tests/test_engines_runtime.sh` → **97 passed, 0 failed**; with `PE_SAMPLES` pointing at three real Windows
+- `Tests/test_engines_runtime.sh` → **108 passed, 0 failed** (includes ZIP ▸ OIV ▸ content texture optimisation); with `PE_SAMPLES` pointing at three real Windows
   DLLs from PyPI wheels (markupsafe win_amd64/win32, pythonnet `Python.Runtime.dll`) all three parse correctly.
 - `test_rpf7_editor_runtime.sh`, `test_rpf7_reader_runtime.sh`, `test_dds_export_runtime.sh`,
   `test_bc45_resampler_runtime.sh` → pass (the BC4/5 resampler failed to type-check before this session; fixed).

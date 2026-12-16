@@ -101,6 +101,8 @@ enum UniversalModEngine {
     typealias Progress = (String) -> Void
     /// Depth used by single-file inspection: archives and packages list their members but are not expanded.
     static let inspectorDepth = 99
+    /// How many ZIP/OIV packages deep analysis and optimisation will go (e.g. ZIP ▸ OIV ▸ content).
+    static let maxPackageDepth = 4
 
     struct Options {
         var policy = TextureReductionPolicy(maxEdge: 2048)
@@ -202,27 +204,41 @@ enum UniversalModEngine {
         case .archive:
             return try rpf(f, report: r, options: options, availableFiles: availableFiles, work: work, cancel: cancel, depth: depth, notes: &notes)
         case .package:
+            var isOIV = false
             if ext == "oiv", let (pkg, _) = try? OIVPackage.open(f.url) {
+                isOIV = true
                 r.summary = "OpenIV package \"\(pkg.name)\" \(pkg.version) by \(pkg.author)"
                 r.details.append("\(pkg.operations.count) install operation(s); \(pkg.unsupported.count) not supported for automatic install")
                 for (k, ops) in pkg.conflicts { r.warnings.append("Conflict: \(ops.count) operations target \(k.replacingOccurrences(of: "|", with: " ▸ "))") }
                 for m in pkg.missingSources() { r.warnings.append("Missing source content/\(m.source ?? "")") }
                 r.dependencies += Set(pkg.operations.compactMap { $0.archiveChain.first }).sorted()
-            } else if let zip = try? ZipArchiveReader(url: f.url) {
-                r.summary = "ZIP with \(zip.entries.count) member(s)"
-                if depth < 2 {
-                    let sub = work.appendingPathComponent("nested-\(UUID().uuidString)", isDirectory: true)
-                    defer { try? FileManager.default.removeItem(at: sub) }
-                    var reports = [r]
-                    for e in zip.entries where !e.isDirectory && StudioFiles.isSafeRelativePath(e.path) {
-                        let u = sub.appendingPathComponent(e.path)
-                        guard (try? zip.extract(e, to: u, cancel: cancel)) != nil else { continue }
-                        reports += try analyzeFile(StagedFile(path: f.path + "/" + e.path, url: u), options: options, availableFiles: availableFiles, work: work, cancel: cancel, depth: depth + 1, notes: &notes)
-                        try? FileManager.default.removeItem(at: u)
-                    }
-                    return reports
-                }
-            } else { r.warnings.append("Not a readable ZIP/OIV.") }
+                r.details.append("Game archives named above are install targets, not inputs: textures are optimised inside the package's own content/ folder.")
+            }
+            guard let zip = try? ZipArchiveReader(url: f.url) else {
+                if !isOIV { r.warnings.append("Not a readable ZIP/OIV.") }
+                return [r]
+            }
+            if !isOIV { r.summary = "ZIP with \(zip.entries.count) member(s)" }
+            // Packages are expanded so the textures and archives they carry are analysed too
+            // (single-file inspection uses inspectorDepth and only shows the package itself).
+            guard depth < maxPackageDepth else {
+                if depth != inspectorDepth { r.warnings.append("Nested deeper than \(maxPackageDepth) packages; contents not opened.") }
+                return [r]
+            }
+            let declared = zip.entries.reduce(UInt64(0)) { $0 + $1.uncompressedSize }
+            guard declared <= options.maxExpandedBytes else { r.warnings.append("Expands to \(declared) bytes, above the safety limit; not opened."); return [r] }
+            let sub = work.appendingPathComponent("nested-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: sub) }
+            var reports = [r]
+            for e in zip.entries where !e.isDirectory {
+                if cancel.isSet { throw ZipError.cancelled }
+                guard StudioFiles.isSafeRelativePath(e.path) else { notes.append("\(f.path): refused unsafe path \(e.path)"); continue }
+                let u = sub.appendingPathComponent(e.path)
+                do { try zip.extract(e, to: u, cancel: cancel) } catch { notes.append("\(f.path)/\(e.path): \(error.localizedDescription)"); continue }
+                reports += try studioAutoreleasepool { try analyzeFile(StagedFile(path: f.path + "/" + e.path, url: u), options: options, availableFiles: availableFiles, work: work, cancel: cancel, depth: depth + 1, notes: &notes) }
+                try? FileManager.default.removeItem(at: u)
+            }
+            return reports
         case .audio:
             if let d = try? Data(contentsOf: f.url, options: .mappedIfSafe) {
                 let a = AudioEngine.inspect(name: f.path, data: d)
@@ -348,49 +364,14 @@ enum UniversalModEngine {
         let staged = work.appendingPathComponent("out", isDirectory: true)
         try fm.createDirectory(at: staged, withIntermediateDirectories: true)
 
+        var replacedTop = Set<String>()
         for f in files {
             if cancel.isSet { throw ZipError.cancelled }
             let dst = staged.appendingPathComponent(f.path)
             try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             result.inputBytes += StudioFiles.size(f.url)
-            let cat = ModFileCategory.classify(f.path)
-            var replaced = false
-            switch cat {
-            case .textureDictionary, .modelWithTextures:
-                progress("Optimising \(f.path)")
-                if let data = try? Data(contentsOf: f.url, options: .mappedIfSafe),
-                   (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
-                   let doc = try? YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) {
-                    let plan = doc.planTextureReduction(policy: options.policy)
-                    result.gpuBytesBefore += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
-                    if plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) {
-                        let red = try doc.reduceTextures(policy: options.policy)   // re-parses and validates its output
-                        try red.data.write(to: dst, options: .atomic)
-                        result.gpuBytesAfter += red.entries.reduce(0) { $0 + $1.newBytes }
-                        result.changedFiles.append(f.path); replaced = true
-                        result.log.append("\(f.path): \(red.summary)")
-                    } else {
-                        result.gpuBytesAfter += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
-                    }
-                }
-            case .archive:
-                progress("Optimising archive \(f.path)")
-                var o = RPFTexturePipeline.Options()
-                o.allowSwappedMagic = options.allowSwappedMagic; o.policy = options.policy; o.includeEmbedded = options.includeEmbeddedTextures
-                let outDir = work.appendingPathComponent("rpf-\(UUID().uuidString)", isDirectory: true)
-                do {
-                    let rep = try RPFTexturePipeline.optimize(f.url, outputDirectory: outDir, options: o, cancel: cancel) { progress($0) }
-                    if let out = rep.outputURL {
-                        try fm.moveItem(at: out, to: dst); replaced = true
-                        result.changedFiles.append(f.path)
-                        result.log.append("\(f.path): \(rep.reducedTextures) texture(s) reduced, rebuilt \(rep.rebuilt.joined(separator: ", "))")
-                    }
-                } catch { result.log.append("\(f.path): preserved (\(error.localizedDescription))") }
-            default: break
-            }
-            if !replaced {
-                try fm.copyItem(at: f.url, to: dst)
-                result.preservedFiles += 1
+            if try optimizeFile(f, to: dst, options: options, work: work, depth: 0, cancel: cancel, progress: progress, result: &result) {
+                replacedTop.insert(f.path)
             }
         }
         if let before, try StudioHash.sha256Hex(of: input) != before {
@@ -401,7 +382,7 @@ enum UniversalModEngine {
             return result
         }
         // Preserved files must be byte-identical to their sources.
-        for f in files where !result.changedFiles.contains(f.path) {
+        for f in files where !replacedTop.contains(f.path) {
             guard try StudioHash.sha256Hex(of: staged.appendingPathComponent(f.path)) == (try StudioHash.sha256Hex(of: f.url)) else {
                 throw YTDError("Integrity check failed for preserved file \(f.path); nothing was exported.")
             }
@@ -424,4 +405,120 @@ enum UniversalModEngine {
         result.outputBytes = StudioFiles.size(out)
         return result
     }
+
+    /// Optimises one file into `dst`. Returns true when `dst` holds a changed (validated) file, false when
+    /// it holds a byte-identical copy. Packages (ZIP/OIV) are expanded, their members optimised
+    /// recursively and the package rebuilt with the same member paths, so an OIV's assembly.xml still
+    /// refers to the same content/ files.
+    static func optimizeFile(_ f: StagedFile, to dst: URL, options: Options, work: URL, depth: Int, cancel: CancelFlag,
+                             progress: @escaping Progress, result: inout OptimizeResult) throws -> Bool {
+        let fm = FileManager.default
+        let cat = ModFileCategory.classify(f.path)
+        var replaced = false
+        switch cat {
+        case .textureDictionary, .modelWithTextures:
+            if cat == .modelWithTextures && !options.includeEmbeddedTextures { break }
+            progress("Optimising \(f.path)")
+            if let data = try? Data(contentsOf: f.url, options: .mappedIfSafe),
+               (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
+               let doc = try? YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) {
+                let plan = doc.planTextureReduction(policy: options.policy)
+                result.gpuBytesBefore += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                if plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) {
+                    let red = try studioAutoreleasepool { try doc.reduceTextures(policy: options.policy) }   // re-parses and validates its output
+                    try red.data.write(to: dst, options: .atomic)
+                    result.gpuBytesAfter += red.entries.reduce(0) { $0 + $1.newBytes }
+                    result.changedFiles.append(f.path); replaced = true
+                    result.log.append("\(f.path): \(red.summary)")
+                } else {
+                    result.gpuBytesAfter += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                }
+            }
+        case .archive:
+            progress("Optimising archive \(f.path)")
+            var o = RPFTexturePipeline.Options()
+            o.allowSwappedMagic = options.allowSwappedMagic; o.policy = options.policy; o.includeEmbedded = options.includeEmbeddedTextures
+            let outDir = work.appendingPathComponent("rpf-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: outDir) }
+            do {
+                let rep = try RPFTexturePipeline.optimize(f.url, outputDirectory: outDir, options: o, cancel: cancel) { progress($0) }
+                if let out = rep.outputURL {
+                    try fm.moveItem(at: out, to: dst); replaced = true
+                    result.changedFiles.append(f.path)
+                    result.log.append("\(f.path): \(rep.reducedTextures) texture(s) reduced, rebuilt \(rep.rebuilt.joined(separator: ", "))")
+                }
+            } catch { result.log.append("\(f.path): preserved (\(error.localizedDescription))") }
+        case .package where depth < maxPackageDepth:
+            do { replaced = try optimizePackage(f, to: dst, options: options, work: work, depth: depth, cancel: cancel, progress: progress, result: &result) }
+            catch ZipError.cancelled { throw ZipError.cancelled }
+            catch { result.log.append("\(f.path): preserved (\(error.localizedDescription))") }
+        default: break
+        }
+        if !replaced {
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.copyItem(at: f.url, to: dst)
+            result.preservedFiles += 1
+        }
+        return replaced
+    }
+
+    /// Expands a nested ZIP/OIV, optimises its members and, when any changed, writes a rebuilt package to
+    /// `dst` after validating it: same member list, preserved members byte-identical, OIV assembly still parses.
+    private static func optimizePackage(_ f: StagedFile, to dst: URL, options: Options, work: URL, depth: Int, cancel: CancelFlag,
+                                        progress: @escaping Progress, result: inout OptimizeResult) throws -> Bool {
+        let fm = FileManager.default
+        let zip = try ZipArchiveReader(url: f.url)
+        let declared = zip.entries.reduce(UInt64(0)) { $0 + $1.uncompressedSize }
+        guard declared <= options.maxExpandedBytes else { throw YTDError("expands to \(declared) bytes, above the safety limit") }
+        let isOIV = f.url.pathExtension.lowercased() == "oiv"
+        if isOIV { _ = try OIVPackage.open(f.url) }   // refuse to rebuild a package whose assembly does not parse
+        progress("Opening package \(f.path)")
+        let root = work.appendingPathComponent("pkg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let inDir = root.appendingPathComponent("in", isDirectory: true)
+        let outDir = root.appendingPathComponent("out", isDirectory: true)
+        let members = zip.entries.filter { !$0.isDirectory }
+        let preservedBefore = result.preservedFiles
+        var changed = Set<String>()
+        var staged: [(path: String, src: URL, out: URL)] = []
+        for e in members {
+            if cancel.isSet { throw ZipError.cancelled }
+            guard StudioFiles.isSafeRelativePath(e.path) else { throw YTDError("unsafe member path \(e.path)") }
+            let src = inDir.appendingPathComponent(e.path), out = outDir.appendingPathComponent(e.path)
+            try zip.extract(e, to: src, cancel: cancel)
+            try fm.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if try optimizeFile(StagedFile(path: f.path + "/" + e.path, url: src), to: out, options: options, work: work,
+                                depth: depth + 1, cancel: cancel, progress: progress, result: &result) {
+                changed.insert(e.path)
+            }
+            staged.append((e.path, src, out))
+        }
+        // Members are counted at the package level only, so the totals match what the user sees.
+        result.preservedFiles = preservedBefore
+        guard !changed.isEmpty else { return false }
+        for m in staged where !changed.contains(m.path) {
+            guard try StudioHash.sha256Hex(of: m.out) == (try StudioHash.sha256Hex(of: m.src)) else {
+                throw YTDError("integrity check failed for \(m.path)")
+            }
+        }
+        progress("Rebuilding \(f.path)")
+        let w = try ZipArchiveWriter(creating: dst)
+        for m in staged { try w.add(path: m.path, file: m.out, compress: true) }
+        _ = try w.finish()
+        let check = try ZipArchiveReader(url: dst)
+        guard check.entries.filter({ !$0.isDirectory }).map(\.path) == staged.map(\.path) else {
+            try? fm.removeItem(at: dst); throw YTDError("rebuilt package has a different member list")
+        }
+        if isOIV {
+            let rebuilt = try OIVPackage.open(dst).0, original = try OIVPackage.open(f.url).0
+            guard rebuilt.operations.count == original.operations.count,
+                  rebuilt.missingSources().count == original.missingSources().count else {
+                try? fm.removeItem(at: dst); throw YTDError("rebuilt OIV no longer resolves its content files")
+            }
+        }
+        result.changedFiles.append(f.path)
+        result.log.append("\(f.path): rebuilt with \(changed.count) optimised member(s), \(staged.count - changed.count) unchanged")
+        return true
+    }
+
 }
