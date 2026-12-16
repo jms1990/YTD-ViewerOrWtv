@@ -305,7 +305,7 @@ struct ImportedFileWorkspaceView: View {
                         ArchiveItem(id: UUID(), path: item.path,
                                     size: Int64(min(item.storedSize ?? 0, UInt64(Int64.max))),
                                     kind: item.kind == .directory ? "Directory" : (item.kind == .resource ? "RSC7 resource file" : "Regular binary file"),
-                                    encrypted: item.encrypted, rpfIndex: item.index)
+                                    encrypted: item.encrypted)
                     }
                     return (staged, mapped, header, reader.encryptionLabel)
                 }

@@ -85,14 +85,14 @@ final class RPF7ArchiveEditor {
         let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
         guard let header = try handle.read(upToCount: 16), header.count == 16 else { throw EditorError.invalid("Not an RPF7 archive.") }
-        switch header.u32(0) {
+        switch header.le32(0) {
         case Self.magicStandard: magicVariant = .standard
         case Self.magicSwapped:
             guard allowSwappedMagic else { throw EditorError.unsupported("Header reads \"7FPR\" (byte-swapped RPF7 magic). It can be opened explicitly; the original is not modified.") }
             magicVariant = .swapped
         default: throw EditorError.invalid("Not an RPF7 archive.")
         }
-        let count = Int(header.u32(4)); let namesInfo = header.u32(8); let marker = header.u32(12)
+        let count = Int(header.le32(4)); let namesInfo = header.le32(8); let marker = header.le32(12)
         if marker == 0x0FFF_FFF9 || marker == 0x0FEF_FFFF { throw EditorError.unsupported("Encrypted (AES/NG) RPF7 TOCs cannot be edited.") }
         guard marker == 0 || marker == 0x4E45_504F else { throw EditorError.unsupported(String(format: "Unknown TOC marker 0x%08X.", marker)) }
         guard count > 0, count <= 2_000_000 else { throw EditorError.invalid("Invalid entry count.") }
@@ -111,19 +111,19 @@ final class RPF7ArchiveEditor {
         var raw = [(Node, Int, Int)](); raw.reserveCapacity(count)
         for i in 0..<count {
             let p = i * 16
-            let first = toc.u32(p), second = toc.u32(p + 4)
+            let first = toc.le32(p), second = toc.le32(p + 4)
             if second == 0x7FFF_FF00 {
-                let ci = Int(toc.u32(p + 8)), cc = Int(toc.u32(p + 12))
+                let ci = Int(toc.le32(p + 8)), cc = Int(toc.le32(p + 12))
                 guard ci <= count, cc <= count - ci else { throw EditorError.invalid("Directory child range invalid.") }
                 raw.append((Node(try name(at: Int(first)), .directory), ci, cc)); continue
             }
-            let nodeName = try name(at: Int(toc.u16(p)) << shift)
-            let size = toc.u24(p + 2), ob = toc.u24(p + 5)
+            let nodeName = try name(at: Int(toc.le16(p)) << shift)
+            let size = toc.le24(p + 2), ob = toc.le24(p + 5)
             let offset = UInt64(ob & 0x7F_FFFF) * 512
             let node: Node
             if ob & 0x80_0000 != 0 {
                 node = Node(nodeName, .resource)
-                node.systemFlags = toc.u32(p + 8); node.graphicsFlags = toc.u32(p + 12); node.sizeField = size
+                node.systemFlags = toc.le32(p + 8); node.graphicsFlags = toc.le32(p + 12); node.sizeField = size
                 var real = UInt64(size)
                 if size == Self.largeSentinel {
                     guard offset + 16 <= fileSize else { throw EditorError.invalid("Large-resource sentinel outside archive.") }
@@ -134,7 +134,7 @@ final class RPF7ArchiveEditor {
                 node.storedLength = real
             } else {
                 node = Node(nodeName, .binary)
-                node.unpacked = toc.u32(p + 8); node.encrypted = toc.u32(p + 12)
+                node.unpacked = toc.le32(p + 8); node.encrypted = toc.le32(p + 12)
                 guard node.encrypted <= 1 else { throw EditorError.invalid("Unknown per-file encryption value.") }
                 node.sizeField = size; node.storedLength = size == 0 ? UInt64(node.unpacked) : UInt64(size)
             }
@@ -261,7 +261,7 @@ final class RPF7ArchiveEditor {
         if node.kind == .resource {
             let h = try FileHandle(forReadingFrom: src); defer { try? h.close() }
             guard let head = try h.read(upToCount: 16), head.count == 16, head.starts(with: Data("RSC7".utf8)) else { throw EditorError.invalid("Resource replacement must be an RSC7 file.") }
-            let version = head.u32(4), sys = head.u32(8), gfx = head.u32(12)
+            let version = head.le32(4), sys = head.le32(8), gfx = head.le32(12)
             guard version == ((sys >> 28) << 4) | (gfx >> 28) else { throw EditorError.invalid("RSC7 header version does not match its page flags.") }
             guard size <= UInt64(UInt32.max) else { throw EditorError.invalid("Resource too large.") }
             node.systemFlags = sys; node.graphicsFlags = gfx; node.storedLength = size; node.encrypted = 0; node.headerOverride = nil
@@ -396,9 +396,9 @@ final class RPF7ArchiveEditor {
 }
 
 private extension Data {
-    func u16(_ o: Int) -> UInt16 { UInt16(self[startIndex + o]) | UInt16(self[startIndex + o + 1]) << 8 }
-    func u24(_ o: Int) -> UInt32 { UInt32(self[startIndex + o]) | UInt32(self[startIndex + o + 1]) << 8 | UInt32(self[startIndex + o + 2]) << 16 }
-    func u32(_ o: Int) -> UInt32 { u24(o) | UInt32(self[startIndex + o + 3]) << 24 }
+    func le16(_ o: Int) -> UInt16 { UInt16(self[startIndex + o]) | UInt16(self[startIndex + o + 1]) << 8 }
+    func le24(_ o: Int) -> UInt32 { UInt32(self[startIndex + o]) | UInt32(self[startIndex + o + 1]) << 8 | UInt32(self[startIndex + o + 2]) << 16 }
+    func le32(_ o: Int) -> UInt32 { le24(o) | UInt32(self[startIndex + o + 3]) << 24 }
     mutating func putU16(_ v: UInt16) { append(UInt8(v & 0xFF)); append(UInt8(v >> 8)) }
     mutating func putU24(_ v: UInt32) { append(UInt8(v & 0xFF)); append(UInt8((v >> 8) & 0xFF)); append(UInt8((v >> 16) & 0xFF)) }
     mutating func putU32(_ v: UInt32) { putU24(v); append(UInt8((v >> 24) & 0xFF)) }

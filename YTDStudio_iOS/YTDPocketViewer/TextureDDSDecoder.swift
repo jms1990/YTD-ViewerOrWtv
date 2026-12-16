@@ -140,7 +140,12 @@ enum TextureDDSDecoder {
         guard mask != 0 else { return 255 }
         let shift = mask.trailingZeroBitCount, maxValue = mask >> shift
         let raw = bytes.enumerated().reduce(UInt32(0)) { $0 | (UInt32($1.element) << (8*$1.offset)) }
-        return UInt8(min(255, (((raw & mask) >> shift) * 255 + maxValue/2) / max(1,maxValue)))
+        let scaled = UInt64((raw & mask) >> shift)
+        let maximum = UInt64(maxValue)
+        let numerator = scaled * 255 + maximum / 2
+        let denominator = max(UInt64(1), maximum)
+        let normalized = numerator / denominator
+        return UInt8(min(UInt64(255), normalized))
     }
     private static func u32(_ b: [UInt8], _ o: Int) -> UInt32 { UInt32(b[o]) | UInt32(b[o+1]) << 8 | UInt32(b[o+2]) << 16 | UInt32(b[o+3]) << 24 }
 }

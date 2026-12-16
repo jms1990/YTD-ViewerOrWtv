@@ -1,0 +1,367 @@
+import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
+
+// Runtime tests for the Foundation-only engines. Compiled together with the app's engine sources by
+// Tests/test_engines_runtime.sh (Linux or macOS swiftc). Every check is Original -> Parse -> Modify ->
+// Rebuild -> Parse again -> Validate, on the real bundled samples wherever one exists.
+
+setvbuf(stdout, nil, _IONBF, 0)
+var failures = 0, passes = 0
+func check(_ ok: @autoclosure () throws -> Bool, _ what: String, file: String = #file, line: Int = #line) {
+    do { if try ok() { passes += 1; return } } catch { print("  error: \(error)") }
+    failures += 1; print("FAIL [\(line)]: \(what)")
+}
+func expectThrows(_ what: String, line: Int = #line, _ body: () throws -> Void) {
+    do { try body(); failures += 1; print("FAIL [\(line)]: expected error: \(what)") } catch { passes += 1 }
+}
+
+let root = URL(fileURLWithPath: CommandLine.arguments[1])
+let samples = root.appendingPathComponent("SampleFiles")
+let michael = samples.appendingPathComponent("Michael_De_Santa_Character")
+let tmp = try StudioFiles.makeWorkDirectory("EngineTests")
+defer { try? FileManager.default.removeItem(at: tmp) }
+func file(_ name: String) -> URL { tmp.appendingPathComponent(name) }
+
+// MARK: Hashes
+print("== Hashes")
+check(StudioHash.sha256Hex(Data("abc".utf8)) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 test vector")
+check(StudioHash.sha256Hex(Data(repeating: 0x61, count: 1_000_000)) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 1M 'a'")
+check(YTDDocument.joaat("michael_de_santa") == 0x6BB1_47A7, "asset joaat matches hash stored in michael_de_santa.ytyp")
+check(StudioHash.joaat("CMapTypes") == 0xD98B_B561, "case-sensitive meta name hash")
+
+// MARK: YTD parse, real samples
+print("== YTD parse, real samples")
+let stripURL = samples.appendingPathComponent("04_a_sext_stripperinfernus.ytd")
+let strip = try YTDDocument.open(url: stripURL, data: Data(contentsOf: stripURL))
+check(strip.textures.count == 1 && strip.textures[0].width == 256 && strip.textures[0].height == 128, "stripper YTD dims")
+check(strip.textures[0].formatName == "DXT1 / BC1" && strip.textures[0].mipLevels == 6, "stripper YTD format/mips")
+check(strip.textures[0].estimatedGPUBytes == strip.textures[0].data.count, "GPU estimate equals stored mip chain")
+check(YTDDocument.decodeDXT1RGBA(strip.textures[0].data, width: 256, height: 128)?.count == 256 * 128 * 4, "DXT1 decode")
+
+let mURL = michael.appendingPathComponent("michael_de_santa.ytd")
+let mData = try Data(contentsOf: mURL)
+let m = try YTDDocument.open(url: mURL, data: mData)
+check(m.textures.count == 1 && m.textures[0].formatName == "DXT5 / BC3" && m.textures[0].width == 512 && m.textures[0].mipLevels == 8, "michael YTD")
+
+// Reduce 512 -> 256 and re-parse.
+let red = try m.reduceTextures(policy: TextureReductionPolicy(maxEdge: 256))
+let mr = try YTDDocument.open(url: mURL, data: red.data)
+check(mr.textures[0].width == 256 && mr.textures[0].height == 256 && mr.textures[0].mipLevels == 7, "reduced dims/mips")
+check(mr.textures[0].data == m.textures[0].data.subdata(in: (512 * 512)..<m.textures[0].data.count), "surviving mips byte-identical")
+check(mr.textures[0].estimatedGPUBytes! * 4 < m.textures[0].estimatedGPUBytes! + 100, "GPU estimate dropped ~4x")
+check(red.reducedCount == 1, "reduction reported")
+expectThrows("nothing to reduce") { _ = try m.reduceTextures(policy: TextureReductionPolicy(maxEdge: 1024)) }
+// Unsupported format is preserved, never reinterpreted.
+var etcLike = m.resourceData
+etcLike.writeUInt32LE(0x3143_5445, at: m.textures[0].metadataOffset + 0x58) // "ETC1"
+var etcFile = Data(mData.prefix(16)); etcFile.append(try YTDDocument.deflateRaw(etcLike))
+let etcDoc = try YTDDocument.open(url: mURL, data: etcFile)
+check(etcDoc.textures[0].formatName.contains("ETC1"), "unknown FourCC reported raw")
+if case .keep(let why) = etcDoc.planTextureReduction(policy: TextureReductionPolicy(maxEdge: 256))[0].1 { check(why.contains("not supported"), "ETC kept") } else { check(false, "ETC must be kept") }
+// Corruption is detected.
+var bad = mData; bad[20] ^= 0xFF
+expectThrows("corrupted deflate") { _ = try YTDDocument.open(url: mURL, data: bad) }
+expectThrows("not RSC7") { _ = try YTDDocument.open(url: mURL, data: Data("RPF7xxxxxxxxxxxxxxxxxxxx".utf8)) }
+
+// MARK: Embedded texture dictionary (synthetic drawable: michael YTD dictionary moved to +0x1000, version 165)
+print("== Embedded texture dictionary (synthetic drawable: michael YTD dictionary moved to +0x1000, version 165)")
+var emb = m.resourceData
+let dictHeader = emb.subdata(in: 0..<0x40)
+emb.replaceSubrange(0x1000..<0x1040, with: dictHeader)
+emb.replaceSubrange(0..<0x40, with: Data(count: 0x40))
+var embFile = Data("RSC7".utf8); embFile.append(contentsOf: [165, 0, 0, 0]); embFile.append(mData.subdata(in: 8..<16))
+embFile.append(try YTDDocument.deflateRaw(emb))
+expectThrows("v165 refused without allowEmbedded") { _ = try YTDDocument.open(url: mURL, data: embFile) }
+let e = try YTDDocument.open(url: file("x.ydr"), data: embFile, allowEmbedded: true)
+check(e.dictionaryOffsets == [0x1000] && e.textures.count == 1 && e.textures[0].name == "michael_de_santa", "embedded dictionary found at 0x1000")
+let er = try e.reduceTextures(policy: TextureReductionPolicy(maxEdge: 256))
+let er2 = try YTDDocument.open(url: file("x.ydr"), data: er.data, allowEmbedded: true)
+check(er2.textures[0].width == 256 && er2.version == 165, "embedded texture reduced, resource version kept")
+check(er.data.prefix(16) == embFile.prefix(16), "RSC7 header preserved")
+// Real drawable sample has no graphics segment -> no embedded textures; must fail cleanly.
+let ydrURL = michael.appendingPathComponent("michael_de_santa.ydr")
+expectThrows("real ydr has no graphics segment") { _ = try YTDDocument.open(url: ydrURL, data: Data(contentsOf: ydrURL), allowEmbedded: true) }
+
+// MARK: Resource inspector, metadata, bounds
+print("== Resource inspector, metadata, bounds")
+let ybn = GTAResourceInspector.inspect(michael.appendingPathComponent("michael_de_santa.ybn"))
+check(ybn.header?.version == 43 && ybn.warnings.isEmpty, "ybn header")
+check(ybn.facts.contains { $0.0 == "Root bound" && $0.1.contains("composite") }, "ybn root bound composite")
+let ydr = GTAResourceInspector.inspect(ydrURL)
+check(ydr.header?.version == 165 && ydr.kind == .ydr && ydr.warnings.isEmpty, "ydr inspection")
+let ytypURL = michael.appendingPathComponent("michael_de_santa.ytyp")
+let meta = try MetaDocument(data: Data(contentsOf: ytypURL))
+check(meta.rootBlock.name == "CMapTypes" && meta.structures.count == 2 && meta.blocks.count == 3, "meta schema")
+let arch = meta.structure(named: StudioHash.joaat("CBaseArchetypeDef"))!
+check(arch.length == 144 && arch.entries.count == 17, "CBaseArchetypeDef schema from file")
+MetaNames.register(assetNames: ["michael_de_santa"])
+let decoded = meta.decodedBlocks()
+check(decoded.contains { $0.block.name == "CMapTypes" && $0.values.first.map { "\($0)".contains("michael_de_santa") } == true }, "decoded CMapTypes names archetype")
+let deps = meta.dependencies()
+check(deps.contains { $0.role == .textureDictionary && $0.hash == 0x6BB1_47A7 }, "ytyp textureDictionary dependency")
+check(deps.contains { $0.role == .drawableDictionary } == false, "no drawable dictionary dependency")
+// Safe in-place edit: lodDist 200 -> 150.
+let archBlock = meta.blocks.firstIndex { $0.name == "CBaseArchetypeDef" }!
+let (lodOff, lodType) = try meta.location(block: archBlock, instance: 0, field: "lodDist")
+check(try lodType == .float && Float(bitPattern: meta.resource.u32(lodOff)) == 200, "lodDist reads 200")
+let edited = try MetaDocument(data: try meta.applying([(archBlock, 0, "lodDist", .float(150))]))
+check(try Float(bitPattern: edited.resource.u32(lodOff)) == 150, "lodDist edited and re-parsed")
+expectThrows("type mismatch refused") { _ = try meta.applying([(archBlock, 0, "lodDist", .hash(1))]) }
+expectThrows("unknown field refused") { _ = try meta.applying([(archBlock, 0, "noSuchField", .float(1))]) }
+
+// MARK: ZIP read/write + real third-party ZIP
+print("== ZIP read/write + real third-party ZIP")
+let zipURL = file("t.zip")
+let w = try ZipArchiveWriter(creating: zipURL)
+let big = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 * 31 / 7) })
+var rnd = Data(count: 70_000); for i in 0..<rnd.count { rnd[i] = UInt8(truncatingIfNeeded: (i &* 2654435761) >> 13) }
+try w.add(path: "a/compressible.bin", data: big)
+try w.add(path: "b/random.bin", data: rnd)
+try w.add(path: "empty.txt", data: Data())
+try w.addDirectory("dir")
+expectThrows("unsafe zip path") { try w.add(path: "../evil", data: Data([1])) }
+_ = try w.finish()
+expectThrows("zip overwrite refused") { _ = try ZipArchiveWriter(creating: zipURL) }
+let zr = try ZipArchiveReader(url: zipURL)
+check(zr.entries.count == 4 && zr.entry("a/compressible.bin")!.method == 8, "zip entries + deflate used")
+check(try zr.data(zr.entry("a/compressible.bin")!) == big && (try zr.data(zr.entry("b/random.bin")!)) == rnd, "zip round trip")
+check(try zr.extractAll(to: tmp.appendingPathComponent("unz")) == 3, "extractAll")
+var zbytes = try Data(contentsOf: zipURL)
+let at = zbytes.range(of: Data("b/random.bin".utf8))!.upperBound + 100
+zbytes[at] ^= 0x55
+try zbytes.write(to: file("bad.zip"))
+let zb = try ZipArchiveReader(url: file("bad.zip"))
+expectThrows("CRC mismatch detected") { _ = try zb.data(zb.entry("b/random.bin")!) }
+let ext = try ZipArchiveReader(url: samples.appendingPathComponent("YTD_Studio_Import_Test.zip"))
+check(!ext.entries.isEmpty, "third-party zip parsed")
+for en in ext.entries where !en.isDirectory { check((try? ext.stream(en) { _ in }) != nil, "third-party member \(en.path) CRC ok") }
+
+// MARK: PE / plugins (generated fixtures + optional real files from PE_SAMPLES)
+print("== PE / plugins (generated fixtures + optional real files from PE_SAMPLES)")
+func makePE(machine: UInt16, pe64: Bool, imports: [String: [String]], clr: Bool = false) -> Data {
+    var d = Data(count: 0x600)
+    d[0] = 0x4D; d[1] = 0x5A; d.writeUInt32LE(0x80, at: 0x3C)
+    d.writeUInt32LE(0x4550, at: 0x80); d.writeUInt16LE(machine, at: 0x84); d.writeUInt16LE(1, at: 0x86)
+    let optSize: UInt16 = pe64 ? 240 : 224
+    d.writeUInt16LE(optSize, at: 0x94); d.writeUInt16LE(0x2022, at: 0x96)
+    let opt = 0x98
+    d.writeUInt16LE(pe64 ? 0x20B : 0x10B, at: opt); d.writeUInt16LE(3, at: opt + 68)
+    d.writeUInt32LE(16, at: opt + (pe64 ? 108 : 92))
+    let dirs = opt + (pe64 ? 112 : 96)
+    let sec = opt + Int(optSize)
+    d.replaceSubrange(sec..<(sec + 5), with: Data(".text".utf8))
+    d.writeUInt32LE(0x400, at: sec + 8); d.writeUInt32LE(0x1000, at: sec + 12); d.writeUInt32LE(0x400, at: sec + 16); d.writeUInt32LE(0x200, at: sec + 20)
+    // Import descriptors at RVA 0x1000, names/thunks after.
+    var cursor = 0x1000 + (imports.count + 1) * 20
+    var strings = Data(), descs: [(Int, Int)] = []
+    func rva(_ o: Int) -> Int { 0x200 + o - 0x1000 }
+    for (i, (dll, fns)) in imports.sorted(by: { $0.key < $1.key }).enumerated() {
+        let thunk = cursor; cursor += (fns.count + 1) * (pe64 ? 8 : 4)
+        var fnRVAs: [Int] = []
+        for f in fns { fnRVAs.append(cursor); var b = Data([0, 0]); b.append(Data(f.utf8)); b.append(0); d.replaceSubrange(rva(cursor)..<(rva(cursor) + b.count), with: b); cursor += b.count }
+        let name = cursor; var nb = Data(dll.utf8); nb.append(0); d.replaceSubrange(rva(cursor)..<(rva(cursor) + nb.count), with: nb); cursor += nb.count
+        for (j, f) in fnRVAs.enumerated() { if pe64 { d.writeUInt32LE(UInt32(f), at: rva(thunk) + j * 8) } else { d.writeUInt32LE(UInt32(f), at: rva(thunk) + j * 4) } }
+        let base = rva(0x1000 + i * 20)
+        d.writeUInt32LE(UInt32(thunk), at: base); d.writeUInt32LE(UInt32(name), at: base + 12); d.writeUInt32LE(UInt32(thunk), at: base + 16)
+        descs.append((thunk, name)); _ = strings
+    }
+    d.writeUInt32LE(0x1000, at: dirs + 8); d.writeUInt32LE(UInt32((imports.count + 1) * 20), at: dirs + 12)
+    if clr { // CLR header -> metadata root with version string
+        let c = 0x1300, mdr = 0x1340
+        d.writeUInt32LE(UInt32(c), at: dirs + 14 * 8); d.writeUInt32LE(72, at: dirs + 14 * 8 + 4)
+        d.writeUInt32LE(UInt32(mdr), at: rva(c) + 8); d.writeUInt32LE(1, at: rva(c) + 16) // ILONLY -> AnyCPU
+        d.writeUInt32LE(0x424A_5342, at: rva(mdr)); d.writeUInt32LE(12, at: rva(mdr) + 12)
+        d.replaceSubrange((rva(mdr) + 16)..<(rva(mdr) + 26), with: Data("v4.0.30319".utf8))
+        d.replaceSubrange(0x5A0..<(0x5A0 + 18), with: Data("ScriptHookVDotNet3".utf8))
+    }
+    return d
+}
+let asi = PluginScriptAnalyzer.analyzeBinary(name: "Trainer.asi", data: makePE(machine: 0x8664, pe64: true, imports: ["ScriptHookV.dll": ["nativeInit", "nativeCall"], "KERNEL32.dll": ["Sleep"], "LibCustom.dll": ["x"]]))
+check(asi.compatible64Bit == true && asi.architecture.contains("x64"), "x64 ASI detected")
+check(asi.findings.contains { $0.contains("Script Hook V") } && asi.dependencies.contains("libcustom.dll") && !asi.dependencies.contains("kernel32.dll"), "ASI imports/dependencies")
+check(asi.warnings.contains { $0.contains("ScriptHookV.dll is imported") } && asi.warnings.contains { $0.contains("libcustom.dll") }, "missing dependency warnings")
+let x86 = PluginScriptAnalyzer.analyzeBinary(name: "Old.asi", data: makePE(machine: 0x14C, pe64: false, imports: ["KERNEL32.dll": ["Sleep"]]))
+check(x86.compatible64Bit == false && x86.warnings.contains { $0.contains("64-bit") }, "x86 ASI flagged incompatible")
+let net = PluginScriptAnalyzer.analyzeBinary(name: "Script.dll", data: makePE(machine: 0x14C, pe64: false, imports: ["mscoree.dll": ["_CorDllMain"]], clr: true))
+check(net.compatible64Bit == true && net.architecture.contains("AnyCPU"), ".NET AnyCPU is 64-bit compatible")
+check(net.kind.contains(".NET") && net.findings.contains { $0.contains("v4.0.30319") } && net.dependencies.contains("ScriptHookVDotNet3.dll"), ".NET assembly + SHVDN reference")
+check(PluginScriptAnalyzer.analyzeBinary(name: "x.dll", data: Data("not a pe".utf8)).warnings.first?.contains("MZ") == true, "non-PE rejected")
+if let extra = ProcessInfo.processInfo.environment["PE_SAMPLES"] {
+    for p in extra.split(separator: ":") {
+        let u = URL(fileURLWithPath: String(p))
+        let r = PluginScriptAnalyzer.analyzeBinary(name: u.lastPathComponent, data: try Data(contentsOf: u))
+        print("  real PE \(u.lastPathComponent): \(r.kind) | \(r.architecture) | deps \(r.dependencies) | \(r.findings.filter { $0.contains("runtime") || $0.contains("Exports") })")
+        check(r.warnings.allSatisfy { !$0.contains("Not a PE") }, "real PE parses: \(u.lastPathComponent)")
+    }
+}
+
+// MARK: Scripts / config
+print("== Scripts / config")
+let cs = PluginScriptAnalyzer.analyzeText(name: "Mod.cs", data: Data("using System;\nusing GTA;\nusing LemonUI;\npublic class Main : Script { public Main() { Tick += (o, e) => { var s = \"}\"; }; } }\n".utf8))
+check(cs.findings.contains { $0.contains("Script Hook V .NET") } && cs.findings.contains { $0.contains("Main") } && cs.warnings.isEmpty, "C# script analysis (brace in string ignored)")
+let ini = PluginScriptAnalyzer.analyzeText(name: "x.ini", data: Data("[A]\nkey=1\nKey = 2\nbroken line\n[B\n".utf8))
+check(ini.warnings.count == 3, "ini duplicate key + bad lines")
+check(PluginScriptAnalyzer.analyzeText(name: "x.json", data: Data("{\"etc\": true}".utf8)).warnings.isEmpty, "valid json")
+check(!PluginScriptAnalyzer.analyzeText(name: "x.json", data: Data("{bad".utf8)).warnings.isEmpty, "invalid json")
+check(PluginScriptAnalyzer.analyzeText(name: "a.lua", data: Data("local m = require(\"menu\")\n".utf8)).dependencies == ["menu"], "lua require")
+
+// MARK: Audio
+print("== Audio")
+func wav(rate: Int, seconds: Double) -> Data {
+    let n = Int(Double(rate) * seconds)
+    var d = Data("RIFF".utf8); d.append(Data(count: 4)); d.append(Data("WAVEfmt ".utf8))
+    var h = Data(count: 20); h.writeUInt32LE(16, at: 0); h.writeUInt16LE(1, at: 4); h.writeUInt16LE(1, at: 6); h.writeUInt32LE(UInt32(rate), at: 8)
+    h.writeUInt32LE(UInt32(rate * 2), at: 12); h.writeUInt16LE(2, at: 16); h.writeUInt16LE(16, at: 18); d.append(h)
+    d.append(Data("data".utf8)); var l = Data(count: 4); l.writeUInt32LE(UInt32(n * 2), at: 0); d.append(l); d.append(Data(count: n * 2))
+    return d
+}
+let wr = AudioEngine.inspect(name: "a.wav", data: wav(rate: 96_000, seconds: 0.5))
+check(wr.sampleRate == 96_000 && abs((wr.durationSeconds ?? 0) - 0.5) < 0.001 && !wr.warnings.isEmpty, "wav parse + 96 kHz warning")
+// AWC: synthetic, laid out per the public CodeWalker description (self-consistency test only).
+var awc = Data(count: 16)
+awc.writeUInt32LE(0x5441_4441, at: 0); awc.writeUInt16LE(1, at: 4); awc.writeUInt16LE(0, at: 6); awc.writeUInt32LE(1, at: 8)
+awc.append(Data(count: 4)); awc.writeUInt32LE(0x1234 | (2 << 29), at: 16)
+let fmtOff = 16 + 4 + 16, dataOff = fmtOff + 20, pcm = Data((0..<400).map { UInt8($0 & 0xFF) })
+func chunk(_ t: UInt8, _ size: Int, _ off: Int) -> Data { var c = Data(count: 8); let v = UInt64(t) << 56 | UInt64(size) << 28 | UInt64(off); for i in 0..<8 { c[i] = UInt8((v >> UInt64(8 * i)) & 0xFF) }; return c }
+awc.append(chunk(0xFA, 20, fmtOff)); awc.append(chunk(0x55, pcm.count, dataOff))
+var fmtc = Data(count: 20); fmtc.writeUInt32LE(200, at: 0); fmtc.writeUInt16LE(32_000, at: 8); fmtc[19] = 0
+awc.append(fmtc); awc.append(pcm); awc.writeUInt32LE(UInt32(dataOff), at: 12)
+let ar = AudioEngine.inspect(name: "x.awc", data: awc)
+check(ar.streams.count == 1 && ar.streams[0].id == 0x1234 && ar.streams[0].chunks.count == 2 && ar.sampleRate == 32_000, "AWC tables")
+let exported = try AudioEngine.exportPCMWav(awc: awc, stream: ar.streams[0])
+check(AudioEngine.inspect(name: "o.wav", data: exported).sampleRate == 32_000 && exported.suffix(400) == pcm, "AWC PCM -> WAV export")
+var encrypted = awc; encrypted[0] ^= 0x5A
+check(AudioEngine.inspect(name: "x.awc", data: encrypted).warnings.first?.contains("encrypted") == true, "encrypted AWC preserved")
+var lying = awc; lying.replaceSubrange(28..<36, with: chunk(0x55, 1 << 20, 10))
+check(AudioEngine.inspect(name: "x.awc", data: lying).streams.isEmpty, "out-of-range AWC chunk table refused")
+
+// MARK: RPF nested pipeline (outer mod.json + inner rpf with michael YTD)
+print("== RPF nested pipeline (outer mod.json + inner rpf with michael YTD)")
+let fixture = samples.appendingPathComponent("RPF7_Unencrypted_Test_Fixture.rpf")
+let innerEd = try RPF7ArchiveEditor(url: fixture)
+try innerEd.insert("vehshare.ytd", from: mURL)
+let innerURL = file("inner.rpf"); try innerEd.rebuild(to: innerURL); innerEd.cleanup()
+let outerEd = try RPF7ArchiveEditor(url: fixture)
+let modJSON = file("mod.json"); try Data("{\"etc\": true}".utf8).write(to: modJSON)
+try outerEd.insert("mod.json", from: modJSON)
+try outerEd.insert("x64/mods/assets.rpf", from: innerURL)
+let outerURL = file("outer.rpf"); try outerEd.rebuild(to: outerURL); outerEd.cleanup()
+let outerSHA = try StudioHash.sha256Hex(of: outerURL)
+var po = RPFTexturePipeline.Options(); po.policy = TextureReductionPolicy(maxEdge: 256)
+let scan = try RPFTexturePipeline.scan(outerURL, options: po, cancel: CancelFlag()) { _ in }
+check(scan.archives.count == 2 && scan.ytds.contains { $0.path.hasSuffix("vehshare.ytd") }, "pipeline scan finds nested YTD")
+let pr = try RPFTexturePipeline.optimize(outerURL, outputDirectory: tmp.appendingPathComponent("rpfout"), options: po, cancel: CancelFlag()) { _ in }
+check(pr.outputURL != nil && pr.reducedTextures >= 1 && pr.rebuilt.count == 2, "nested pipeline rebuilt both archives")
+check(try StudioHash.sha256Hex(of: outerURL) == outerSHA, "source archive untouched")
+check(RPF7ArchiveValidator.validate(pr.outputURL!).isEmpty, "output validates")
+let reo = try RPF7ArchiveEditor(url: pr.outputURL!)
+let innerOut = file("inner-out.rpf"); try reo.extract(reo.find("x64/mods/assets.rpf")!, to: innerOut)
+let mj = file("mj"); try reo.extract(reo.find("mod.json")!, to: mj)
+check(try Data(contentsOf: mj) == Data("{\"etc\": true}".utf8), "untouched member byte-identical")
+let rin = try RPF7ArchiveEditor(url: innerOut)
+let yOut = file("y.ytd"); try rin.extract(rin.find("vehshare.ytd")!, to: yOut)
+check(try YTDDocument.open(url: yOut, data: Data(contentsOf: yOut)).textures[0].width == 256, "reopened nested YTD reduced")
+check(try Data(contentsOf: file("y.ytd")) != mData, "YTD really changed")
+reo.cleanup(); rin.cleanup()
+let cancelled = CancelFlag(); cancelled.set()
+expectThrows("cancellation honoured") { _ = try RPFTexturePipeline.optimize(outerURL, outputDirectory: tmp.appendingPathComponent("c"), options: po, cancel: cancelled) { _ in } }
+
+// MARK: OIV parse, plan, install, rollback
+print("== OIV parse, plan, install, rollback")
+let assembly = """
+<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.1" id="{0}" target="Five">
+  <metadata><name>Test Pack</name><version><major>1</major><minor>2</minor></version><author><displayName>Tester</displayName></author>
+  <description><![CDATA[Demo]]></description></metadata>
+  <content>
+    <add source="Trainer.asi">Trainer.asi</add>
+    <add source="Trainer.asi">Trainer.asi</add>
+    <archive path="update\\update.rpf" createIfNotExist="False" type="RPF7">
+      <add source="michael.ytd">x64\\textures\\michael.ytd</add>
+      <delete>raw.bin</delete>
+      <archive path="x64\\mods\\assets.rpf" createIfNotExist="False" type="RPF7">
+        <add source="notes.txt">notes.txt</add>
+      </archive>
+    </archive>
+    <text path="dlclist.txt" createIfNotExist="True"><add append="Last">dlcpacks:/testpack/</add></text>
+    <xml path="update\\update.rpf\\common\\data\\dlclist.xml"><add xpath="/SMandatoryPacksData/Paths" append="Last"><Item>x</Item></add></xml>
+    <add source="missing.dat">missing.dat</add>
+  </content>
+</package>
+"""
+let oivURL = file("pack.oiv")
+let ow = try ZipArchiveWriter(creating: oivURL)
+try ow.add(path: "assembly.xml", data: Data(assembly.utf8))
+try ow.add(path: "content/Trainer.asi", data: makePE(machine: 0x8664, pe64: true, imports: ["ScriptHookV.dll": ["nativeInit"]]))
+try ow.add(path: "content/michael.ytd", data: mData)
+try ow.add(path: "content/notes.txt", data: Data("hello".utf8))
+_ = try ow.finish()
+let (pkg, pzip) = try OIVPackage.open(oivURL)
+check(pkg.name == "Test Pack" && pkg.version == "1.2" && pkg.author == "Tester" && pkg.target == "Five", "OIV metadata")
+check(pkg.operations.filter { $0.action == .add }.count == 5 && pkg.operations.contains { $0.action == .delete && $0.target == "raw.bin" }, "OIV operations")
+check(pkg.operations.contains { $0.archiveChain == ["update\\update.rpf", "x64\\mods\\assets.rpf"] && $0.target == "notes.txt" }, "nested archive chain")
+check(pkg.conflicts.count == 1 && pkg.unsupported.count == 1 && pkg.missingSources().map(\.target) == ["missing.dat"], "conflicts, unsupported, missing sources")
+expectThrows("malformed assembly") { _ = try OIVPackage.parse(assembly: Data("<package><content>".utf8)) }
+let game = tmp.appendingPathComponent("game", isDirectory: true)
+try FileManager.default.createDirectory(at: game.appendingPathComponent("update"), withIntermediateDirectories: true)
+try FileManager.default.copyItem(at: outerURL, to: game.appendingPathComponent("update/update.rpf"))
+// outer.rpf has raw.bin (from fixture) and x64/mods/assets.rpf.
+try Data("dlcpacks:/base/\n".utf8).write(to: game.appendingPathComponent("dlclist.txt"))
+let gameSHA = try StudioHash.sha256Hex(of: game.appendingPathComponent("update/update.rpf"))
+expectThrows("preflight refuses missing sources") { _ = try OIVInstaller.apply(pkg, zip: pzip, gameRoot: game) }
+check(try StudioHash.sha256Hex(of: game.appendingPathComponent("update/update.rpf")) == gameSHA && !FileManager.default.fileExists(atPath: game.appendingPathComponent("Trainer.asi").path), "preflight changed nothing")
+var complete = pkg; complete.operations.removeAll { $0.target == "missing.dat" }
+let ins = try OIVInstaller.apply(complete, zip: pzip, gameRoot: game)
+check(FileManager.default.fileExists(atPath: game.appendingPathComponent("Trainer.asi").path), "loose add")
+check(try String(contentsOf: game.appendingPathComponent("dlclist.txt"), encoding: .utf8) == "dlcpacks:/base/\ndlcpacks:/testpack/\n", "text append")
+let upd = try RPF7ArchiveEditor(url: game.appendingPathComponent("update/update.rpf"))
+check(upd.find("x64/textures/michael.ytd") != nil && upd.find("raw.bin") == nil, "archive add + delete")
+let inner2 = file("inner2.rpf"); try upd.extract(upd.find("x64/mods/assets.rpf")!, to: inner2); upd.cleanup()
+let in2 = try RPF7ArchiveEditor(url: inner2); check(in2.find("notes.txt") != nil && in2.find("vehshare.ytd") != nil, "nested archive add keeps existing"); in2.cleanup()
+check(ins.skipped.contains { $0.0.action == .unsupported } && ins.applied.count == 6, "unsupported reported, supported applied")
+try OIVInstaller.rollback(ins)
+check(try StudioHash.sha256Hex(of: game.appendingPathComponent("update/update.rpf")) == gameSHA, "rollback restores archive")
+check(!FileManager.default.fileExists(atPath: game.appendingPathComponent("Trainer.asi").path), "rollback removes created file")
+check(try String(contentsOf: game.appendingPathComponent("dlclist.txt"), encoding: .utf8) == "dlcpacks:/base/\n", "rollback restores text")
+
+// MARK: Universal analysis + optimisation of a ZIP mod
+print("== Universal analysis + optimisation of a ZIP mod")
+let modZip = file("mod.zip")
+let mz = try ZipArchiveWriter(creating: modZip)
+try mz.add(path: "stream/michael_de_santa.ytd", file: mURL)
+try mz.add(path: "stream/michael_de_santa.ytyp", file: ytypURL)
+try mz.add(path: "stream/michael_de_santa.ybn", file: michael.appendingPathComponent("michael_de_santa.ybn"))
+try mz.add(path: "stream/copy_of.ybn", file: michael.appendingPathComponent("michael_de_santa.ybn"))
+try mz.add(path: "dlc.rpf", file: outerURL)
+try mz.add(path: "Trainer.asi", data: makePE(machine: 0x8664, pe64: true, imports: ["ScriptHookV.dll": ["nativeInit"]]))
+try mz.add(path: "readme.txt", data: Data("hi".utf8))
+_ = try mz.finish()
+var uo = UniversalModEngine.Options(); uo.policy = TextureReductionPolicy(maxEdge: 256)
+let rep = try UniversalModEngine.analyze(modZip, options: uo)
+check(rep.files.contains { $0.path == "stream/michael_de_santa.ytd" && $0.reducibleTextures == 1 }, "analysis: loose YTD reducible")
+check(rep.files.contains { $0.path.hasPrefix("dlc.rpf/") && $0.path.hasSuffix("vehshare.ytd") }, "analysis: nested RPF members listed")
+check(rep.duplicates.contains { $0.contains("stream/copy_of.ybn") }, "analysis: duplicate detected")
+check(rep.files.contains { $0.path.hasSuffix(".ytyp") && $0.dependencies.contains("textureDictionary:michael_de_santa") }, "analysis: ytyp dependency resolved by name")
+check(rep.gpuBytesAfter < rep.gpuBytes, "analysis: estimated GPU saving")
+check(rep.markdown.contains("Estimated texture GPU memory"), "markdown report")
+let modSHA = try StudioHash.sha256Hex(of: modZip)
+let opt = try UniversalModEngine.optimize(modZip, outputDirectory: tmp.appendingPathComponent("modout"), options: uo)
+check(opt.outputURL?.pathExtension == "zip" && Set(opt.changedFiles) == ["stream/michael_de_santa.ytd", "dlc.rpf"], "optimise: changed files")
+check(try StudioHash.sha256Hex(of: modZip) == modSHA, "optimise: input untouched")
+let oz = try ZipArchiveReader(url: opt.outputURL!)
+check(oz.entries.count == 7, "optimise: every file exported")
+check(try oz.data(oz.entry("stream/michael_de_santa.ybn")!) == (try Data(contentsOf: michael.appendingPathComponent("michael_de_santa.ybn"))), "optimise: collision byte-identical")
+let oy = try oz.data(oz.entry("stream/michael_de_santa.ytd")!)
+check(try YTDDocument.open(url: mURL, data: oy).textures[0].width == 256, "optimise: YTD reduced and parses")
+let noop = try UniversalModEngine.optimize(modZip, outputDirectory: tmp.appendingPathComponent("noop"), options: UniversalModEngine.Options())
+check(noop.outputURL == nil, "optimise: nothing written when nothing changes")
+
+// Folder input -> ZIP output with the same layout.
+let folderOpt = try UniversalModEngine.optimize(michael, outputDirectory: tmp.appendingPathComponent("folderout"), options: uo)
+check(folderOpt.outputURL?.lastPathComponent == "Michael_De_Santa_Character_optimized.zip" && folderOpt.changedFiles == ["michael_de_santa.ytd"], "folder optimise -> zip")
+check(try ZipArchiveReader(url: folderOpt.outputURL!).entries.count == 4, "folder zip holds every file")
+
+print("engine runtime tests: \(passes) passed, \(failures) failed")
+exit(failures == 0 ? 0 : 1)

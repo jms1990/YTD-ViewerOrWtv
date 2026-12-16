@@ -47,16 +47,19 @@ class SwiftContract(unittest.TestCase):
         self.t = (SRC / "YTDMipOptimizer.swift").read_text()
 
     def test_engine_validates_by_full_reparse_and_byte_compare(self):
-        for tok in ["YTDDocument.open(url: sourceURL, data: rebuilt)", "old.data.subdata(in: p.skipBytes..<old.data.count)",
+        for tok in ["YTDDocument.open(url: sourceURL, data: rebuilt, allowEmbedded: isEmbedded)", "old.data.subdata(in: p.skipBytes..<old.data.count)",
                     "Data(count: p.oldBytes - p.newBytes)", "sharedStorageIDs", "Nothing was exported"]:
             self.assertIn(tok, self.t)
 
     def test_all_known_formats_are_handled_identically_to_the_parser(self):
-        parser = (SRC / "YTDPocketViewerApp.swift").read_text()
+        # Parser and optimizer share ONE layout table (TextureFormatInfo.layout in YTDCore.swift),
+        # so they cannot drift apart. The parser computes sizes through it, the optimizer delegates to it.
+        core = (SRC / "YTDCore.swift").read_text()
+        table = core[core.index("static func layout(_ format: UInt32)"):core.index("static func levelBytes")]
         for fmt in ["0x20374342", "case 21, 22, 31, 32:", "case 23, 24, 25, 26, 51:", "case 28, 50:"]:
-            self.assertIn(fmt, parser)
-        for fmt in ["0x20374342", "case 21, 22, 31, 32:", "case 23, 24, 25, 26, 51:", "case 28, 50:"]:
-            self.assertIn(fmt, self.t)
+            self.assertIn(fmt, table)
+        self.assertIn("TextureFormatInfo.chainBytes(format: format", core)
+        self.assertIn("TextureFormatInfo.layout(format)", self.t)
 
     def test_engine_and_slimmer_use_the_new_path_and_ui_exposes_it(self):
         core = (SRC / "ModOptimizerCore.swift").read_text()

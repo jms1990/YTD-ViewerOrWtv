@@ -24,6 +24,12 @@ struct TextureReductionPolicy: Equatable {
     var resample = false
     /// Texture ids the user deselected; always preserved unchanged.
     var skip: Set<Int> = []
+    /// Keep textures that look like normal maps (BC5 or *_n names) at full size.
+    var preserveNormalMaps = false
+    /// Keep textures that look like specular maps (*_s names) at full size.
+    var preserveSpecularMaps = false
+    /// Separate, usually smaller, limit for decal textures (names containing "decal"); nil = maxEdge.
+    var decalMaxEdge: Int? = nil
 }
 
 struct TextureReductionEntry: Identifiable {
@@ -65,16 +71,7 @@ enum TextureReduction {
     enum Decision { case reduce(Plan), keep(String) }
 
     /// Storage layout for formats whose size calculation is known. nil = format not handled.
-    static func layout(for format: UInt32) -> (bytesPerBlock: Int, blockCompressed: Bool)? {
-        switch format {
-        case 0x31545844, 0x31495441: return (8, true)                  // DXT1/BC1, ATI1/BC4
-        case 0x33545844, 0x35545844, 0x32495441, 0x20374342: return (16, true) // DXT3, DXT5, ATI2/BC5, BC7
-        case 21, 22, 31, 32: return (4, false)                          // 32-bit uncompressed
-        case 23, 24, 25, 26, 51: return (2, false)                      // 16-bit uncompressed
-        case 28, 50: return (1, false)                                  // 8-bit (A8, L8)
-        default: return nil
-        }
-    }
+    static func layout(for format: UInt32) -> (bytesPerBlock: Int, blockCompressed: Bool)? { TextureFormatInfo.layout(format) }
 
     static func levelSizes(width: Int, height: Int, mips: Int, bytesPerBlock: Int, blockCompressed: Bool) -> [Int] {
         var sizes: [Int] = []
@@ -88,6 +85,10 @@ enum TextureReduction {
 
     static func decide(_ t: YTDTexture, policy: TextureReductionPolicy) -> Decision {
         guard !policy.skip.contains(t.id) else { return .keep("not selected") }
+        if policy.preserveNormalMaps && t.isLikelyNormalMap { return .keep("normal map preserved by setting") }
+        if policy.preserveSpecularMaps && t.isLikelySpecularMap { return .keep("specular map preserved by setting") }
+        var policy = policy
+        if let decal = policy.decalMaxEdge, policy.caps[t.id] == nil, t.name.lowercased().contains("decal") { policy.caps[t.id] = decal }
         guard let fmt = layout(for: t.format) else { return .keep("format not supported for reduction") }
         guard t.width > 0, t.height > 0 else { return .keep("damaged dimensions, preserved") }
         guard t.depth <= 1 else { return .keep("volume/cube texture") }
@@ -194,19 +195,19 @@ extension YTDDocument {
             throw YTDError("No texture could be reduced (\(why)).")
         }
 
-        let compressed = try Self.deflateRaw(patched)
         var rebuilt = Data(originalFile.prefix(16))
-        rebuilt.append(compressed)
-        guard try Self.inflateRaw(rebuilt.subdata(in: 16..<rebuilt.count)) == patched else {
+        rebuilt.append(try Self.deflateRaw(patched))
+
+        // Full re-parse validation: the rebuilt file is inflated once, must reproduce the patched resource
+        // byte-for-byte, must parse again, and every texture must be exactly what the plan says
+        // (reduced textures keep byte-identical surviving mip levels). One inflate serves both checks.
+        let reopened = try YTDDocument.open(url: sourceURL, data: rebuilt, allowEmbedded: isEmbedded)
+        guard reopened.resourceData == patched else {
             throw YTDError("Rebuilt YTD failed its decompression round-trip check.")
         }
-
-        // Full re-parse validation: structure must parse again and every texture must be exactly
-        // what the plan says (reduced textures keep byte-identical surviving mip levels).
-        let reopened = try YTDDocument.open(url: sourceURL, data: rebuilt)
         guard reopened.textures.count == textures.count else { throw YTDError("Texture count changed after rebuild.") }
         for (old, new) in zip(textures, reopened.textures) {
-            guard old.name == new.name, old.format == new.format else { throw YTDError("Texture identity changed for \(old.name).") }
+            guard old.name == new.name, old.format == new.format, old.metadataOffset == new.metadataOffset else { throw YTDError("Texture identity changed for \(old.name).") }
             if let p = plans[old.id] {
                 guard new.width == p.newWidth, new.height == p.newHeight, new.mipLevels == p.newMips,
                       new.stride == p.newStride,

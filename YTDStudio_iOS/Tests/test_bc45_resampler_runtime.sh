@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-{ echo "import Foundation"; awk '/^enum BlockResampler/,/^}/' "$ROOT/YTDPocketViewer/GraphicsMemory.swift"; } > "$TMP/resampler.swift"
+cp "$ROOT/YTDPocketViewer/BlockResampler.swift" "$TMP/resampler.swift"
 cat > "$TMP/main.swift" <<'SWIFT'
 import Foundation
 func flat(_ v: UInt8) -> [UInt8] { [v, v, 0, 0, 0, 0, 0, 0] }

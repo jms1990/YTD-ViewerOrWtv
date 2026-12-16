@@ -21,122 +21,35 @@ struct GenericAssetInspectorView: View {
     @State private var characterFiles: [CharacterAssetCompanion] = []
     @State private var showModControlCenter = false
     @State private var showTextureOptimizer = false
+    @State private var engineReport: ModFileReport?
 
     private var ext: String { fileURL.pathExtension.lowercased() }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 7) {
-                        Label("ASSET INSPECTOR", systemImage: "doc.text.magnifyingglass")
-                            .font(.system(size: 10, weight: .black)).tracking(1.7)
-                            .foregroundStyle(.cyan)
-                        Text(fileURL.lastPathComponent)
-                            .font(.system(size: 18, weight: .bold))
-                            .textSelection(.enabled)
-                        Text(capabilityDescription)
-                            .font(.system(size: 12)).foregroundStyle(.white.opacity(0.58))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
-
-                    if let detection {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("FORMAT DETECTION")
-                                    .font(.system(size: 10, weight: .black)).tracking(1.4)
-                                    .foregroundStyle(.white.opacity(0.45))
-                                Spacer()
-                                Text(detection.confidence.rawValue.uppercased())
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(detection.confidence == .signatureVerified ? .green : .orange)
-                            }
-                            Text(detection.displayName)
-                                .font(.system(size: 15, weight: .bold))
-                            Text(detection.explanation)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.68))
-                        }
-                        .padding(15)
-                        .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
-                    }
-
-                    if CharacterAssetSetDetector.isCharacterResource(ext) {
-                        CharacterAssetSetPanel(files: characterFiles, currentURL: fileURL)
-                    }
-
-                    if ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "heic", "heif"].contains(ext) {
-                        Button { showTextureOptimizer = true } label: {
-                            Label("Optimize Texture / Image", systemImage: "arrow.down.right.and.arrow.up.left")
-                                .font(.system(size: 13, weight: .bold)).frame(maxWidth: .infinity).padding(13)
-                                .background(.cyan, in: RoundedRectangle(cornerRadius: 12)).foregroundStyle(.black)
-                        }
-                    }
-
-                    Button { showModControlCenter = true } label: {
-                        Label("Open Mod Control Center", systemImage: "slider.horizontal.3")
-                            .font(.system(size: 13, weight: .bold)).frame(maxWidth: .infinity).padding(13)
-                            .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    if let image {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("IMAGE PREVIEW").font(.system(size: 10, weight: .black)).tracking(1.4).foregroundStyle(.white.opacity(0.45))
-                            Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 340)
-                                .frame(maxWidth: .infinity).padding(12)
-                                .background(checkerboard, in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-
-                    if let textPreview {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("TEXT PREVIEW").font(.system(size: 10, weight: .black)).tracking(1.4).foregroundStyle(.white.opacity(0.45))
-                            ScrollView(.horizontal) {
-                                Text(textPreview).font(.system(size: 11, design: .monospaced))
-                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(12).background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-
-                    if ["obj", "dae", "scn", "usdz", "stl", "ply"].contains(ext) {
-                        Button { showModelWorkshop = true } label: {
-                            Label("Open in 3D Model Workshop", systemImage: "cube.transparent")
-                                .font(.system(size: 13, weight: .bold)).frame(maxWidth: .infinity).padding(14)
-                                .background(.cyan, in: RoundedRectangle(cornerRadius: 12)).foregroundStyle(.black)
-                        }
-                    }
-                    if ["xml", "meta", "ini", "cfg", "json", "txt", "dat", "ymt", "mtl", "lua", "cs", "js"].contains(ext) {
-                        Button { showMetadataEditor = true } label: {
-                            Label("Open Metadata Editor", systemImage: "chevron.left.forwardslash.chevron.right")
-                                .font(.system(size: 13, weight: .bold)).frame(maxWidth: .infinity).padding(14)
-                                .background(.cyan, in: RoundedRectangle(cornerRadius: 12)).foregroundStyle(.black)
-                        }
-                    }
-                    if let ddsDetails {
-                        Text(ddsDetails).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("FILE DETAILS").font(.system(size: 10, weight: .black)).tracking(1.4).foregroundStyle(.white.opacity(0.45))
-                        detail("Extension", ext.isEmpty ? "(none)" : "." + ext)
-                        detail("Detected format", detection?.displayName ?? "Unavailable")
-                        detail("Detection", detection?.confidence.rawValue ?? "Unavailable")
-                        detail("Size", ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))
-                        detail("Header", headerHex.isEmpty ? "Unavailable" : headerHex)
-                        detail("Processing", processingDescription)
-                    }
-                    .padding(15).background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
-
+                VStack(alignment: .leading, spacing: 14) {
+                    headerSection
+                    detectionSection
+                    engineSection
+                    characterSection
+                    textureActionSection
+                    modControlButton
+                    previewSection
+                    modelActionSection
+                    metadataActionSection
+                    ddsSection
+                    fileDetailsSection
                     Text(footerDescription)
-                        .font(.system(size: 11)).foregroundStyle(.orange.opacity(0.9))
-
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange.opacity(0.9))
                     ShareLink(item: fileURL) {
                         Label("Export / Share original file", systemImage: "square.and.arrow.up")
-                            .font(.system(size: 13, weight: .bold)).frame(maxWidth: .infinity).padding(14)
-                            .background(.cyan, in: RoundedRectangle(cornerRadius: 12)).foregroundStyle(.black)
+                            .font(.system(size: 13, weight: .bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(14)
+                            .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(.black)
                     }
                 }
                 .padding(16)
@@ -144,19 +57,163 @@ struct GenericAssetInspectorView: View {
             .background(Color(red: 0.035, green: 0.045, blue: 0.06).ignoresSafeArea())
             .navigationTitle("Asset Details")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .navigationBarTrailing) { Button("Done") { dismiss() } } }
-            .task { loadPreview() }
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task { loadPreview(); await loadEngineReport() }
             .sheet(isPresented: $showModelWorkshop) { ModelWorkshopView(initialURL: fileURL) }
             .sheet(isPresented: $showMetadataEditor) { MetadataResourceEditorView(fileURL: fileURL) }
             .sheet(isPresented: $showModControlCenter) { ModFormatControlCenterView(fileURL: fileURL) }
             .sheet(isPresented: $showTextureOptimizer) { TextureOptimizationView(sourceURL: fileURL) }
-            .alert("Could not inspect file", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
+            .alert("Could not inspect file", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
                 Button("OK", role: .cancel) { errorMessage = nil }
-            } message: { Text(errorMessage ?? "Unknown error") }
+            } message: {
+                Text(errorMessage ?? "Unknown error")
+            }
         }
     }
 
-    private var capabilityDescription: String {
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label("ASSET INSPECTOR", systemImage: "doc.text.magnifyingglass")
+                .font(.system(size: 10, weight: .black)).tracking(1.7)
+                .foregroundStyle(.cyan)
+            Text(fileURL.lastPathComponent)
+                .font(.system(size: 18, weight: .bold))
+                .textSelection(.enabled)
+            Text(capabilityDescription)
+                .font(.system(size: 12)).foregroundStyle(.white.opacity(0.58))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder private var detectionSection: some View {
+        if let detection {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("FORMAT DETECTION")
+                        .font(.system(size: 10, weight: .black)).tracking(1.4)
+                        .foregroundStyle(.white.opacity(0.45))
+                    Spacer()
+                    Text(detection.confidence.rawValue.uppercased())
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(detection.confidence == .signatureVerified ? .green : .orange)
+                }
+                Text(detection.displayName).font(.system(size: 15, weight: .bold))
+                Text(detection.explanation)
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.68))
+            }
+            .padding(15)
+            .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    @ViewBuilder private var characterSection: some View {
+        if CharacterAssetSetDetector.isCharacterResource(ext) {
+            CharacterAssetSetPanel(files: characterFiles, currentURL: fileURL)
+        }
+    }
+
+    @ViewBuilder private var textureActionSection: some View {
+        if ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "heic", "heif"].contains(ext) {
+            Button { showTextureOptimizer = true } label: {
+                Label("Optimize Texture / Image", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 13, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(13)
+                    .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.black)
+            }
+        }
+    }
+
+    private var modControlButton: some View {
+        Button { showModControlCenter = true } label: {
+            Label("Open Mod Control Center", systemImage: "slider.horizontal.3")
+                .font(.system(size: 13, weight: .bold))
+                .frame(maxWidth: .infinity).padding(13)
+                .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    @ViewBuilder private var previewSection: some View {
+        if let image {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("IMAGE PREVIEW")
+                    .font(.system(size: 10, weight: .black)).tracking(1.4)
+                    .foregroundStyle(.white.opacity(0.45))
+                Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 340)
+                    .frame(maxWidth: .infinity).padding(12)
+                    .background { checkerboard.clipShape(RoundedRectangle(cornerRadius: 12)) }
+            }
+        }
+        if let textPreview {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("TEXT PREVIEW")
+                    .font(.system(size: 10, weight: .black)).tracking(1.4)
+                    .foregroundStyle(.white.opacity(0.45))
+                ScrollView(.horizontal) {
+                    Text(textPreview).font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12).background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    @ViewBuilder private var modelActionSection: some View {
+        if ["obj", "dae", "scn", "usdz", "stl", "ply"].contains(ext) {
+            Button { showModelWorkshop = true } label: {
+                Label("Open in 3D Model Workshop", systemImage: "cube.transparent")
+                    .font(.system(size: 13, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(14)
+                    .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.black)
+            }
+        }
+    }
+
+    @ViewBuilder private var metadataActionSection: some View {
+        if ["xml", "meta", "ini", "cfg", "json", "txt", "dat", "ymt", "mtl", "lua", "cs", "js"].contains(ext) {
+            Button { showMetadataEditor = true } label: {
+                Label("Open Metadata Editor", systemImage: "chevron.left.forwardslash.chevron.right")
+                    .font(.system(size: 13, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(14)
+                    .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(.black)
+            }
+        }
+    }
+
+    @ViewBuilder private var ddsSection: some View {
+        if let ddsDetails {
+            Text(ddsDetails).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+        }
+    }
+
+    private var fileDetailsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("FILE DETAILS")
+                .font(.system(size: 10, weight: .black)).tracking(1.4)
+                .foregroundStyle(.white.opacity(0.45))
+            detail("Extension", ext.isEmpty ? "(none)" : "." + ext)
+            detail("Detected format", detection?.displayName ?? "Unavailable")
+            detail("Detection", detection?.confidence.rawValue ?? "Unavailable")
+            detail("Size", ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))
+            detail("Header", headerHex.isEmpty ? "Unavailable" : headerHex)
+            detail("Processing", processingDescription)
+        }
+        .padding(15)
+        .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+        private var capabilityDescription: String {
         switch ext {
         case "dds": return "DirectDraw Surface texture • BC1/BC2/BC3/BC4/BC5 and 32-bit decode preview"
         case "obj", "dae", "scn", "usdz", "stl", "ply": return "Interchange 3D model • SceneKit / Model I/O viewer and OBJ export"
@@ -208,6 +265,47 @@ struct GenericAssetInspectorView: View {
             Text(value).multilineTextAlignment(.trailing).textSelection(.enabled)
                 .foregroundStyle(.white).font(.system(size: 11, design: .monospaced))
         }.font(.system(size: 11))
+    }
+
+    @ViewBuilder private var engineSection: some View {
+        if let r = engineReport, !(r.summary.isEmpty && r.details.isEmpty && r.warnings.isEmpty) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("ENGINE ANALYSIS")
+                    .font(.system(size: 10, weight: .black)).tracking(1.4)
+                    .foregroundStyle(.white.opacity(0.45))
+                if !r.summary.isEmpty { Text(r.summary).font(.system(size: 13, weight: .bold)) }
+                ForEach(Array(r.details.prefix(40).enumerated()), id: \.offset) { item in
+                    Text(item.element).font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.75))
+                }
+                ForEach(Array(r.warnings.enumerated()), id: \.offset) { item in
+                    Label(item.element, systemImage: "exclamationmark.triangle").font(.system(size: 11)).foregroundStyle(.orange)
+                }
+                if !r.dependencies.isEmpty {
+                    Text("Depends on: " + r.dependencies.joined(separator: ", ")).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(15)
+            .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    /// Runs the format-specific engine (resource, metadata, audio, plugin, script) off the main thread.
+    private func loadEngineReport() async {
+        let url = fileURL
+        let options = StudioProcessingSettings.options()
+        let report: ModFileReport? = await Task.detached(priority: .userInitiated) { () -> ModFileReport? in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let work = try? StudioFiles.makeWorkDirectory("Inspect") else { return nil }
+            defer { try? FileManager.default.removeItem(at: work) }
+            var notes: [String] = []
+            let staged = UniversalModEngine.StagedFile(path: url.lastPathComponent, url: url)
+            let reports = try? UniversalModEngine.analyzeFile(staged, options: options, availableFiles: [], work: work,
+                                                              cancel: CancelFlag(), depth: UniversalModEngine.inspectorDepth, notes: &notes)
+            return reports?.first
+        }.value
+        engineReport = report
     }
 
     private func loadPreview() {

@@ -113,6 +113,7 @@ struct AppearanceSettingsView: View {
                     }
                     Button("Reset palette to selected style") { appearance.applyPreset(appearance.preset) }
                 }
+                ProcessingSettingsSection()
                 Section("Layout and readability") {
                     VStack(alignment: .leading) {
                         HStack { Text("Text size"); Spacer(); Text("\(Int(appearance.fontScale * 100))%") }

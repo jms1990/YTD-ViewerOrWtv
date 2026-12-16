@@ -21,198 +21,9 @@ struct YTDPocketViewerApp: App {
     }
 }
 
-struct YTDTexture: Identifiable {
-    let id: Int
-    let name: String
-    let width: Int
-    let height: Int
-    let depth: Int
-    let stride: Int
-    let format: UInt32
-    let mipLevels: Int
-    let data: Data
-    let graphicsDataOffset: Int
-    let metadataOffset: Int
-    let preview: UIImage?
-
-    /// Heuristic: BC5/ATI2 storage, or a conventional normal-map name suffix.
-    var isLikelyNormalMap: Bool {
-        let n = name.lowercased()
-        return format == 0x32495441 || ["_n", "_nm", "_nrm", "_normal", "_bump"].contains { n.hasSuffix($0) }
-    }
-
-    var formatName: String {
-        switch format {
-        case 0x31545844: return "DXT1 / BC1"
-        case 0x33545844: return "DXT3 / BC2"
-        case 0x35545844: return "DXT5 / BC3"
-        case 0x20374342: return "BC7"
-        case 0x31495441: return "ATI1 / BC4"
-        case 0x32495441: return "ATI2 / BC5"
-        case 21: return "A8R8G8B8"
-        case 22: return "X8R8G8B8"
-        case 32: return "A8B8G8R8"
-        default: return String(format: "Unknown (0x%08X)", format)
-        }
-    }
-}
-
-struct YTDOptimizationResult {
-    let data: Data
-    let optimizedTextures: Int
-    let skippedTextures: Int
-    let originalTextureBytes: Int
-    let optimizedTextureBytes: Int
-    let originalFileBytes: Int
-    let optimizedFileBytes: Int
-    var savedTextureBytes: Int { max(0, originalTextureBytes - optimizedTextureBytes) }
-    var savingsPercent: Double {
-        guard originalTextureBytes > 0 else { return 0 }
-        return Double(savedTextureBytes) / Double(originalTextureBytes) * 100
-    }
-}
-
-struct YTDDocument {
-    let version: UInt32
-    let systemFlags: UInt32
-    let graphicsFlags: UInt32
-    let decompressedSize: Int
-    let systemSize: Int
-    let resourceData: Data
-    let originalFile: Data
-    let textures: [YTDTexture]
-    let sha256: String
-    let sourceURL: URL
-
-    static func open(url: URL, data: Data) throws -> YTDDocument {
-        guard data.count >= 17 else { throw YTDError("File is too short to be an RSC7 resource.") }
-        guard data.prefix(4) == Data([0x52, 0x53, 0x43, 0x37]) else {
-            throw YTDError("Missing RSC7 signature. This is not a supported raw GTA V YTD resource.")
-        }
-
-        let version = try data.u32(4)
-        let sysFlags = try data.u32(8)
-        let gfxFlags = try data.u32(12)
-        guard version == 13 else {
-            throw YTDError("This build currently supports GTA V Legacy YTD version 13. Found version \(version).")
-        }
-        let systemSize = resourceSizeFromFlags(sysFlags)
-        let graphicsSize = resourceSizeFromFlags(gfxFlags)
-        guard systemSize > 0, graphicsSize > 0,
-              systemSize <= 256 * 1024 * 1024,
-              graphicsSize <= 256 * 1024 * 1024,
-              systemSize + graphicsSize <= 256 * 1024 * 1024 else {
-            throw YTDError("RSC7 page flags describe an invalid or oversized resource.")
-        }
-
-        let expanded = try inflateRaw(data.subdata(in: 16..<data.count))
-        guard expanded.count == systemSize + graphicsSize else {
-            throw YTDError("Decompressed size does not match the sizes calculated from the RSC7 page flags.")
-        }
-
-        let hashPointer = try expanded.u64(0x20)
-        let hashCount = Int(try expanded.u16(0x28))
-        let textureListPointer = try expanded.u64(0x30)
-        let textureCount = Int(try expanded.u16(0x38))
-        guard textureCount > 0, textureCount <= 4096, hashCount == textureCount else {
-            throw YTDError("Invalid YTD dictionary count or hash count.")
-        }
-
-        let hashOffset = try systemOffset(hashPointer, limit: systemSize)
-        let textureListOffset = try systemOffset(textureListPointer, limit: systemSize)
-        guard hashOffset + textureCount * 4 <= systemSize,
-              textureListOffset + textureCount * 8 <= systemSize else {
-            throw YTDError("YTD dictionary arrays extend beyond the system segment.")
-        }
-
-        var textures: [YTDTexture] = []
-        var seenMetadataOffsets = Set<Int>()
-        for index in 0..<textureCount {
-            let texturePointer = try expanded.u64(textureListOffset + index * 8)
-            let textureOffset = try systemOffset(texturePointer, limit: systemSize)
-            guard textureOffset + 0x78 <= systemSize,
-                  seenMetadataOffsets.insert(textureOffset).inserted else {
-                throw YTDError("Texture \(index + 1) has an invalid or duplicate metadata pointer.")
-            }
-
-            let namePointer = try expanded.u64(textureOffset + 0x28)
-            let nameOffset = try systemOffset(namePointer, limit: systemSize)
-            let name = try expanded.cString(at: nameOffset, limit: systemSize)
-            let width = Int(try expanded.u16(textureOffset + 0x50))
-            let height = Int(try expanded.u16(textureOffset + 0x52))
-            let depth = Int(try expanded.u16(textureOffset + 0x54))
-            let stride = Int(try expanded.u16(textureOffset + 0x56))
-            let format = try expanded.u32(textureOffset + 0x58)
-            let mipLevels = Int(expanded[textureOffset + 0x5D])
-            let dataPointer = try expanded.u64(textureOffset + 0x70)
-
-            let bytesPerBlock: Int
-            let blockCompressed: Bool
-            switch format {
-            case 0x31545844, 0x31495441:
-                bytesPerBlock = 8; blockCompressed = true
-            case 0x33545844, 0x35545844, 0x32495441, 0x20374342:
-                bytesPerBlock = 16; blockCompressed = true
-            case 21, 22, 31, 32:
-                bytesPerBlock = 4; blockCompressed = false
-            case 23, 24, 25, 26, 51:
-                bytesPerBlock = 2; blockCompressed = false
-            case 28, 50:
-                bytesPerBlock = 1; blockCompressed = false
-            default:
-                bytesPerBlock = 0; blockCompressed = false
-            }
-
-            let graphicsRelativeOffset = try graphicsRelativeOffset(dataPointer, graphicsSize: graphicsSize)
-            let graphicsDataOffset = systemSize + graphicsRelativeOffset
-            var fullSize = 0
-            var mipW = width
-            var mipH = height
-            for _ in 0..<mipLevels {
-                if blockCompressed {
-                    fullSize += ((mipW + 3) / 4) * ((mipH + 3) / 4) * bytesPerBlock
-                } else {
-                    fullSize += mipW * mipH * bytesPerBlock
-                }
-                mipW = max(1, mipW / 2)
-                mipH = max(1, mipH / 2)
-            }
-            let opaque = fullSize <= 0 || mipLevels <= 0 || fullSize > graphicsSize - graphicsRelativeOffset
-            if opaque {
-                // Size can't be computed: keep everything up to the next texture's data.
-                let next = (0..<textureCount).compactMap { i -> Int? in
-                    guard let p = try? expanded.u64(textureListOffset + i * 8),
-                          let o = try? Self.systemOffset(p, limit: systemSize),
-                          let q = try? expanded.u64(o + 0x70),
-                          let r = try? Self.graphicsRelativeOffset(q, graphicsSize: graphicsSize),
-                          r > graphicsRelativeOffset else { return nil }
-                    return r
-                }.min() ?? graphicsSize
-                fullSize = next - graphicsRelativeOffset
-            }
-            let pixelData = expanded.subdata(in: graphicsDataOffset..<(graphicsDataOffset + fullSize))
-            let baseSize = ((width + 3) / 4) * ((height + 3) / 4) * 8
-            let image = format == 0x31545844 && !opaque
-                ? decodeDXT1(Data(pixelData.prefix(baseSize)), width: width, height: height)
-                : nil
-
-            let storedHash = try expanded.u32(hashOffset + index * 4)
-            guard storedHash == joaat(name) else {
-                throw YTDError("Texture name hash mismatch for \(name). Parsing stopped to avoid displaying incorrect metadata.")
-            }
-            textures.append(YTDTexture(id: index, name: name, width: width, height: height,
-                                       depth: depth, stride: stride, format: format,
-                                       mipLevels: mipLevels, data: pixelData,
-                                       graphicsDataOffset: graphicsDataOffset, metadataOffset: textureOffset, preview: image))
-        }
-
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return YTDDocument(version: version, systemFlags: sysFlags, graphicsFlags: gfxFlags,
-                           decompressedSize: expanded.count, systemSize: systemSize,
-                           resourceData: expanded, originalFile: data, textures: textures,
-                           sha256: digest, sourceURL: url)
-    }
-
+// YTDTexture, YTDDocument, YTDError and the Data readers live in YTDCore.swift (Foundation-only,
+// compiled and tested on Linux as well). Image-based editing stays here because it needs UIKit.
+extension YTDDocument {
     func rebuildReplacing(textureID: Int, with image: UIImage) throws -> Data {
         guard let texture = textures.first(where: { $0.id == textureID }) else {
             throw YTDError("The selected texture no longer exists in this YTD.")
@@ -358,167 +169,6 @@ struct YTDDocument {
                                      originalFileBytes: originalFile.count,
                                      optimizedFileBytes: rebuilt.count)
     }
-
-    private static func systemOffset(_ pointer: UInt64, limit: Int) throws -> Int {
-        guard pointer >= 0x50000000 && pointer < 0x60000000 else {
-            throw YTDError(String(format: "Invalid system pointer 0x%llX.", pointer))
-        }
-        let offset = Int(pointer & 0x0FFFFFFF)
-        guard offset >= 0 && offset < limit else { throw YTDError("System pointer is outside its segment.") }
-        return offset
-    }
-
-    private static func graphicsRelativeOffset(_ pointer: UInt64, graphicsSize: Int) throws -> Int {
-        guard pointer >= 0x60000000 && pointer < 0x70000000 else {
-            throw YTDError(String(format: "Invalid graphics pointer 0x%llX.", pointer))
-        }
-        let offset = Int(pointer & 0x0FFFFFFF)
-        guard offset >= 0 && offset < graphicsSize else { throw YTDError("Graphics pointer is outside its segment.") }
-        return offset
-    }
-
-    private static func resourceSizeFromFlags(_ flags: UInt32) -> Int {
-        let pageCount =
-            Int((flags >> 27) & 1) * 1 +
-            Int((flags >> 26) & 1) * 2 +
-            Int((flags >> 25) & 1) * 4 +
-            Int((flags >> 24) & 1) * 8 +
-            Int((flags >> 17) & 0x7F) * 16 +
-            Int((flags >> 11) & 0x3F) * 32 +
-            Int((flags >> 7) & 0x0F) * 64 +
-            Int((flags >> 5) & 0x03) * 128 +
-            Int((flags >> 4) & 0x01) * 256
-        return (0x200 << Int(flags & 0x0F)) * pageCount
-    }
-
-    static func deflateRaw(_ input: Data) throws -> Data {
-        var outputLength = 0
-        let pointer = input.withUnsafeBytes { raw -> UnsafeMutablePointer<UInt8>? in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return ytd_deflate_raw(base, input.count, &outputLength)
-        }
-        guard let pointer, outputLength > 0, outputLength <= 256 * 1024 * 1024 else {
-            throw YTDError("Raw DEFLATE compression failed.")
-        }
-        let result = Data(bytes: pointer, count: outputLength)
-        ytd_free(pointer)
-        return result
-    }
-
-    static func inflateRaw(_ input: Data) throws -> Data {
-        var outputLength = 0
-        let pointer = input.withUnsafeBytes { raw -> UnsafeMutablePointer<UInt8>? in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return ytd_inflate_raw(base, input.count, &outputLength)
-        }
-        guard let pointer, outputLength > 0, outputLength <= 256 * 1024 * 1024 else {
-            throw YTDError("Raw DEFLATE decompression failed.")
-        }
-        let result = Data(bytes: pointer, count: outputLength)
-        ytd_free(pointer)
-        return result
-    }
-
-    private static func decodeDXT1(_ data: Data, width: Int, height: Int) -> UIImage? {
-        let blocksX = (width + 3) / 4
-        let blocksY = (height + 3) / 4
-        guard data.count >= blocksX * blocksY * 8 else { return nil }
-        var rgba = [UInt8](repeating: 0, count: width * height * 4)
-
-        func color565(_ v: UInt16) -> (UInt8, UInt8, UInt8) {
-            (UInt8((Int((v >> 11) & 31) * 255 + 15) / 31),
-             UInt8((Int((v >> 5) & 63) * 255 + 31) / 63),
-             UInt8((Int(v & 31) * 255 + 15) / 31))
-        }
-
-        data.withUnsafeBytes { raw in
-            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            for by in 0..<blocksY {
-                for bx in 0..<blocksX {
-                    let p = (by * blocksX + bx) * 8
-                    let c0 = UInt16(bytes[p]) | (UInt16(bytes[p + 1]) << 8)
-                    let c1 = UInt16(bytes[p + 2]) | (UInt16(bytes[p + 3]) << 8)
-                    let a = color565(c0), b = color565(c1)
-                    var palette: [(UInt8, UInt8, UInt8, UInt8)] = [
-                        (a.0,a.1,a.2,255), (b.0,b.1,b.2,255), (0,0,0,255), (0,0,0,255)
-                    ]
-                    if c0 > c1 {
-                        palette[2] = (UInt8((2*Int(a.0)+Int(b.0))/3), UInt8((2*Int(a.1)+Int(b.1))/3), UInt8((2*Int(a.2)+Int(b.2))/3), 255)
-                        palette[3] = (UInt8((Int(a.0)+2*Int(b.0))/3), UInt8((Int(a.1)+2*Int(b.1))/3), UInt8((Int(a.2)+2*Int(b.2))/3), 255)
-                    } else {
-                        palette[2] = (UInt8((Int(a.0)+Int(b.0))/2), UInt8((Int(a.1)+Int(b.1))/2), UInt8((Int(a.2)+Int(b.2))/2), 255)
-                        palette[3] = (0,0,0,0)
-                    }
-                    let indices = UInt32(bytes[p+4]) | (UInt32(bytes[p+5]) << 8) |
-                                  (UInt32(bytes[p+6]) << 16) | (UInt32(bytes[p+7]) << 24)
-                    for py in 0..<4 {
-                        for px in 0..<4 {
-                            let x = bx*4+px, y = by*4+py
-                            if x >= width || y >= height { continue }
-                            let c = palette[Int((indices >> UInt32(2*(py*4+px))) & 3)]
-                            let out = (y*width+x)*4
-                            rgba[out] = c.0; rgba[out+1] = c.1; rgba[out+2] = c.2; rgba[out+3] = c.3
-                        }
-                    }
-                }
-            }
-        }
-        let provider = CGDataProvider(data: Data(rgba) as CFData)
-        guard let provider, let cg = CGImage(width: width, height: height, bitsPerComponent: 8,
-             bitsPerPixel: 32, bytesPerRow: width*4, space: CGColorSpaceCreateDeviceRGB(),
-             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
-             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
-        return UIImage(cgImage: cg)
-    }
-
-    private static func joaat(_ value: String) -> UInt32 {
-        var hash: UInt32 = 0
-        for byte in value.lowercased().utf8 {
-            hash = hash &+ UInt32(byte)
-            hash = hash &+ (hash << 10)
-            hash ^= hash >> 6
-        }
-        hash = hash &+ (hash << 3)
-        hash ^= hash >> 11
-        hash = hash &+ (hash << 15)
-        return hash
-    }
-}
-
-struct YTDError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
-}
-
-extension Data {
-    mutating func writeUInt16LE(_ value: UInt16, at offset: Int) {
-        guard offset >= 0, offset + 2 <= count else { return }
-        self[offset] = UInt8(value & 0xFF)
-        self[offset + 1] = UInt8((value >> 8) & 0xFF)
-    }
-
-    func u16(_ o: Int) throws -> UInt16 {
-        guard o >= 0, o + 2 <= count else { throw YTDError("Read outside resource bounds.") }
-        return UInt16(self[o]) | (UInt16(self[o+1]) << 8)
-    }
-    func u32(_ o: Int) throws -> UInt32 {
-        guard o >= 0, o + 4 <= count else { throw YTDError("Read outside resource bounds.") }
-        return UInt32(self[o]) | (UInt32(self[o+1]) << 8) | (UInt32(self[o+2]) << 16) | (UInt32(self[o+3]) << 24)
-    }
-    func u64(_ o: Int) throws -> UInt64 {
-        guard o >= 0, o + 8 <= count else { throw YTDError("Read outside resource bounds.") }
-        return (0..<8).reduce(UInt64(0)) { $0 | (UInt64(self[o+$1]) << UInt64(8*$1)) }
-    }
-    func cString(at o: Int, limit: Int) throws -> String {
-        guard o >= 0, o < limit, limit <= count else { throw YTDError("String pointer outside system segment.") }
-        var end = o
-        while end < limit && self[end] != 0 { end += 1 }
-        guard end < limit, let value = String(data: subdata(in: o..<end), encoding: .utf8), !value.isEmpty else {
-            throw YTDError("Invalid or unterminated texture name.")
-        }
-        return value
-    }
 }
 
 /// Reads imported Files/iCloud/provider URLs while their security scope is active.
@@ -600,6 +250,7 @@ struct ContentView: View {
     @State private var showAppearanceSettings = false
     @State private var showCharacterPack = false
     @State private var showOptimizer = false
+    @State private var showModAnalyzer = false
 
     /// Opens the real iOS Files browser through UIKit (see ModDocumentPicker) for single-file open.
     private func presentFilePicker() {
@@ -682,6 +333,7 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showModProjects) { ModProjectWorkspaceView() }
             .fullScreenCover(isPresented: $showOptimizer) { ModOptimizerView() }
+            .fullScreenCover(isPresented: $showModAnalyzer) { ModAnalyzerView() }
             .sheet(isPresented: $showAppearanceSettings) { AppearanceSettingsView().environmentObject(appearance) }
             .sheet(isPresented: $showCharacterPack) {
                 CharacterSamplePackView { url in routeImportedFile(url) }
@@ -722,6 +374,13 @@ struct ContentView: View {
             }
             Text("Import YTD textures, or open ZIP, 7Z, RAR, OIV, TAR and CAB mod archives. Unencrypted RPF7 files support directory browsing and selected-entry opening; new OPEN archives can be built from Mod Projects.")
                 .font(.system(size: 13 * appearance.fontMultiplier)).foregroundStyle(appearance.textColor.opacity(0.65)).multilineTextAlignment(.center)
+            Button { showModAnalyzer = true } label: {
+                Label("Analyze & optimize any mod", systemImage: "list.bullet.rectangle.portrait").font(.system(size: 15, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(.vertical, 15)
+                    .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
+                    .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))
+                    .foregroundStyle(appearance.accentColor)
+            }
             Button { presentFilePicker() } label: {
                 Label("Open single file or archive", systemImage: "folder").font(.system(size: 15, weight: .bold))
                     .frame(maxWidth: .infinity).padding(.vertical, 15)

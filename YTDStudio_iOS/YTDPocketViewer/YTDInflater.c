@@ -116,3 +116,49 @@ uint8_t *ytd_deflate_raw_best(const uint8_t *input, size_t input_len, size_t *ou
     deflateEnd(&stream);
     return output;
 }
+
+/* ---- Streaming helpers (bounded memory) used by ZipArchive.swift ---- */
+struct ytd_zstream { z_stream z; int deflating; };
+
+void *ytd_stream_new(int deflating, int level) {
+    struct ytd_zstream *s = (struct ytd_zstream *)calloc(1, sizeof(struct ytd_zstream));
+    if (!s) return NULL;
+    s->deflating = deflating;
+    int rc = deflating ? deflateInit2(&s->z, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY)
+                       : inflateInit2(&s->z, -15);
+    if (rc != Z_OK) { free(s); return NULL; }
+    return s;
+}
+
+/* Returns 0 = more, 1 = stream end, negative = zlib error. finish only matters when deflating. */
+int ytd_stream_step(void *handle, const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap,
+                    int finish, size_t *consumed, size_t *produced) {
+    struct ytd_zstream *s = (struct ytd_zstream *)handle;
+    if (!s || in_len > 0x7FFFFFFF || out_cap > 0x7FFFFFFF) return -100;
+    s->z.next_in = (Bytef *)in; s->z.avail_in = (uInt)in_len;
+    s->z.next_out = out; s->z.avail_out = (uInt)out_cap;
+    int rc = s->deflating ? deflate(&s->z, finish ? Z_FINISH : Z_NO_FLUSH) : inflate(&s->z, Z_NO_FLUSH);
+    *consumed = in_len - s->z.avail_in;
+    *produced = out_cap - s->z.avail_out;
+    if (rc == Z_STREAM_END) return 1;
+    if (rc == Z_OK) return 0;
+    if (rc == Z_BUF_ERROR && (*consumed > 0 || *produced > 0)) return 0;
+    if (rc == Z_BUF_ERROR && in_len == 0 && !finish) return 0;
+    return rc < 0 ? rc : -101;
+}
+
+void ytd_stream_free(void *handle) {
+    struct ytd_zstream *s = (struct ytd_zstream *)handle;
+    if (!s) return;
+    if (s->deflating) deflateEnd(&s->z); else inflateEnd(&s->z);
+    free(s);
+}
+
+uint32_t ytd_crc32(uint32_t crc, const uint8_t *data, size_t len) {
+    while (len > 0) {
+        uInt chunk = len > 0x40000000 ? 0x40000000 : (uInt)len;
+        crc = (uint32_t)crc32(crc, data, chunk);
+        data += chunk; len -= chunk;
+    }
+    return crc;
+}

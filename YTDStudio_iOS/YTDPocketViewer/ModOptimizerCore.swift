@@ -263,13 +263,7 @@ enum ModProjectStore {
 
 // MARK: - Engine
 
-final class CancelFlag: @unchecked Sendable {
-    private let lock = NSLock(); private var value = false
-    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
-    func set() { lock.lock(); value = true; lock.unlock() }
-}
-
-struct EngineError: LocalizedError { let message: String; init(_ m: String) { message = m }; var errorDescription: String? { message } }
+// CancelFlag and EngineError live in StudioPlatform.swift.
 
 enum ModOptimizerEngine {
     /// Processes every non-excluded record. One file's failure never stops the batch; on failure the

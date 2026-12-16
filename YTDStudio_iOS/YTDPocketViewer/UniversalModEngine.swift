@@ -1,0 +1,427 @@
+import Foundation
+
+// Universal mod workflow: import (file, folder, ZIP, OIV, RPF incl. nested) -> identify every file ->
+// route each one to its specialised handler -> report dependencies, duplicates, graphics-memory use and
+// safe optimisation opportunities -> optionally apply texture reduction -> rebuild containers ->
+// validate -> export. Only texture data is ever modified automatically; audio, collision, navigation,
+// animation, scripts and binaries are analysed and preserved byte-for-byte.
+
+enum ModFileCategory: String, CaseIterable, Codable {
+    case textureDictionary = "Texture dictionary"
+    case modelWithTextures = "Model / particle resource"
+    case collisionOrNavigation = "Collision / navigation / animation"
+    case metadata = "Metadata (map, archetype, ymt)"
+    case otherResource = "Other GTA resource"
+    case archive = "RPF archive"
+    case package = "Package (OIV/ZIP)"
+    case audio = "Audio"
+    case plugin = "ASI / DLL plugin"
+    case script = "Script / configuration"
+    case image = "Image"
+    case other = "Other"
+
+    static func classify(_ path: String) -> ModFileCategory {
+        let ext = (path as NSString).pathExtension.lowercased()
+        switch ext {
+        case "ytd": return .textureDictionary
+        case "ydr", "ydd", "yft", "ypt": return .modelWithTextures
+        case "ybn", "ynv", "ynd", "ycd", "yld", "yed": return .collisionOrNavigation
+        case "ymap", "ytyp", "ymt", "ymf": return .metadata
+        case "yvr", "ywr", "ypdb", "yfd": return .otherResource
+        case "rpf": return .archive
+        case "oiv", "zip": return .package
+        case "awc", "rel", "wav", "ogg", "mp3": return .audio
+        case "asi", "dll": return .plugin
+        case "cs", "lua", "js", "ini", "cfg", "json", "xml", "meta", "txt", "vb": return .script
+        case "png", "jpg", "jpeg", "dds", "tga", "bmp": return .image
+        default: return .other
+        }
+    }
+}
+
+struct ModFileReport: Identifiable {
+    var id: String { path }
+    let path: String
+    let category: ModFileCategory
+    let bytes: Int64
+    var sha256: String = ""
+    var summary: String = ""
+    var details: [String] = []
+    var warnings: [String] = []
+    var dependencies: [String] = []
+    var textureCount = 0
+    var gpuBytes = 0
+    /// Estimated GPU bytes after applying the current policy (equal to gpuBytes when nothing changes).
+    var gpuBytesAfter = 0
+    var reducibleTextures = 0
+}
+
+struct ModAnalysisReport {
+    var source: String = ""
+    var files: [ModFileReport] = []
+    var notes: [String] = []
+    var duplicates: [[String]] = []
+    var unresolvedDependencies: [String] = []
+    var totalBytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
+    var gpuBytes: Int { files.reduce(0) { $0 + $1.gpuBytes } }
+    var gpuBytesAfter: Int { files.reduce(0) { $0 + $1.gpuBytesAfter } }
+    var reducibleTextures: Int { files.reduce(0) { $0 + $1.reducibleTextures } }
+    var counts: [(ModFileCategory, Int)] {
+        ModFileCategory.allCases.compactMap { c in let n = files.filter { $0.category == c }.count; return n > 0 ? (c, n) : nil }
+    }
+
+    /// Plain-text report suitable for sharing.
+    var markdown: String {
+        func mb(_ b: Int) -> String { String(format: "%.2f MB", Double(b) / 1_048_576) }
+        var s = "# YTD Studio mod analysis\n\nSource: \(source)\n\n"
+        s += "Files: \(files.count), total \(mb(Int(totalBytes)))\n\n"
+        s += "Estimated texture GPU memory: \(mb(gpuBytes)) -> \(mb(gpuBytesAfter)) with the selected policy "
+        s += "(\(reducibleTextures) texture(s) reducible). Estimates are computed from width, height, format and mip count; "
+        s += "they are not runtime measurements.\n\n"
+        for (c, n) in counts { s += "- \(c.rawValue): \(n)\n" }
+        if !duplicates.isEmpty { s += "\n## Duplicate files (identical SHA-256)\n" + duplicates.map { "- " + $0.joined(separator: ", ") }.joined(separator: "\n") + "\n" }
+        if !unresolvedDependencies.isEmpty {
+            s += "\n## References not found in this mod\nThese usually point at base-game assets; they are listed so missing files can be spotted.\n"
+            s += unresolvedDependencies.prefix(200).map { "- \($0)" }.joined(separator: "\n") + "\n"
+        }
+        if !notes.isEmpty { s += "\n## Notes\n" + notes.map { "- \($0)" }.joined(separator: "\n") + "\n" }
+        s += "\n## Files\n"
+        for f in files {
+            s += "\n### \(f.path)\n\(f.category.rawValue), \(f.bytes) bytes\(f.sha256.isEmpty ? "" : ", sha256 \(f.sha256.prefix(16))…")\n"
+            if !f.summary.isEmpty { s += f.summary + "\n" }
+            for d in f.details { s += "- \(d)\n" }
+            for w in f.warnings { s += "- ⚠️ \(w)\n" }
+            if !f.dependencies.isEmpty { s += "- Depends on: \(f.dependencies.joined(separator: ", "))\n" }
+        }
+        return s
+    }
+}
+
+enum UniversalModEngine {
+    typealias Progress = (String) -> Void
+    /// Depth used by single-file inspection: archives and packages list their members but are not expanded.
+    static let inspectorDepth = 99
+
+    struct Options {
+        var policy = TextureReductionPolicy(maxEdge: 2048)
+        var allowSwappedMagic = false
+        var includeEmbeddedTextures = true
+        /// Hard cap for ZIP/OIV expansion (zip-bomb guard).
+        var maxExpandedBytes: UInt64 = 8 << 30
+        var hashFiles = true
+    }
+
+    // MARK: Staging
+
+    /// A file to analyse: its display path and a local URL (extracted into `work` when needed).
+    struct StagedFile { let path: String; let url: URL }
+
+    static func stage(_ input: URL, work: URL, options: Options, cancel: CancelFlag, progress: Progress, notes: inout [String]) throws -> [StagedFile] {
+        var isDir: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: input.path, isDirectory: &isDir)
+        if isDir.boolValue {
+            let base = input.standardizedFileURL.path
+            let e = FileManager.default.enumerator(at: input, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
+            var out: [StagedFile] = []
+            while let u = e?.nextObject() as? URL {
+                if cancel.isSet { throw ZipError.cancelled }
+                guard (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                let rel = String(u.standardizedFileURL.path.dropFirst(base.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                out.append(StagedFile(path: rel, url: u))
+            }
+            return out.sorted { $0.path < $1.path }
+        }
+        let ext = input.pathExtension.lowercased()
+        if ext == "zip" || ext == "oiv" {
+            let zip = try ZipArchiveReader(url: input)
+            let declared = zip.entries.reduce(UInt64(0)) { $0 + $1.uncompressedSize }
+            guard declared <= options.maxExpandedBytes else { throw YTDError("The package expands to \(declared) bytes, above the safety limit.") }
+            let dest = work.appendingPathComponent("expanded", isDirectory: true)
+            progress("Extracting \(input.lastPathComponent)")
+            var skipped = 0
+            for e in zip.entries where !e.isDirectory {
+                if cancel.isSet { throw ZipError.cancelled }
+                guard StudioFiles.isSafeRelativePath(e.path) else { notes.append("Refused unsafe path \(e.path)"); continue }
+                do { try zip.extract(e, to: dest.appendingPathComponent(e.path), cancel: cancel) }
+                catch { notes.append("\(e.path): \(error.localizedDescription)"); skipped += 1 }
+            }
+            if skipped > 0 { notes.append("\(skipped) member(s) could not be extracted and were left out of the analysis.") }
+            return try stage(dest, work: work, options: options, cancel: cancel, progress: progress, notes: &notes)
+        }
+        return [StagedFile(path: input.lastPathComponent, url: input)]
+    }
+
+    // MARK: Analysis
+
+    static func analyze(_ input: URL, options: Options = Options(), cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> ModAnalysisReport {
+        let scoped = input.startAccessingSecurityScopedResource()
+        defer { if scoped { input.stopAccessingSecurityScopedResource() } }
+        let work = try StudioFiles.makeWorkDirectory("ModAnalysis")
+        defer { try? FileManager.default.removeItem(at: work) }
+        var report = ModAnalysisReport(source: input.lastPathComponent)
+        let files = try stage(input, work: work, options: options, cancel: cancel, progress: progress, notes: &report.notes)
+        MetaNames.register(assetNames: files.map { (($0.path as NSString).lastPathComponent as NSString).deletingPathExtension })
+
+        let allNames = Set(files.map { ($0.path as NSString).lastPathComponent.lowercased() })
+        for f in files {
+            if cancel.isSet { throw ZipError.cancelled }
+            progress("Analysing \(f.path)")
+            report.files += try studioAutoreleasepool { try analyzeFile(f, options: options, availableFiles: allNames, work: work, cancel: cancel, depth: 0, notes: &report.notes) }
+        }
+        // Duplicates.
+        if options.hashFiles {
+            let groups = Dictionary(grouping: report.files.filter { !$0.sha256.isEmpty && $0.bytes > 0 }, by: \.sha256)
+            report.duplicates = groups.values.filter { $0.count > 1 }.map { $0.map(\.path).sorted() }.sorted { $0[0] < $1[0] }
+        }
+        // Dependencies that do not resolve to a file in this mod.
+        let stems = Set(report.files.map { (($0.path as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased() })
+        let unresolved = Set(report.files.flatMap(\.dependencies).filter { dep in
+            let d = dep.lowercased()
+            if d.hasPrefix("0x") { return true }
+            if d.hasSuffix(".dll") || d.hasSuffix(".asi") { return !allNames.contains(d) && PluginScriptAnalyzer.knownLoaders[d] == nil }
+            if d.contains(":") { let name = String(d.split(separator: ":").last ?? ""); return !stems.contains(name) }
+            return false
+        })
+        report.unresolvedDependencies = unresolved.sorted()
+        return report
+    }
+
+    static func analyzeFile(_ f: StagedFile, options: Options, availableFiles: Set<String>, work: URL, cancel: CancelFlag, depth: Int, notes: inout [String]) throws -> [ModFileReport] {
+        let size = StudioFiles.size(f.url)
+        let cat = ModFileCategory.classify(f.path)
+        var r = ModFileReport(path: f.path, category: cat, bytes: size)
+        if options.hashFiles { r.sha256 = (try? StudioHash.sha256Hex(of: f.url)) ?? "" }
+        let ext = f.url.pathExtension.lowercased()
+        switch cat {
+        case .textureDictionary, .modelWithTextures:
+            texture(&r, url: f.url, options: options, embedded: cat == .modelWithTextures)
+            if cat == .modelWithTextures { inspectResource(&r, url: f.url, includeTextures: false) }
+        case .collisionOrNavigation, .metadata, .otherResource:
+            inspectResource(&r, url: f.url, includeTextures: false)
+            if cat == .collisionOrNavigation { r.details.append("Safety-critical data: analysed only, never modified automatically.") }
+        case .archive:
+            return try rpf(f, report: r, options: options, availableFiles: availableFiles, work: work, cancel: cancel, depth: depth, notes: &notes)
+        case .package:
+            if ext == "oiv", let (pkg, _) = try? OIVPackage.open(f.url) {
+                r.summary = "OpenIV package \"\(pkg.name)\" \(pkg.version) by \(pkg.author)"
+                r.details.append("\(pkg.operations.count) install operation(s); \(pkg.unsupported.count) not supported for automatic install")
+                for (k, ops) in pkg.conflicts { r.warnings.append("Conflict: \(ops.count) operations target \(k.replacingOccurrences(of: "|", with: " ▸ "))") }
+                for m in pkg.missingSources() { r.warnings.append("Missing source content/\(m.source ?? "")") }
+                r.dependencies += Set(pkg.operations.compactMap { $0.archiveChain.first }).sorted()
+            } else if let zip = try? ZipArchiveReader(url: f.url) {
+                r.summary = "ZIP with \(zip.entries.count) member(s)"
+                if depth < 2 {
+                    let sub = work.appendingPathComponent("nested-\(UUID().uuidString)", isDirectory: true)
+                    defer { try? FileManager.default.removeItem(at: sub) }
+                    var reports = [r]
+                    for e in zip.entries where !e.isDirectory && StudioFiles.isSafeRelativePath(e.path) {
+                        let u = sub.appendingPathComponent(e.path)
+                        guard (try? zip.extract(e, to: u, cancel: cancel)) != nil else { continue }
+                        reports += try analyzeFile(StagedFile(path: f.path + "/" + e.path, url: u), options: options, availableFiles: availableFiles, work: work, cancel: cancel, depth: depth + 1, notes: &notes)
+                        try? FileManager.default.removeItem(at: u)
+                    }
+                    return reports
+                }
+            } else { r.warnings.append("Not a readable ZIP/OIV.") }
+        case .audio:
+            if let d = try? Data(contentsOf: f.url, options: .mappedIfSafe) {
+                let a = AudioEngine.inspect(name: f.path, data: d)
+                r.summary = a.format
+                r.details += a.facts.map { "\($0.0): \($0.1)" }
+                if let t = a.durationSeconds { r.details.append(String(format: "Duration: %.1f s", t)) }
+                if !a.streams.isEmpty { r.details.append("\(a.streams.count) stream(s): " + a.streams.prefix(8).map { String(format: "0x%08X %@", $0.id, $0.codecName) }.joined(separator: ", ")) }
+                r.warnings += a.warnings
+            }
+        case .plugin:
+            if let d = try? Data(contentsOf: f.url, options: .mappedIfSafe) {
+                let p = PluginScriptAnalyzer.analyzeBinary(name: f.path, data: d, availableFiles: availableFiles)
+                r.summary = "\(p.kind), \(p.architecture)"
+                r.details += p.findings; r.warnings += p.warnings; r.dependencies += p.dependencies
+                r.details.append("Static analysis only: this does not prove the plugin works in a given GTA V build.")
+            }
+        case .script:
+            if size <= 8 << 20, let d = try? Data(contentsOf: f.url) {
+                let p = PluginScriptAnalyzer.analyzeText(name: f.path, data: d)
+                r.summary = p.kind; r.details += p.findings; r.warnings += p.warnings; r.dependencies += p.dependencies
+            }
+        case .image, .other:
+            r.summary = cat.rawValue
+        }
+        return [r]
+    }
+
+    private static func texture(_ r: inout ModFileReport, url: URL, options: Options, embedded: Bool) {
+        guard options.includeEmbeddedTextures || !embedded else { return }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { r.warnings.append("Unreadable."); return }
+        if let h = RSC7Header.read(data), h.virtualSize > StudioMemory.maxInMemoryResourceBytes {
+            r.warnings.append("Too large to open safely in memory on this device (\(h.virtualSize) bytes inflated)."); return
+        }
+        do {
+            let doc = try YTDDocument.open(url: url, data: data, allowEmbedded: embedded)
+            let plan = doc.planTextureReduction(policy: options.policy)
+            r.textureCount = doc.textures.count
+            for (t, d) in plan {
+                let before = t.estimatedGPUBytes ?? t.data.count
+                r.gpuBytes += before
+                switch d {
+                case .reduce(let p): r.gpuBytesAfter += p.newBytes; r.reducibleTextures += 1
+                    r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips -> \(p.newWidth)×\(p.newHeight)")
+                case .keep(let why): r.gpuBytesAfter += before
+                    r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips — kept (\(why))")
+                }
+                if max(t.width, t.height) > 4096 { r.warnings.append("\(t.name) is \(t.width)×\(t.height): oversized for most hardware.") }
+            }
+            r.summary = "\(doc.textures.count) texture(s)" + (embedded ? " in \(doc.dictionaryOffsets.count) embedded dictionar\(doc.dictionaryOffsets.count == 1 ? "y" : "ies")" : "")
+                + String(format: ", est. GPU %.2f MB", Double(r.gpuBytes) / 1_048_576)
+        } catch {
+            if !embedded { r.warnings.append(error.localizedDescription) }
+        }
+    }
+
+    private static func inspectResource(_ r: inout ModFileReport, url: URL, includeTextures: Bool) {
+        let i = GTAResourceInspector.inspect(url)
+        if r.summary.isEmpty { r.summary = (i.kind?.title ?? "Resource") + (i.header.map { " (RSC7 v\($0.version))" } ?? "") }
+        r.details += i.facts.filter { !$0.0.hasPrefix("Pointers") }.map { "\($0.0): \($0.1)" }
+        r.warnings += i.warnings
+        r.dependencies += i.dependencies.map { "\($0.role.rawValue):\(MetaNames.assetName($0.hash))" }
+        r.dependencies = Array(Set(r.dependencies)).sorted()
+    }
+
+    private static func rpf(_ f: StagedFile, report: ModFileReport, options: Options, availableFiles: Set<String>, work: URL, cancel: CancelFlag, depth: Int, notes: inout [String]) throws -> [ModFileReport] {
+        var r = report
+        guard let magic = RPF7ArchiveEditor.diagnoseMagic(f.url) else {
+            r.warnings.append("Not an RPF7 archive or encrypted header; preserved."); return [r]
+        }
+        if magic == .swapped && !options.allowSwappedMagic {
+            r.warnings.append("Header magic is byte-swapped (7FPR). Enable 7FPR handling to look inside; the file is preserved.")
+            return [r]
+        }
+        let editor: RPF7ArchiveEditor
+        do { editor = try RPF7ArchiveEditor(url: f.url, workDirectory: work.appendingPathComponent("rpf-\(UUID().uuidString)"), allowSwappedMagic: options.allowSwappedMagic) }
+        catch { r.warnings.append(error.localizedDescription); return [r] }
+        defer { editor.cleanup() }
+        let members = editor.walk().filter { $0.kind != .directory }
+        r.summary = "RPF7 archive (\(magic == .swapped ? "7FPR" : "RPF7")), \(members.count) file(s)"
+        guard depth < RPFTexturePipeline.maxDepth else {
+            if depth != inspectorDepth { r.warnings.append("Nested deeper than \(RPFTexturePipeline.maxDepth) archives; not opened.") }
+            return [r]
+        }
+        var reports = [r]
+        for n in members {
+            if cancel.isSet { throw ZipError.cancelled }
+            if n.encrypted != 0 { reports.append(ModFileReport(path: f.path + "/" + n.path, category: ModFileCategory.classify(n.path), bytes: Int64(n.storedLength), warnings: ["Encrypted member, preserved"])); continue }
+            let tmp = work.appendingPathComponent("m-\(UUID().uuidString)-\(n.name)")
+            do { try editor.extract(n, to: tmp) } catch { notes.append("\(f.path)/\(n.path): \(error.localizedDescription)"); continue }
+            reports += try analyzeFile(StagedFile(path: f.path + "/" + n.path, url: tmp), options: options, availableFiles: availableFiles, work: work, cancel: cancel, depth: depth + 1, notes: &notes)
+            try? FileManager.default.removeItem(at: tmp)
+        }
+        return reports
+    }
+
+    // MARK: Optimisation
+
+    struct OptimizeResult {
+        var outputURL: URL?
+        var changedFiles: [String] = []
+        var preservedFiles = 0
+        var log: [String] = []
+        var inputBytes: Int64 = 0, outputBytes: Int64 = 0
+        var gpuBytesBefore = 0, gpuBytesAfter = 0
+    }
+
+    /// Writes an optimised copy of the mod into `outputDirectory`: a folder becomes a folder, a ZIP/OIV
+    /// becomes a ZIP/OIV with the same layout, a single RPF/YTD becomes a single file. The input is
+    /// never modified (its SHA-256 is checked before and after). Nothing is written when nothing changes.
+    static func optimize(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
+        let scoped = input.startAccessingSecurityScopedResource()
+        defer { if scoped { input.stopAccessingSecurityScopedResource() } }
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        _ = fm.fileExists(atPath: input.path, isDirectory: &isDir)
+        let before = isDir.boolValue ? nil : try StudioHash.sha256Hex(of: input)
+        let work = try StudioFiles.makeWorkDirectory("ModOptimize")
+        defer { try? fm.removeItem(at: work) }
+        var result = OptimizeResult()
+        var notes: [String] = []
+        let files = try stage(input, work: work, options: options, cancel: cancel, progress: progress, notes: &notes)
+        result.log += notes
+        let staged = work.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+
+        for f in files {
+            if cancel.isSet { throw ZipError.cancelled }
+            let dst = staged.appendingPathComponent(f.path)
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            result.inputBytes += StudioFiles.size(f.url)
+            let cat = ModFileCategory.classify(f.path)
+            var replaced = false
+            switch cat {
+            case .textureDictionary, .modelWithTextures:
+                progress("Optimising \(f.path)")
+                if let data = try? Data(contentsOf: f.url, options: .mappedIfSafe),
+                   (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
+                   let doc = try? YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) {
+                    let plan = doc.planTextureReduction(policy: options.policy)
+                    result.gpuBytesBefore += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                    if plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) {
+                        let red = try doc.reduceTextures(policy: options.policy)   // re-parses and validates its output
+                        try red.data.write(to: dst, options: .atomic)
+                        result.gpuBytesAfter += red.entries.reduce(0) { $0 + $1.newBytes }
+                        result.changedFiles.append(f.path); replaced = true
+                        result.log.append("\(f.path): \(red.summary)")
+                    } else {
+                        result.gpuBytesAfter += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                    }
+                }
+            case .archive:
+                progress("Optimising archive \(f.path)")
+                var o = RPFTexturePipeline.Options()
+                o.allowSwappedMagic = options.allowSwappedMagic; o.policy = options.policy; o.includeEmbedded = options.includeEmbeddedTextures
+                let outDir = work.appendingPathComponent("rpf-\(UUID().uuidString)", isDirectory: true)
+                do {
+                    let rep = try RPFTexturePipeline.optimize(f.url, outputDirectory: outDir, options: o, cancel: cancel) { progress($0) }
+                    if let out = rep.outputURL {
+                        try fm.moveItem(at: out, to: dst); replaced = true
+                        result.changedFiles.append(f.path)
+                        result.log.append("\(f.path): \(rep.reducedTextures) texture(s) reduced, rebuilt \(rep.rebuilt.joined(separator: ", "))")
+                    }
+                } catch { result.log.append("\(f.path): preserved (\(error.localizedDescription))") }
+            default: break
+            }
+            if !replaced {
+                try fm.copyItem(at: f.url, to: dst)
+                result.preservedFiles += 1
+            }
+        }
+        if let before, try StudioHash.sha256Hex(of: input) != before {
+            throw YTDError("The original changed during processing; output discarded.")
+        }
+        guard !result.changedFiles.isEmpty else {
+            result.log.append("Nothing needed optimising with these settings; no output was written.")
+            return result
+        }
+        // Preserved files must be byte-identical to their sources.
+        for f in files where !result.changedFiles.contains(f.path) {
+            guard try StudioHash.sha256Hex(of: staged.appendingPathComponent(f.path)) == (try StudioHash.sha256Hex(of: f.url)) else {
+                throw YTDError("Integrity check failed for preserved file \(f.path); nothing was exported.")
+            }
+        }
+        try fm.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let base = input.deletingPathExtension().lastPathComponent + "_optimized"
+        let ext = input.pathExtension.lowercased()
+        let out: URL
+        if isDir.boolValue || ext == "zip" || ext == "oiv" {
+            // Folders are exported as a ZIP with the same layout (iOS can save/share a file, not a folder).
+            out = StudioFiles.uniqueURL(in: outputDirectory, name: base + "." + (isDir.boolValue ? "zip" : ext))
+            let w = try ZipArchiveWriter(creating: out)
+            for f in files { try w.add(path: f.path, file: staged.appendingPathComponent(f.path), compress: true) }
+            _ = try w.finish()
+        } else {
+            out = StudioFiles.uniqueURL(in: outputDirectory, name: base + (ext.isEmpty ? "" : "." + ext))
+            try fm.moveItem(at: staged.appendingPathComponent(files[0].path), to: out)
+        }
+        result.outputURL = out
+        result.outputBytes = StudioFiles.size(out)
+        return result
+    }
+}

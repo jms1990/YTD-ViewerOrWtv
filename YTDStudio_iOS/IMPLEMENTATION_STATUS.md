@@ -1,4 +1,6 @@
-# IMPLEMENTATION_STATUS.md
+# IMPLEMENTATION_STATUS.md (Phase 1–3 history)
+
+> Superseded by the repository-root `IMPLEMENTATION_STATUS.md` (Session 4 onward). Kept unchanged below as history.
 Read this first in every session. Update it after every phase. A feature is only "Completed" if implemented AND tested; the evidence level is stated for each.
 
 Evidence levels: **TESTED-PY** = passes in the Python reference suite run in the sandbox. **WRITTEN-UNBUILT** = Swift written but never compiled. **TESTED-SWIFT** = compiled with Swift 6.0.3 on Linux and run (not yet on iOS/macOS). **NEEDS-GAME** = requires loading in real GTA V.

@@ -3,15 +3,17 @@ name: Build YTD Studio IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [main, master, "claude/**"]
+    tags: ["v*"]
+  pull_request:
 
 permissions:
-  contents: read
+  contents: write   # only used by the tag-release step
 
 jobs:
   build-ipa:
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
@@ -21,6 +23,10 @@ jobs:
         run: |
           xcodebuild -version
           xcodebuild -showsdks | grep iOS
+          swiftc --version
+
+      - name: Verify source archive is in sync with YTDStudio_iOS/
+        run: python3 scripts/source_archive.py check
 
       - name: Extract iOS project
         run: |
@@ -42,292 +48,75 @@ jobs:
           fi
           SOURCE_ROOT="$(dirname "$PROJECT")"
 
-          # The archive's folder label is stale (_8), but the source must contain
-          # the Milestone 17 implementation before we allow an IPA build.
+          # The archive's folder label is stale (_8); the content must contain the Milestone 17
+          # implementation and every later engine before an IPA build is allowed.
           for required in \
             "MILESTONE_17_MOD_SLIMMER.md" \
             "Tests/test_milestone17_mod_slimmer.py" \
-            "YTDPocketViewer/ModSlimmerView.swift"; do
+            "YTDPocketViewer/ModSlimmerView.swift" \
+            "YTDPocketViewer/RPF7ArchiveEditor.swift" \
+            "YTDPocketViewer/RPFTexturePipeline.swift" \
+            "YTDPocketViewer/RPFPipelineView.swift" \
+            "YTDPocketViewer/YTDCore.swift" \
+            "YTDPocketViewer/GTAResourceEngine.swift" \
+            "YTDPocketViewer/UniversalModEngine.swift" \
+            "YTDPocketViewer/ModAnalyzerView.swift" \
+            "Tests/test_engines_runtime.sh"; do
             if [ ! -f "$SOURCE_ROOT/$required" ]; then
-              echo "ERROR: Expected Milestone 17 source file is missing: $required"
-              echo "Archive root: $SOURCE_ROOT"
+              echo "ERROR: Expected source file is missing: $required"
               find "$RUNNER_TEMP/ytd-source" -maxdepth 3 -type f | sort | head -200
               exit 1
             fi
           done
 
+          # Every Swift/C source in the app folder must be compiled into the app target
+          # (BinaryHexEditorView.swift is a known, documented, unused file).
+          PBX="$PROJECT/project.pbxproj"
+          missing=0
+          for f in "$SOURCE_ROOT"/YTDPocketViewer/*.swift "$SOURCE_ROOT"/YTDPocketViewer/*.c; do
+            name="$(basename "$f")"
+            [ "$name" = "BinaryHexEditorView.swift" ] && continue
+            if ! grep -q "$name in Sources" "$PBX"; then echo "ERROR: $name is not in the app target"; missing=1; fi
+          done
+          [ "$missing" = 0 ]
+
           ROOT_NAME="$(basename "$SOURCE_ROOT")"
           if [ "$ROOT_NAME" = "YTDStudio_iOS_Milestone_8" ]; then
             NORMALIZED_ROOT="$RUNNER_TEMP/ytd-source/YTDStudio_iOS_Milestone_17"
             mv "$SOURCE_ROOT" "$NORMALIZED_ROOT"
-            PROJECT="$NORMALIZED_ROOT/YTDPocketViewer.xcodeproj"
             SOURCE_ROOT="$NORMALIZED_ROOT"
             echo "Normalized stale archive folder label from _8 to _17"
           fi
+          echo "PROJECT_DIR=$SOURCE_ROOT" >> "$GITHUB_ENV"
+          echo "Verified source at $SOURCE_ROOT"
 
-          PROJECT_DIR="$SOURCE_ROOT"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Verified Milestone 17 source at $PROJECT_DIR"
-
-          # Fix the SceneKit / Model I/O bridge used by the 3D asset preview.
-          MODEL_FILE="$PROJECT_DIR/YTDPocketViewer/ModelWorkshopView.swift"
-          if [ -f "$MODEL_FILE" ]; then
-            python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); s=p.read_text(); s=s if "import SceneKit.ModelIO" in s else s.replace("import SceneKit"+chr(10), "import SceneKit"+chr(10)+"import SceneKit.ModelIO"+chr(10), 1); p.write_text(s)' "$MODEL_FILE"
-          else
-            echo "ERROR: ModelWorkshopView.swift not found at $MODEL_FILE"
-            exit 1
-          fi
-
-          # Apply targeted Swift compiler fixes to the extracted source archive.
-          python3 - "$PROJECT_DIR/YTDPocketViewer" <<'PY'
-          from pathlib import Path
-          import re, sys
-          root = Path(sys.argv[1])
-
-          # Make DDS channel scaling explicit; Swift otherwise times out type-checking this expression.
-          dds = root / "TextureDDSDecoder.swift"
-          source = dds.read_text()
-          old = "        return UInt8(min(255, (((raw & mask) >> shift) * 255 + maxValue/2) / max(1,maxValue)))"
-          new = """        let scaled = UInt64((raw & mask) >> shift)
-                  let maximum = UInt64(maxValue)
-                  let numerator = scaled * 255 + maximum / 2
-                  let denominator = max(UInt64(1), maximum)
-                  let normalized = numerator / denominator
-                  return UInt8(min(UInt64(255), normalized))"""
-          if old in source:
-              source = source.replace(old, new, 1)
-              dds.write_text(source)
-              print("Replaced complex DDS channel expression with explicit UInt64 steps")
-          elif "let normalized = numerator / denominator" not in source:
-              raise SystemExit("Could not locate DDS channel expression for compiler fix")
-
-          # The RPF archive item initializer does not accept an rpfIndex parameter.
-          imported = root / "ImportedFileWorkspaceView.swift"
-          source = imported.read_text()
-          source = source.replace(", rpfIndex: item.index", "")
-          count = 1 if "rpfIndex: item.index" not in source else 0
-          if count == 0 and "rpfIndex: item.index" in source:
-              raise SystemExit("Could not remove the rpfIndex initializer argument")
-          imported.write_text(source)
-          print(f"Removed unsupported rpfIndex argument ({count} replacement(s))")
-
-          # Break the large SwiftUI inspector body into smaller independently-typed views.
-          inspector = root / "GenericAssetInspectorView.swift"
-          source = inspector.read_text()
-          begin = source.index("    var body: some View {")
-          finish = source.index("    private var capabilityDescription: String {", begin)
-          replacement = """    var body: some View {
-                  NavigationStack {
-                      ScrollView {
-                          VStack(alignment: .leading, spacing: 14) {
-                              headerSection
-                              detectionSection
-                              characterSection
-                              textureActionSection
-                              modControlButton
-                              previewSection
-                              modelActionSection
-                              metadataActionSection
-                              ddsSection
-                              fileDetailsSection
-                              Text(footerDescription)
-                                  .font(.system(size: 11))
-                                  .foregroundStyle(.orange.opacity(0.9))
-                              ShareLink(item: fileURL) {
-                                  Label("Export / Share original file", systemImage: "square.and.arrow.up")
-                                      .font(.system(size: 13, weight: .bold))
-                                      .frame(maxWidth: .infinity)
-                                      .padding(14)
-                                      .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
-                                      .foregroundStyle(.black)
-                              }
-                          }
-                          .padding(16)
-                      }
-                      .background(Color(red: 0.035, green: 0.045, blue: 0.06).ignoresSafeArea())
-                      .navigationTitle("Asset Details")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .toolbar {
-                          ToolbarItem(placement: .navigationBarTrailing) {
-                              Button("Done") { dismiss() }
-                          }
-                      }
-                      .task { loadPreview() }
-                      .sheet(isPresented: $showModelWorkshop) { ModelWorkshopView(initialURL: fileURL) }
-                      .sheet(isPresented: $showMetadataEditor) { MetadataResourceEditorView(fileURL: fileURL) }
-                      .sheet(isPresented: $showModControlCenter) { ModFormatControlCenterView(fileURL: fileURL) }
-                      .sheet(isPresented: $showTextureOptimizer) { TextureOptimizationView(sourceURL: fileURL) }
-                      .alert("Could not inspect file", isPresented: Binding(
-                          get: { errorMessage != nil },
-                          set: { if !$0 { errorMessage = nil } }
-                      )) {
-                          Button("OK", role: .cancel) { errorMessage = nil }
-                      } message: {
-                          Text(errorMessage ?? "Unknown error")
-                      }
-                  }
-              }
-
-              private var headerSection: some View {
-                  VStack(alignment: .leading, spacing: 7) {
-                      Label("ASSET INSPECTOR", systemImage: "doc.text.magnifyingglass")
-                          .font(.system(size: 10, weight: .black)).tracking(1.7)
-                          .foregroundStyle(.cyan)
-                      Text(fileURL.lastPathComponent)
-                          .font(.system(size: 18, weight: .bold))
-                          .textSelection(.enabled)
-                      Text(capabilityDescription)
-                          .font(.system(size: 12)).foregroundStyle(.white.opacity(0.58))
-                  }
-                  .frame(maxWidth: .infinity, alignment: .leading)
-                  .padding(16)
-                  .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 16))
-              }
-
-              @ViewBuilder private var detectionSection: some View {
-                  if let detection {
-                      VStack(alignment: .leading, spacing: 8) {
-                          HStack {
-                              Text("FORMAT DETECTION")
-                                  .font(.system(size: 10, weight: .black)).tracking(1.4)
-                                  .foregroundStyle(.white.opacity(0.45))
-                              Spacer()
-                              Text(detection.confidence.rawValue.uppercased())
-                                  .font(.system(size: 9, weight: .bold))
-                                  .foregroundStyle(detection.confidence == .signatureVerified ? .green : .orange)
-                          }
-                          Text(detection.displayName).font(.system(size: 15, weight: .bold))
-                          Text(detection.explanation)
-                              .font(.system(size: 11)).foregroundStyle(.white.opacity(0.68))
-                      }
-                      .padding(15)
-                      .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
-                  }
-              }
-
-              @ViewBuilder private var characterSection: some View {
-                  if CharacterAssetSetDetector.isCharacterResource(ext) {
-                      CharacterAssetSetPanel(files: characterFiles, currentURL: fileURL)
-                  }
-              }
-
-              @ViewBuilder private var textureActionSection: some View {
-                  if ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "heic", "heif"].contains(ext) {
-                      Button { showTextureOptimizer = true } label: {
-                          Label("Optimize Texture / Image", systemImage: "arrow.down.right.and.arrow.up.left")
-                              .font(.system(size: 13, weight: .bold))
-                              .frame(maxWidth: .infinity).padding(13)
-                              .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
-                              .foregroundStyle(.black)
-                      }
-                  }
-              }
-
-              private var modControlButton: some View {
-                  Button { showModControlCenter = true } label: {
-                      Label("Open Mod Control Center", systemImage: "slider.horizontal.3")
-                          .font(.system(size: 13, weight: .bold))
-                          .frame(maxWidth: .infinity).padding(13)
-                          .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-                  }
-              }
-
-              @ViewBuilder private var previewSection: some View {
-                  if let image {
-                      VStack(alignment: .leading, spacing: 8) {
-                          Text("IMAGE PREVIEW")
-                              .font(.system(size: 10, weight: .black)).tracking(1.4)
-                              .foregroundStyle(.white.opacity(0.45))
-                          Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 340)
-                              .frame(maxWidth: .infinity).padding(12)
-                              .background { checkerboard.clipShape(RoundedRectangle(cornerRadius: 12)) }
-                      }
-                  }
-                  if let textPreview {
-                      VStack(alignment: .leading, spacing: 8) {
-                          Text("TEXT PREVIEW")
-                              .font(.system(size: 10, weight: .black)).tracking(1.4)
-                              .foregroundStyle(.white.opacity(0.45))
-                          ScrollView(.horizontal) {
-                              Text(textPreview).font(.system(size: 11, design: .monospaced))
-                                  .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                          }
-                          .padding(12).background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-                      }
-                  }
-              }
-
-              @ViewBuilder private var modelActionSection: some View {
-                  if ["obj", "dae", "scn", "usdz", "stl", "ply"].contains(ext) {
-                      Button { showModelWorkshop = true } label: {
-                          Label("Open in 3D Model Workshop", systemImage: "cube.transparent")
-                              .font(.system(size: 13, weight: .bold))
-                              .frame(maxWidth: .infinity).padding(14)
-                              .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
-                              .foregroundStyle(.black)
-                      }
-                  }
-              }
-
-              @ViewBuilder private var metadataActionSection: some View {
-                  if ["xml", "meta", "ini", "cfg", "json", "txt", "dat", "ymt", "mtl", "lua", "cs", "js"].contains(ext) {
-                      Button { showMetadataEditor = true } label: {
-                          Label("Open Metadata Editor", systemImage: "chevron.left.forwardslash.chevron.right")
-                              .font(.system(size: 13, weight: .bold))
-                              .frame(maxWidth: .infinity).padding(14)
-                              .background(.cyan, in: RoundedRectangle(cornerRadius: 12))
-                              .foregroundStyle(.black)
-                      }
-                  }
-              }
-
-              @ViewBuilder private var ddsSection: some View {
-                  if let ddsDetails {
-                      Text(ddsDetails).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                  }
-              }
-
-              private var fileDetailsSection: some View {
-                  VStack(alignment: .leading, spacing: 10) {
-                      Text("FILE DETAILS")
-                          .font(.system(size: 10, weight: .black)).tracking(1.4)
-                          .foregroundStyle(.white.opacity(0.45))
-                      detail("Extension", ext.isEmpty ? "(none)" : "." + ext)
-                      detail("Detected format", detection?.displayName ?? "Unavailable")
-                      detail("Detection", detection?.confidence.rawValue ?? "Unavailable")
-                      detail("Size", ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))
-                      detail("Header", headerHex.isEmpty ? "Unavailable" : headerHex)
-                      detail("Processing", processingDescription)
-                  }
-                  .padding(15)
-                  .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
-              }
-
-              """
-          source = source[:begin] + replacement + source[finish:]
-          inspector.write_text(source)
-          print("Split GenericAssetInspectorView body into smaller view properties")
-          PY
-
-      - name: Inspect source around compiler errors
+      - name: Verify compiler fixes are in the source
+        # These fixes used to be patched into the extracted archive at build time. They now live in
+        # the source itself; this step only verifies they are still present.
         run: |
           set -euo pipefail
-          for spec in \
-            "ImportedFileWorkspaceView.swift:270:315" \
-            "GenericAssetInspectorView.swift:1:260" \
-            "TextureDDSDecoder.swift:125:160"; do
-            file="${spec%%:*}"
-            rest="${spec#*:}"
-            start="${rest%%:*}"
-            end="${rest##*:}"
-            path="$PROJECT_DIR/YTDPocketViewer/$file"
-            echo "===== $file lines $start-$end ====="
-            if [ -f "$path" ]; then
-              nl -ba "$path" | sed -n "${start},${end}p"
-            else
-              echo "MISSING: $path"
-            fi
-          done
+          S="$PROJECT_DIR/YTDPocketViewer"
+          grep -q "import SceneKit.ModelIO" "$S/ModelWorkshopView.swift"
+          grep -q "let normalized = numerator / denominator" "$S/TextureDDSDecoder.swift"
+          if grep -q "rpfIndex: item.index" "$S/ImportedFileWorkspaceView.swift"; then echo "rpfIndex argument is back"; exit 1; fi
+          grep -q "headerSection" "$S/GenericAssetInspectorView.swift"
+          echo "All source-level compiler fixes present"
+
+      - name: Python reference and contract tests
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          python3 -m unittest discover -s Tests 2>&1 | tee "$RUNNER_TEMP/python-tests.log"
+
+      - name: Swift engine runtime tests (macOS swiftc)
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          for t in Tests/test_engines_runtime.sh Tests/test_rpf7_editor_runtime.sh Tests/test_rpf7_reader_runtime.sh \
+                   Tests/test_dds_export_runtime.sh Tests/test_bc45_resampler_runtime.sh; do
+            echo "=== $t"
+            bash "$t"
+          done 2>&1 | tee "$RUNNER_TEMP/swift-runtime-tests.log"
 
       - name: Inspect available Xcode schemes
         run: |
@@ -353,7 +142,14 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY='' \
-            build
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Show first compiler errors
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/xcodebuild.log" ]; then
+            grep -n -E "error:|fatal error" "$RUNNER_TEMP/xcodebuild.log" | head -40 || true
+          fi
 
       - name: Package and verify IPA
         run: |
@@ -364,18 +160,64 @@ jobs:
             find "$RUNNER_TEMP/YTDStudioBuild/Build/Products" -maxdepth 5 -print
             exit 1
           fi
-          test -f "$APP/Info.plist"
+          PLIST="$APP/Info.plist"
+          test -f "$PLIST"
+          plutil -lint "$PLIST"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST" 2>/dev/null || echo unknown)"
+          echo "Bundle id: $BUNDLE_ID  executable: $EXEC  version: $VERSION"
+          [ "$BUNDLE_ID" = "com.ytdstudio.ios" ]
+          test -x "$APP/$EXEC"
+          file "$APP/$EXEC"
+          lipo -archs "$APP/$EXEC" | grep -q arm64
+          # Bundled sample resources used by the in-app character set.
+          test -d "$APP/Michael_De_Santa_Character" || echo "note: sample folder not bundled"
+
           mkdir -p "$RUNNER_TEMP/package/Payload"
           ditto "$APP" "$RUNNER_TEMP/package/Payload/YTDStudio.app"
           cd "$RUNNER_TEMP/package"
-          /usr/bin/zip -qry "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" Payload
-          /usr/bin/unzip -t "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
-          test -s "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
+          IPA="$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
+          /usr/bin/zip -qry "$IPA" Payload
+          /usr/bin/unzip -tq "$IPA"
+          unzip -l "$IPA" | grep -q "Payload/YTDStudio.app/Info.plist"
+          unzip -l "$IPA" | grep -q "Payload/YTDStudio.app/$EXEC"
+          test -s "$IPA"
+          cd "$GITHUB_WORKSPACE"
+          shasum -a 256 YTDStudio-LiveContainer.ipa | tee YTDStudio-LiveContainer.ipa.sha256
+          {
+            echo "bundle_id=$BUNDLE_ID"; echo "executable=$EXEC"; echo "version=$VERSION"
+            echo "commit=$GITHUB_SHA"; echo "xcode=$(xcodebuild -version | head -1)"
+            echo "signing=unsigned (CODE_SIGNING_ALLOWED=NO); sign or sideload with your own tool"
+          } > YTDStudio-build-info.txt
+          cat YTDStudio-build-info.txt
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: YTDStudio-LiveContainer-IPA
-          path: YTDStudio-LiveContainer.ipa
+          path: |
+            YTDStudio-LiveContainer.ipa
+            YTDStudio-LiveContainer.ipa.sha256
+            YTDStudio-build-info.txt
           if-no-files-found: error
           compression-level: 0
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTDStudio-build-logs
+          path: |
+            ${{ runner.temp }}/xcodebuild.log
+            ${{ runner.temp }}/python-tests.log
+            ${{ runner.temp }}/swift-runtime-tests.log
+          if-no-files-found: ignore
+
+      - name: Publish release for version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" YTDStudio-LiveContainer.ipa YTDStudio-LiveContainer.ipa.sha256 YTDStudio-build-info.txt \
+            --title "YTD Studio $GITHUB_REF_NAME" --notes "Unsigned iOS build from $GITHUB_SHA. Verify with the .sha256 file."

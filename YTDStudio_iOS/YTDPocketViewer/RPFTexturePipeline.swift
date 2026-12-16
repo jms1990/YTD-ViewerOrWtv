@@ -90,7 +90,11 @@ enum RPFTexturePipeline {
         var policy = TextureReductionPolicy(maxEdge: 1024)
         /// ytd path -> texture indices to touch. nil = every eligible texture.
         var selection: [String: Set<Int>]? = nil
+        /// Also reduce textures embedded in drawables, fragments and particle resources.
+        var includeEmbedded = true
     }
+    /// Resource kinds whose embedded texture dictionaries are processed (see YTDDocument.embeddedTextureVersions).
+    static let embeddedExtensions = [".ydr", ".ydd", ".yft", ".ypt"]
     typealias Progress = (String) -> Void
     static let maxDepth = 4
 
@@ -130,10 +134,10 @@ enum RPFTexturePipeline {
         let target = output ?? work.appendingPathComponent("scan-only.rpf")
         let changed = try process(url, out: target, prefix: "", depth: 0, ctx: ctx, apply: output != nil)
         guard try sha256(url) == before else { throw RPF7ArchiveEditor.EditorError.invalid("The original archive changed during processing; output discarded.") }
-        ctx.report.inputBytes = ModDocumentExporter.fileSize(url)
+        ctx.report.inputBytes = StudioFiles.size(url)
         if let output, changed {
             ctx.report.outputURL = output
-            ctx.report.outputBytes = ModDocumentExporter.fileSize(output)
+            ctx.report.outputBytes = StudioFiles.size(output)
             ctx.report.outputMagic = options.outputMagic ?? ctx.report.scan.archives.first?.magic ?? .standard
         }
         return ctx.report
@@ -166,6 +170,9 @@ enum RPFTexturePipeline {
                 }
             } else if lower.hasSuffix(".ytd"), node.kind == .resource {
                 if try handleYTD(node, path: full, editor: editor, ctx: ctx, apply: apply) { changed = true }
+            } else if ctx.options.includeEmbedded, node.kind == .resource,
+                      embeddedExtensions.contains(where: { lower.hasSuffix($0) }) {
+                if try handleYTD(node, path: full, editor: editor, ctx: ctx, apply: apply, embedded: true) { changed = true }
             }
         }
         guard apply, changed else { return false }
@@ -182,16 +189,18 @@ enum RPFTexturePipeline {
     }
 
     /// Returns true if the YTD member was replaced in `editor`.
-    private static func handleYTD(_ node: RPF7ArchiveEditor.Node, path: String, editor: RPF7ArchiveEditor, ctx: Context, apply: Bool) throws -> Bool {
+    private static func handleYTD(_ node: RPF7ArchiveEditor.Node, path: String, editor: RPF7ArchiveEditor, ctx: Context, apply: Bool, embedded: Bool = false) throws -> Bool {
         let file = ctx.tmp(node.name)
         try editor.extract(node, to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         ctx.progress("Parsing \(path)")
         // autoreleasepool keeps decoded previews from accumulating across YTDs.
-        return try autoreleasepool { () throws -> Bool in
+        return try studioAutoreleasepool { () throws -> Bool in
             let doc: YTDDocument
-            do { doc = try YTDDocument.open(url: file, data: try Data(contentsOf: file, options: .mappedIfSafe)) }
+            do { doc = try YTDDocument.open(url: file, data: try Data(contentsOf: file, options: .mappedIfSafe), allowEmbedded: embedded) }
             catch {
+                // A drawable without embedded textures is normal: nothing to report, nothing changed.
+                if embedded { return false }
                 ctx.report.scan.ytds.append(PipelineYTD(path: path, storedBytes: Int(node.storedLength), textures: [], parseError: error.localizedDescription))
                 return false
             }
@@ -223,5 +232,5 @@ enum RPFTexturePipeline {
         }
     }
 
-    static func sha256(_ url: URL) throws -> String { try ModImportWorker.sha256(of: url) }
+    static func sha256(_ url: URL) throws -> String { try StudioHash.sha256Hex(of: url) }
 }
