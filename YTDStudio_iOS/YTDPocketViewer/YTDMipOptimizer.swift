@@ -1,0 +1,257 @@
+import Foundation
+
+// MARK: - Texture reduction by dropping top mip levels
+//
+// Why this method: a YTD stores each texture as a full mip chain of already-encoded blocks
+// (BC1/BC3/BC4/BC5/BC7/uncompressed). Mip level N+1 is a pre-filtered half-size version of level N.
+// Removing the largest level(s) therefore halves the resolution WITHOUT decoding or re-encoding
+// any pixel data, so it works for every format whose layout is known, adds no new compression
+// artifacts, and cannot produce a malformed block. Only the metadata (width, height, stride,
+// mip count) is rewritten, and the texture's pixel data is moved to the front of its original
+// allocation. The freed tail is zero-filled so DEFLATE removes it from the file; texture pointers
+// and the resource page flags are untouched.
+//
+// What this does NOT do: it does not shrink the resource's declared (streaming) size, because the
+// page flags in the RSC7 header describe the allocation. GPU memory use does drop, since the game
+// uploads the dimensions stored in the texture header.
+
+struct TextureReductionPolicy: Equatable {
+    /// Longest edge allowed after reduction.
+    var maxEdge: Int
+    /// Never reduce a texture so that its shortest edge goes below this.
+    var minEdge: Int = 64
+    var caps: [Int: Int] = [:]
+    var resample = false
+    /// Texture ids the user deselected; always preserved unchanged.
+    var skip: Set<Int> = []
+}
+
+struct TextureReductionEntry: Identifiable {
+    let id: Int
+    let name: String
+    let format: String
+    let oldWidth: Int, oldHeight: Int
+    let newWidth: Int, newHeight: Int
+    let oldBytes: Int, newBytes: Int
+    let reduced: Bool
+    /// Why a texture was preserved; empty when reduced.
+    let reason: String
+}
+
+struct TextureReductionResult {
+    let data: Data
+    let entries: [TextureReductionEntry]
+    let originalFileBytes: Int
+    let rebuiltFileBytes: Int
+    var reducedCount: Int { entries.filter(\.reduced).count }
+    var preservedCount: Int { entries.count - reducedCount }
+    var textureBytesBefore: Int { entries.filter(\.reduced).reduce(0) { $0 + $1.oldBytes } }
+    var textureBytesAfter: Int { entries.filter(\.reduced).reduce(0) { $0 + $1.newBytes } }
+    var summary: String {
+        let kept = Dictionary(grouping: entries.filter { !$0.reduced }, by: \.reason)
+            .map { "\($0.value.count)× \($0.key)" }.sorted().joined(separator: ", ")
+        return "\(reducedCount) texture(s) reduced (data \(textureBytesBefore)→\(textureBytesAfter) bytes)"
+            + (preservedCount > 0 ? "; \(preservedCount) preserved" + (kept.isEmpty ? "" : " (\(kept))") : "")
+    }
+}
+
+enum TextureReduction {
+    struct Plan {
+        let drop: Int
+        let newWidth: Int, newHeight: Int, newStride: Int, newMips: Int
+        let skipBytes: Int, oldBytes: Int, newBytes: Int
+        var resample = false
+    }
+    enum Decision { case reduce(Plan), keep(String) }
+
+    /// Storage layout for formats whose size calculation is known. nil = format not handled.
+    static func layout(for format: UInt32) -> (bytesPerBlock: Int, blockCompressed: Bool)? {
+        switch format {
+        case 0x31545844, 0x31495441: return (8, true)                  // DXT1/BC1, ATI1/BC4
+        case 0x33545844, 0x35545844, 0x32495441, 0x20374342: return (16, true) // DXT3, DXT5, ATI2/BC5, BC7
+        case 21, 22, 31, 32: return (4, false)                          // 32-bit uncompressed
+        case 23, 24, 25, 26, 51: return (2, false)                      // 16-bit uncompressed
+        case 28, 50: return (1, false)                                  // 8-bit (A8, L8)
+        default: return nil
+        }
+    }
+
+    static func levelSizes(width: Int, height: Int, mips: Int, bytesPerBlock: Int, blockCompressed: Bool) -> [Int] {
+        var sizes: [Int] = []
+        var w = width, h = height
+        for _ in 0..<mips {
+            sizes.append(blockCompressed ? ((w + 3) / 4) * ((h + 3) / 4) * bytesPerBlock : w * h * bytesPerBlock)
+            w = max(1, w / 2); h = max(1, h / 2)
+        }
+        return sizes
+    }
+
+    static func decide(_ t: YTDTexture, policy: TextureReductionPolicy) -> Decision {
+        guard !policy.skip.contains(t.id) else { return .keep("not selected") }
+        guard let fmt = layout(for: t.format) else { return .keep("format not supported for reduction") }
+        guard t.width > 0, t.height > 0 else { return .keep("damaged dimensions, preserved") }
+        guard t.depth <= 1 else { return .keep("volume/cube texture") }
+        guard max(t.width, t.height) > (policy.caps[t.id] ?? policy.maxEdge) else { return .keep("already within limit") }
+        let single = t.mipLevels == 1
+        guard !single || (policy.resample && [0x31545844, 0x35545844, 0x31495441, 0x32495441].contains(t.format) && t.width % 4 == 0 && t.height % 4 == 0) else { return .keep("no mip chain (resampling needs an encoder)") }
+
+        let floorEdge = max(policy.minEdge, fmt.blockCompressed ? 4 : 1)
+        var w = t.width, h = t.height, drop = 0
+        while max(w, h) > (policy.caps[t.id] ?? policy.maxEdge), drop < (single ? 8 : t.mipLevels - 1) {
+            let nw = max(1, w / 2), nh = max(1, h / 2)
+            if min(nw, nh) < floorEdge || (single && (nw % 4 != 0 || nh % 4 != 0)) { break }
+            w = nw; h = nh; drop += 1
+        }
+        guard drop > 0 else { return .keep("minimum edge \(policy.minEdge)px reached") }
+        guard (t.stride * w) % t.width == 0 else { return .keep("stride not proportional to width") }
+
+        let sizes = levelSizes(width: t.width, height: t.height, mips: t.mipLevels,
+                               bytesPerBlock: fmt.bytesPerBlock, blockCompressed: fmt.blockCompressed)
+        let total = sizes.reduce(0, +)
+        guard total == t.data.count else { return .keep("mip layout does not match stored size") }
+        if single {
+            let new = levelSizes(width: w, height: h, mips: 1, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: true)[0]
+            return .reduce(Plan(drop: drop, newWidth: w, newHeight: h, newStride: t.stride * w / t.width,
+                                newMips: 1, skipBytes: 0, oldBytes: total, newBytes: new, resample: true))
+        }
+        let skip = sizes[..<drop].reduce(0, +)
+        return .reduce(Plan(drop: drop, newWidth: w, newHeight: h, newStride: t.stride * w / t.width,
+                            newMips: t.mipLevels - drop, skipBytes: skip, oldBytes: total, newBytes: total - skip))
+    }
+}
+
+extension YTDDocument {
+    /// Textures whose storage overlaps another texture's storage are never modified.
+    private func sharedStorageIDs() -> Set<Int> {
+        let sorted = textures.sorted { $0.graphicsDataOffset < $1.graphicsDataOffset }
+        var shared = Set<Int>()
+        for i in sorted.indices.dropFirst() {
+            let prev = sorted[i - 1], cur = sorted[i]
+            if cur.graphicsDataOffset < prev.graphicsDataOffset + prev.data.count {
+                shared.insert(prev.id); shared.insert(cur.id)
+            }
+        }
+        return shared
+    }
+
+    /// Dry run: what would change, without building anything.
+    func planTextureReduction(policy: TextureReductionPolicy) -> [(YTDTexture, TextureReduction.Decision)] {
+        let shared = sharedStorageIDs()
+        return textures.map { t in
+            let decision: TextureReduction.Decision = shared.contains(t.id)
+                ? TextureReduction.Decision.keep("shares storage with another texture")
+                : TextureReduction.decide(t, policy: policy)
+            return (t, decision)
+        }
+    }
+
+    func reduceTextures(policy: TextureReductionPolicy, onTexture: () -> Void = {}) throws -> TextureReductionResult {
+        guard policy.maxEdge >= 64, policy.maxEdge <= 16384, policy.minEdge >= 4 else {
+            throw YTDError("Texture limits must be between 64 and 16384 px (minimum edge at least 4 px).")
+        }
+        var patched = resourceData
+        var entries: [TextureReductionEntry] = []
+        var plans: [Int: TextureReduction.Plan] = [:]
+        var expected: [Int: Data] = [:]
+
+        for (t, decision) in planTextureReduction(policy: policy) {
+            switch decision {
+            case .keep(let reason):
+                entries.append(TextureReductionEntry(id: t.id, name: t.name, format: t.formatName,
+                                                     oldWidth: t.width, oldHeight: t.height, newWidth: t.width, newHeight: t.height,
+                                                     oldBytes: t.data.count, newBytes: t.data.count, reduced: false, reason: reason))
+            case .reduce(let p):
+                try Task.checkCancellation()
+                defer { onTexture() }
+                let start = t.graphicsDataOffset
+                guard start >= systemSize, start + p.oldBytes <= patched.count, t.metadataOffset + 0x60 <= patched.count else {
+                    throw YTDError("Texture \(t.name) storage is outside the resource. Nothing was exported.")
+                }
+                var tail = patched.subdata(in: (start + p.skipBytes)..<(start + p.oldBytes))
+                if p.resample {
+                    for i in 0..<p.drop { if t.format == 0x31495441 || t.format == 0x32495441 {
+                        tail = BlockResampler.halveChannels(tail, width: t.width >> i, height: t.height >> i, channels: t.format == 0x32495441 ? 2 : 1)
+                    } else {
+                        tail = BlockResampler.halve(tail, width: t.width >> i, height: t.height >> i, bc3: t.format == 0x35545844)
+                    }
+                }
+                }
+                expected[t.id] = tail
+                patched.replaceSubrange(start..<(start + p.newBytes), with: tail)
+                patched.replaceSubrange((start + p.newBytes)..<(start + p.oldBytes), with: Data(count: p.oldBytes - p.newBytes))
+                patched.writeUInt16LE(UInt16(p.newWidth), at: t.metadataOffset + 0x50)
+                patched.writeUInt16LE(UInt16(p.newHeight), at: t.metadataOffset + 0x52)
+                patched.writeUInt16LE(UInt16(p.newStride), at: t.metadataOffset + 0x56)
+                patched[t.metadataOffset + 0x5D] = UInt8(p.newMips)
+                plans[t.id] = p
+                entries.append(TextureReductionEntry(id: t.id, name: t.name, format: t.formatName,
+                                                     oldWidth: t.width, oldHeight: t.height, newWidth: p.newWidth, newHeight: p.newHeight,
+                                                     oldBytes: p.oldBytes, newBytes: p.newBytes, reduced: true, reason: ""))
+            }
+        }
+        guard !plans.isEmpty else {
+            let why = Dictionary(grouping: entries, by: \.reason).map { "\($0.value.count)× \($0.key)" }.sorted().joined(separator: ", ")
+            throw YTDError("No texture could be reduced (\(why)).")
+        }
+
+        let compressed = try Self.deflateRaw(patched)
+        var rebuilt = Data(originalFile.prefix(16))
+        rebuilt.append(compressed)
+        guard try Self.inflateRaw(rebuilt.subdata(in: 16..<rebuilt.count)) == patched else {
+            throw YTDError("Rebuilt YTD failed its decompression round-trip check.")
+        }
+
+        // Full re-parse validation: structure must parse again and every texture must be exactly
+        // what the plan says (reduced textures keep byte-identical surviving mip levels).
+        let reopened = try YTDDocument.open(url: sourceURL, data: rebuilt)
+        guard reopened.textures.count == textures.count else { throw YTDError("Texture count changed after rebuild.") }
+        for (old, new) in zip(textures, reopened.textures) {
+            guard old.name == new.name, old.format == new.format else { throw YTDError("Texture identity changed for \(old.name).") }
+            if let p = plans[old.id] {
+                guard new.width == p.newWidth, new.height == p.newHeight, new.mipLevels == p.newMips,
+                      new.stride == p.newStride,
+                      new.data == (p.resample ? expected[old.id] : old.data.subdata(in: p.skipBytes..<old.data.count)) else {
+                    throw YTDError("Validation failed for \(old.name): reduced texture does not match its plan. Nothing was exported.")
+                }
+            } else {
+                guard new.width == old.width, new.height == old.height, new.mipLevels == old.mipLevels, new.data == old.data else {
+                    throw YTDError("Validation failed for \(old.name): an untouched texture changed. Nothing was exported.")
+                }
+            }
+        }
+        return TextureReductionResult(data: rebuilt, entries: entries, originalFileBytes: originalFile.count, rebuiltFileBytes: rebuilt.count)
+    }
+}
+
+enum DDSExporter {
+    /// Wraps a stored mip chain in a DDS header without re-encoding. nil = unknown format.
+    static func file(format: UInt32, width: Int, height: Int, mips: Int, data: Data) -> Data? {
+        var flags: UInt32 = 4, fourCC = format, bits: UInt32 = 0
+        var masks: [UInt32] = [0, 0, 0, 0]
+        func plain(_ f: UInt32, _ b: UInt32, _ m: [UInt32]) { flags = f; fourCC = 0; bits = b; masks = m }
+        switch format {
+        case 0x31545844, 0x33545844, 0x35545844, 0x31495441, 0x32495441: break
+        case 0x20374342: fourCC = 0x30315844 // "DX10"
+        case 21: plain(0x41, 32, [0xFF0000, 0xFF00, 0xFF, 0xFF000000])
+        case 22: plain(0x40, 32, [0xFF0000, 0xFF00, 0xFF, 0])
+        case 32: plain(0x41, 32, [0xFF, 0xFF00, 0xFF0000, 0xFF000000])
+        case 23: plain(0x40, 16, [0xF800, 0x7E0, 0x1F, 0])
+        case 25: plain(0x41, 16, [0x7C00, 0x3E0, 0x1F, 0x8000])
+        case 26: plain(0x41, 16, [0xF00, 0xF0, 0xF, 0xF000])
+        case 28: plain(0x2, 8, [0, 0, 0, 0xFF])
+        case 50: plain(0x20000, 8, [0xFF, 0, 0, 0])
+        default: return nil
+        }
+        var h = [UInt32](repeating: 0, count: 32)
+        h[0] = 0x20534444; h[1] = 124; h[2] = mips > 1 ? 0x21007 : 0x1007
+        h[3] = UInt32(height); h[4] = UInt32(width); h[7] = UInt32(mips)
+        h[19] = 32; h[20] = flags; h[21] = fourCC; h[22] = bits
+        for i in 0..<4 { h[23 + i] = masks[i] }
+        h[27] = mips > 1 ? 0x401008 : 0x1000
+        if format == 0x20374342 { h += [98, 3, 0, 1, 0] }
+        var out = Data()
+        for v in h { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+        out.append(data)
+        return out
+    }
+}

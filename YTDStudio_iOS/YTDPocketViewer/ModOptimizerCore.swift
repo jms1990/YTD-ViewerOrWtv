@@ -1,0 +1,455 @@
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import LibArchive
+import ZIPFoundation
+
+// MARK: - Settings
+
+/// Every property here is read by the engine; nothing is decorative.
+enum OptimizationIntensity: Int, CaseIterable, Codable, Identifiable {
+    case lossless = 0, light, balanced, aggressive, maximum
+    var id: Int { rawValue }
+
+    var title: String { ["Lossless", "Light", "Balanced", "Aggressive", "Maximum"][rawValue] }
+
+    /// YTD DXT1 texture scale. nil = textures are not resized. Only power-of-two-safe factors (0.5, 0.25)
+    /// are used so GTA V texture dimensions stay valid when the source dimensions are powers of two.
+    var ytdScale: Double? { [nil, nil, 0.5, 0.5, 0.25][rawValue] }
+    /// Longest edge allowed for YTD textures of ANY known format (reduced by dropping top mips). nil = untouched.
+    var ytdMaxEdge: Int? { [nil, nil, 2048, 1024, 512][rawValue] }
+    /// Longest edge allowed for loose PNG/JPEG images. nil = never resize.
+    var maxImageEdge: Int? { [nil, nil, 4096, 2048, 1024][rawValue] }
+    /// JPEG quality; nil = keep JPEG untouched (no lossy re-encode).
+    var jpegQuality: Double? { [nil, 0.92, 0.85, 0.75, 0.60][rawValue] }
+    /// Lossless DEFLATE-9 recompression of RSC7 resources is safe at every level.
+    var recompressResources: Bool { true }
+    var isLossy: Bool { ytdMaxEdge != nil || maxImageEdge != nil || jpegQuality != nil }
+
+    /// Built from the same numbers the engine uses, so the text cannot drift from behavior.
+    var summary: String {
+        var parts: [String] = ["Lossless RSC7 recompression (byte-identical after inflate)"]
+        if let e = ytdMaxEdge { parts.append("YTD textures (all known formats) limited to \(e)px longest edge by dropping top mip levels, no re-encode") }
+        else { parts.append("YTD texture dimensions untouched") }
+        if let e = maxImageEdge { parts.append("loose PNG/JPEG limited to \(e)px longest edge") }
+        if let q = jpegQuality { parts.append("JPEG re-encoded at quality \(Int(q * 100))") }
+        if maxImageEdge == nil && jpegQuality == nil { parts.append("loose images: metadata strip / lossless re-encode only") }
+        return parts.joined(separator: " • ")
+    }
+}
+
+struct OptimizationSettings: Codable, Equatable {
+    var intensity: OptimizationIntensity = .balanced
+    var recompressArchives = true
+    var copyUntouchedFiles = true   // keeps the optimized folder complete
+    /// User override of the intensity preset's texture limit (longest edge, px). nil = use the preset.
+    var textureMaxEdgeOverride: Int? = nil
+    /// Textures are never reduced below this shortest edge (px).
+    var textureMinEdge: Int = 64
+    var textureMaxEdge: Int? { textureMaxEdgeOverride ?? intensity.ytdMaxEdge }
+}
+
+// MARK: - Analysis
+
+enum PlannedAction: String, Codable {
+    case ytdTextures = "Shrink YTD textures + recompress"
+    case rsc7Lossless = "Lossless RSC7 recompression"
+    case image = "Re-encode image"
+    case archive = "Extract, optimize contents, repack"
+    case none = "Leave untouched"
+}
+
+enum AssetCategory: String, Codable {
+    case texture = "Texture", model = "Model/drawable", map = "Map/world data", animation = "Animation",
+         script = "Script/plugin", config = "Configuration", audio = "Audio", archive = "Archive/package",
+         image = "Image", other = "Other"
+}
+
+struct AnalysisRecord: Identifiable {
+    let id: UUID
+    let relativePath: String
+    let url: URL
+    let size: Int64
+    let sha256: String
+    var formatName: String
+    var confidence: String
+    var category: AssetCategory
+    /// Category comes from extension + verified signature only. Path keywords never decide an action.
+    var categoryBasis: String
+    var contents: String
+    var action: PlannedAction
+    var reason: String
+    var duplicateOf: String?
+    var excluded = false
+}
+
+enum ModAnalyzer {
+    static let archiveExt: Set<String> = ["zip", "oiv", "7z", "rar", "tar", "tgz", "cab"]
+
+    static func analyze(_ items: [ImportedItem], settings: OptimizationSettings,
+                        progress: @Sendable (String) -> Void) -> [AnalysisRecord] {
+        var records: [AnalysisRecord] = []
+        var firstByHash: [String: String] = [:]
+        for item in items {
+            progress("Analyzing \(item.relativePath)…")
+            var r = analyzeOne(item, settings: settings)
+            if let first = firstByHash[item.sha256] { r.duplicateOf = first }
+            else { firstByHash[item.sha256] = item.relativePath }
+            records.append(r)
+        }
+        return records
+    }
+
+    private static func analyzeOne(_ item: ImportedItem, settings: OptimizationSettings) -> AnalysisRecord {
+        let ext = item.workingURL.pathExtension.lowercased()
+        var detection: AssetDetectionResult?
+        do { detection = try AssetFormatRegistry.inspect(url: item.workingURL) } catch { detection = nil }
+        let format = detection?.displayName ?? "Unreadable"
+        let confidence = detection?.confidence.rawValue ?? "Could not read header"
+        let isRSC7 = detection?.displayName.hasPrefix("RSC7") == true
+        let mismatch = detection?.confidence == .signatureMismatch
+
+        var rec = AnalysisRecord(id: item.id, relativePath: item.relativePath, url: item.workingURL, size: item.size,
+                                 sha256: item.sha256, formatName: format, confidence: confidence, category: .other,
+                                 categoryBasis: "extension", contents: "", action: .none,
+                                 reason: "No supported optimization for this format.")
+        let intensity = settings.intensity
+
+        switch ext {
+        case "asi", "dll", "ysc", "lua", "cs":
+            rec.category = .script
+            rec.reason = "Compiled/executable or script code. Never rewritten, to protect integrity."
+        case "xml", "meta", "ini", "cfg", "json", "txt", "dat", "ymt", "gxt2":
+            rec.category = .config
+            rec.reason = "Text or metadata. Left byte-identical; rewriting could change behavior."
+        case "wav", "awc", "rel":
+            rec.category = .audio
+            rec.reason = "Audio/audio-config. No audio optimizer is implemented."
+        case "ydr", "ydd", "yft", "ybn", "yld":
+            rec.category = .model
+        case "ymap", "ytyp", "ynd", "ynv", "ywr":
+            rec.category = .map
+        case "ycd", "yfd":
+            rec.category = .animation
+        case "dds", "tga", "bmp", "tif", "tiff", "webp":
+            rec.category = .texture
+            rec.reason = "No writer for this format yet (DDS/TGA/BMP/TIFF/WebP are preview/inspect only)."
+        case "png", "jpg", "jpeg":
+            rec.category = .image
+        case "rpf":
+            rec.category = .archive
+            rec.reason = "RPF7 archives are read-only here (writer cannot emit compressed members). Copied unchanged."
+        default:
+            if archiveExt.contains(ext) { rec.category = .archive }
+        }
+
+        if mismatch { rec.reason = "Extension and file signature disagree; file is left untouched until clarified."; return rec }
+
+        // Concrete, verified capability routing.
+        if ext == "ytd" && isRSC7 {
+            rec.category = .texture
+            rec.categoryBasis = "verified RSC7 + .ytd"
+            if let data = try? Data(contentsOf: item.workingURL, options: .mappedIfSafe),
+               let doc = try? YTDDocument.open(url: item.workingURL, data: data) {
+                let formats = Dictionary(grouping: doc.textures, by: \.formatName).map { "\($0.value.count)× \($0.key)" }.sorted()
+                rec.contents = "\(doc.textures.count) textures: " + formats.joined(separator: ", ")
+                if let maxEdge = settings.textureMaxEdge {
+                    let plan = doc.planTextureReduction(policy: TextureReductionPolicy(maxEdge: maxEdge, minEdge: settings.textureMinEdge))
+                    var eligible = 0, before = 0, after = 0
+                    for (_, decision) in plan { if case .reduce(let p) = decision { eligible += 1; before += p.oldBytes; after += p.newBytes } }
+                    if eligible > 0 {
+                        rec.action = .ytdTextures
+                        rec.reason = "\(eligible) of \(doc.textures.count) texture(s) exceed \(maxEdge)px and will be reduced by dropping top mips (no re-encode); estimated texture data \(before)→\(after) bytes. Others preserved."
+                    } else {
+                        rec.action = .rsc7Lossless
+                        rec.reason = "No texture exceeds \(maxEdge)px (or none has a droppable mip chain); only lossless recompression applies."
+                    }
+                } else {
+                    rec.action = .rsc7Lossless
+                    rec.reason = "Intensity is \(intensity.title) with no texture limit: only lossless recompression is applied."
+                }
+            } else {
+                rec.action = .none
+                rec.reason = "The YTD could not be parsed (damaged or unsupported variant). Left untouched."
+                rec.contents = "Parse failed"
+            }
+        } else if isRSC7 {
+            rec.action = .rsc7Lossless
+            rec.reason = "Model/map resource internals are not parsed; only lossless container recompression applies. Embedded textures are not touched."
+        } else if ext == "png" || ext == "jpg" || ext == "jpeg" {
+            rec.action = .image
+            rec.reason = ext == "png" ? "PNG is re-encoded losslessly or resized only if above the limit; alpha is preserved."
+                                      : "JPEG is re-encoded at the selected quality only if the result is smaller."
+        } else if archiveExt.contains(ext) && settings.recompressArchives {
+            if let entries = try? ArchiveReader().entries(at: item.workingURL) {
+                let files = entries.filter { String(describing: $0.fileType).lowercased().contains("regular") }
+                let ytds = files.filter { $0.path.lowercased().hasSuffix(".ytd") }.count
+                rec.contents = "\(files.count) files, \(ytds) YTD"
+                rec.action = .archive
+                rec.reason = ext == "oiv" ? "Contents optimized; assembly.xml and paths preserved; output is still an OIV."
+                    : (ext == "zip" ? "Contents optimized and repacked as ZIP."
+                       : "Read-only format: contents are optimized and the result is written as a ZIP (no \(ext.uppercased()) writer exists).")
+            } else {
+                rec.reason = "Archive could not be opened (encrypted, damaged, or unsupported codec). Left untouched."
+                rec.contents = "Open failed"
+            }
+        }
+        return rec
+    }
+}
+
+// MARK: - Results
+
+enum FileOutcome: String, Codable { case optimized = "Optimized", unchanged = "Unchanged", skipped = "Skipped", failed = "Failed" }
+enum Validation: String, Codable {
+    case verified = "Verified", warning = "Warning", unverified = "Unverified", failed = "Failed"
+}
+
+struct FileResult: Identifiable, Codable {
+    var id = UUID()
+    let relativePath: String
+    let originalSize: Int64
+    let outputSize: Int64
+    let originalSHA: String
+    let outputSHA: String
+    let outcome: FileOutcome
+    let validation: Validation
+    let action: String
+    let note: String
+    let seconds: Double
+    var saved: Int64 { max(0, originalSize - outputSize) }
+}
+
+struct ProjectRecord: Codable, Identifiable {
+    var id: UUID
+    var name: String
+    var date: Date
+    var intensity: OptimizationIntensity
+    var results: [FileResult]
+    var originalTotal: Int64 { results.reduce(0) { $0 + $1.originalSize } }
+    var outputTotal: Int64 { results.reduce(0) { $0 + $1.outputSize } }
+    var saved: Int64 { max(0, originalTotal - outputTotal) }
+    var percent: Double { originalTotal > 0 ? Double(saved) / Double(originalTotal) * 100 : 0 }
+}
+
+// MARK: - Store
+
+enum ModProjectStore {
+    static var base: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("YTDStudio/Projects", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    static func root(for id: UUID) -> URL { base.appendingPathComponent(id.uuidString, isDirectory: true) }
+    static func optimizedRoot(for id: UUID) -> URL { root(for: id).appendingPathComponent("optimized", isDirectory: true) }
+
+    static func save(_ record: ProjectRecord) throws {
+        let dir = root(for: record.id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try enc.encode(record).write(to: dir.appendingPathComponent("project.json"), options: .atomic)
+    }
+
+    static func loadAll() -> [ProjectRecord] {
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)) ?? []
+        return dirs.compactMap { (try? Data(contentsOf: $0.appendingPathComponent("project.json"))).flatMap { try? dec.decode(ProjectRecord.self, from: $0) } }
+            .sorted { $0.date > $1.date }
+    }
+
+    static func delete(_ id: UUID) { try? FileManager.default.removeItem(at: root(for: id)) }
+}
+
+// MARK: - Engine
+
+final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock(); private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() { lock.lock(); value = true; lock.unlock() }
+}
+
+struct EngineError: LocalizedError { let message: String; init(_ m: String) { message = m }; var errorDescription: String? { message } }
+
+enum ModOptimizerEngine {
+    /// Processes every non-excluded record. One file's failure never stops the batch; on failure the
+    /// original bytes are what ends up in the output folder, and the result is marked Failed.
+    static func run(records: [AnalysisRecord], settings: OptimizationSettings, outputRoot: URL, cancel: CancelFlag,
+                    progress: @escaping @Sendable (_ index: Int, _ total: Int, _ line: String, _ result: FileResult?) -> Void) -> [FileResult] {
+        var results: [FileResult] = []
+        // Duplicates are processed like any other file: nothing is ever dropped automatically.
+        let work = records.filter { !$0.excluded }
+        for (i, rec) in work.enumerated() {
+            if cancel.isSet { break }
+            progress(i, work.count, "\(rec.action == .none ? "Checking" : "Optimizing") \(rec.relativePath)", nil)
+            let start = Date()
+            let result = autoreleasepool { () -> FileResult in
+                processOne(rec, settings: settings, outputRoot: outputRoot, start: start)
+            }
+            results.append(result)
+            progress(i + 1, work.count, rec.relativePath, result)
+        }
+        return results
+    }
+
+    private static func processOne(_ rec: AnalysisRecord, settings: OptimizationSettings, outputRoot: URL, start: Date) -> FileResult {
+        let fm = FileManager.default
+        let target = outputRoot.appendingPathComponent(rec.relativePath)
+        var finalTarget = target
+        func result(_ outcome: FileOutcome, _ validation: Validation, _ note: String, at url: URL?) -> FileResult {
+            let size = url.flatMap { ((try? fm.attributesOfItem(atPath: $0.path)[.size]) as? NSNumber)?.int64Value } ?? 0
+            let sha = url.flatMap { try? ModImportWorker.sha256(of: $0) } ?? ""
+            return FileResult(relativePath: rec.relativePath, originalSize: rec.size, outputSize: size, originalSHA: rec.sha256,
+                              outputSHA: sha, outcome: outcome, validation: validation, action: rec.action.rawValue,
+                              note: note, seconds: Date().timeIntervalSince(start))
+        }
+        func copyOriginal() throws {
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: target)
+            try fm.copyItem(at: rec.url, to: target)
+        }
+
+        do {
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            switch rec.action {
+            case .none:
+                if settings.copyUntouchedFiles { try copyOriginal(); return result(.skipped, .unverified, rec.reason, at: target) }
+                return result(.skipped, .unverified, rec.reason, at: nil)
+
+            case .ytdTextures, .rsc7Lossless:
+                let original = try Data(contentsOf: rec.url, options: .mappedIfSafe)
+                var best: Data?
+                var note = ""
+                if rec.action == .ytdTextures, let maxEdge = settings.textureMaxEdge {
+                    let doc = try YTDDocument.open(url: rec.url, data: original)
+                    do {
+                        let r = try doc.reduceTextures(policy: TextureReductionPolicy(maxEdge: maxEdge, minEdge: settings.textureMinEdge))
+                        best = r.data
+                        note = r.summary + "; validated by full re-parse"
+                    } catch { note = "texture reduction not applied: \(error.localizedDescription)" }
+                }
+                if settings.intensity.recompressResources {
+                    let basis = best ?? original
+                    if let smaller = RSC7Recompressor.recompress(basis) {
+                        best = smaller
+                        note += (note.isEmpty ? "" : "; ") + "lossless recompression applied"
+                    }
+                }
+                guard let out = best, out.count < original.count else {
+                    try copyOriginal()
+                    return result(.unchanged, .verified, note.isEmpty ? "No smaller valid output was possible; original kept." : note + "; no net saving, original kept.", at: target)
+                }
+                try out.write(to: target, options: .atomic)
+                // Re-read from disk: the written file must parse again.
+                let reread = try Data(contentsOf: target)
+                var validation = Validation.unverified
+                if rec.url.pathExtension.lowercased() == "ytd" {
+                    _ = try YTDDocument.open(url: target, data: reread); validation = .verified
+                } else if reread.prefix(4) == Data([0x52, 0x53, 0x43, 0x37]) {
+                    note += "; container verified lossless, resource contents not parseable here"
+                }
+                return result(.optimized, validation, note, at: target)
+
+            case .image:
+                let outcome = try RasterOptimizer.optimize(source: rec.url, destination: target, settings: settings)
+                if outcome.written { return result(.optimized, .verified, outcome.note, at: target) }
+                try copyOriginal()
+                return result(.unchanged, .verified, outcome.note, at: target)
+
+            case .archive:
+                let ext = rec.url.pathExtension.lowercased()
+                let report = try ModSlimmerEngine.run(source: rec.url, shrinkTextures: settings.textureMaxEdge != nil,
+                                                      recompressResources: settings.intensity.recompressResources,
+                                                      scalePercent: 100, maxTextureEdge: settings.textureMaxEdge,
+                                                      minTextureEdge: settings.textureMinEdge) { _ in }
+                let outExt = ext == "oiv" ? "oiv" : "zip"
+                finalTarget = target.deletingPathExtension().appendingPathExtension(outExt)
+                try? fm.removeItem(at: finalTarget)
+                try fm.moveItem(at: report.outputURL, to: finalTarget)
+                let changed = report.records.filter(\.changed).count
+                let note = "\(changed) of \(report.records.count) inner files changed" + (ext == outExt ? "" : "; written as .zip (no \(ext.uppercased()) writer)")
+                let outSize = ((try? fm.attributesOfItem(atPath: finalTarget.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                if outSize >= rec.size {
+                    try? fm.removeItem(at: finalTarget)
+                    if ext == outExt { try copyOriginal(); return result(.unchanged, .verified, "Repacked archive was not smaller; original kept.", at: target) }
+                    // Different container: keep the repacked ZIP so the format change is explicit.
+                    try fm.copyItem(at: rec.url, to: target)
+                    return result(.unchanged, .verified, "Repacked ZIP was not smaller than the \(ext.uppercased()); original kept.", at: target)
+                }
+                return result(.optimized, .verified, note + (report.manifestSummary.isEmpty ? "" : "; " + report.manifestSummary), at: finalTarget)
+            }
+        } catch {
+            try? fm.removeItem(at: finalTarget)
+            if settings.copyUntouchedFiles { try? fm.copyItem(at: rec.url, to: target) }
+            return result(.failed, .failed, "Original preserved. \(error.localizedDescription)", at: fm.fileExists(atPath: target.path) ? target : nil)
+        }
+    }
+}
+
+// MARK: - Raster images (PNG / JPEG) via ImageIO
+
+enum RasterOptimizer {
+    struct Outcome { let written: Bool; let note: String }
+
+    static func optimize(source: URL, destination: URL, settings: OptimizationSettings) throws -> Outcome {
+        guard let src = CGImageSourceCreateWithURL(source as CFURL, nil), CGImageSourceGetCount(src) > 0,
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int,
+              let typeID = CGImageSourceGetType(src) else {
+            throw EngineError("Image could not be decoded (damaged or unsupported).")
+        }
+        let isJPEG = UTType(typeID as String)?.conforms(to: .jpeg) == true
+        let isPNG = UTType(typeID as String)?.conforms(to: .png) == true
+        guard isJPEG || isPNG else { return Outcome(written: false, note: "Not PNG/JPEG; left untouched.") }
+
+        let longest = max(w, h)
+        let limit = settings.intensity.maxImageEdge
+        let needsResize = limit != nil && longest > limit!
+        if isJPEG && !needsResize && settings.intensity.jpegQuality == nil {
+            return Outcome(written: false, note: "JPEG kept: this intensity does not re-encode JPEG.")
+        }
+
+        let image: CGImage?
+        if needsResize, let limit {
+            image = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: limit
+            ] as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+        guard let image else { throw EngineError("Image pixels could not be read.") }
+
+        let temp = destination.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard let dest = CGImageDestinationCreateWithURL(temp as CFURL, (isPNG ? UTType.png : UTType.jpeg).identifier as CFString, 1, nil) else {
+            throw EngineError("Could not create image encoder.")
+        }
+        var options: [CFString: Any] = [:]
+        if isJPEG, let q = settings.intensity.jpegQuality { options[kCGImageDestinationLossyCompressionQuality] = q }
+        // No metadata is copied: EXIF/ICC-less output is intentional and stated in the note.
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { throw EngineError("Image encoding failed.") }
+
+        let oldSize = ((try? FileManager.default.attributesOfItem(atPath: source.path)[.size]) as? NSNumber)?.intValue ?? 0
+        let newSize = ((try? FileManager.default.attributesOfItem(atPath: temp.path)[.size]) as? NSNumber)?.intValue ?? 0
+        guard newSize > 0, newSize < oldSize else {
+            return Outcome(written: false, note: "Re-encoded image was not smaller (\(newSize) vs \(oldSize) bytes); original kept.")
+        }
+        // Validate by decoding the output and comparing dimensions; alpha presence must not be lost.
+        guard let check = CGImageSourceCreateWithURL(temp as CFURL, nil),
+              let cp = CGImageSourceCopyPropertiesAtIndex(check, 0, nil) as? [CFString: Any],
+              let cw = cp[kCGImagePropertyPixelWidth] as? Int, let ch = cp[kCGImagePropertyPixelHeight] as? Int else {
+            throw EngineError("Output image failed re-decode validation.")
+        }
+        if !needsResize, cw != w || ch != h { throw EngineError("Output dimensions changed unexpectedly.") }
+        let hadAlpha = props[kCGImagePropertyHasAlpha] as? Bool ?? false
+        let hasAlpha = cp[kCGImagePropertyHasAlpha] as? Bool ?? false
+        if hadAlpha && !hasAlpha { throw EngineError("Alpha channel would be lost; output rejected.") }
+
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: temp, to: destination)
+        return Outcome(written: true, note: "\(w)×\(h)\(needsResize ? " → \(cw)×\(ch)" : "") \(isPNG ? "PNG" : "JPEG"); metadata stripped; \(oldSize)→\(newSize) bytes")
+    }
+}

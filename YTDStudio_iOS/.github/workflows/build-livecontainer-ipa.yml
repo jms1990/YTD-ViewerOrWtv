@@ -1,0 +1,101 @@
+name: Build YTD Studio IPA for LiveContainer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Confirm Xcode environment
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E 'iOS' 
+
+      - name: Run source and fixture contract tests
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s Tests -v
+          bash Tests/test_rpf7_reader_runtime.sh
+          bash Tests/test_rpf7_editor_runtime.sh
+          bash Tests/test_bc45_resampler_runtime.sh
+          bash Tests/test_dds_export_runtime.sh
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project YTDPocketViewer.xcodeproj \
+            -scheme YTDPocketViewer
+
+      - name: Build unsigned iOS app for device
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project YTDPocketViewer.xcodeproj \
+            -scheme YTDPocketViewer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/YTDStudioDerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
+
+      - name: Validate app bundle before packaging
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/YTDStudioDerivedData/Build/Products/Release-iphoneos/YTDPocketViewer.app"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -Fx 'com.ytdstudio.ios'
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")
+          test -n "$EXECUTABLE"
+          test -f "$APP/$EXECUTABLE"
+          file "$APP/$EXECUTABLE"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms' "$APP/Info.plist" | grep -q 'iPhoneOS'
+
+      - name: Package standard IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/YTDStudioDerivedData/Build/Products/Release-iphoneos/YTDPocketViewer.app"
+          PACKAGE="$RUNNER_TEMP/YTDStudioIPA"
+          mkdir -p "$PACKAGE/Payload"
+          /usr/bin/ditto "$APP" "$PACKAGE/Payload/YTDStudio.app"
+          (cd "$PACKAGE" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" Payload)
+          /usr/bin/unzip -t "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa"
+          /usr/bin/unzip -l "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" | grep -F 'Payload/YTDStudio.app/Info.plist'
+          shasum -a 256 "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa" | tee "$GITHUB_WORKSPACE/YTDStudio-LiveContainer.ipa.sha256"
+          cat > "$GITHUB_WORKSPACE/IPA-IMPORT-NOTES.txt" <<'NOTES'
+          YTD Studio LiveContainer IPA
+
+          This is a device-targeted, unsigned iOS app package.
+          Import it from inside LiveContainer; do not attempt to install it directly from the iOS Home Screen.
+          LiveContainer must be configured with a usable signing certificate for the mode you intend to use.
+
+          App bundle identifier: com.ytdstudio.ios
+          Minimum iOS deployment target: 16.0
+
+          This package workflow validates the app bundle and IPA container structure. It does not certify that the app has been tested on a physical device or that every YTD file is supported.
+          NOTES
+
+      - name: Upload IPA and verification files
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTDStudio-LiveContainer-IPA
+          path: |
+            YTDStudio-LiveContainer.ipa
+            YTDStudio-LiveContainer.ipa.sha256
+            IPA-IMPORT-NOTES.txt
+          if-no-files-found: error
+          compression-level: 0
