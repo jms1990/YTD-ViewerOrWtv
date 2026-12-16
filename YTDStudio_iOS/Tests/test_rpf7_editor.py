@@ -231,7 +231,9 @@ class LargeAndMemory(Base):
         before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         a.rebuild(self.out())
         r = R.RPF7Archive(self.out()); r.extract("big2.bin", self.out("e"))
-        peak_growth_mb = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024
+        # ru_maxrss is kilobytes on Linux but bytes on macOS/BSD.
+        rss_unit = 1024 * 1024 if sys.platform == "darwin" else 1024
+        peak_growth_mb = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / rss_unit
         self.assertEqual(sha(big), sha(self.out("e")))
         self.assertLess(peak_growth_mb, 48, "peak RSS grew %.1f MB for a 320 MiB archive" % peak_growth_mb)
         print("\n  large-file test: 320 MiB archive rebuilt+extracted, RSS growth %.1f MB" % peak_growth_mb)
