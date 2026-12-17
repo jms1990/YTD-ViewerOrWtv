@@ -92,6 +92,8 @@ enum RPFTexturePipeline {
         var selection: [String: Set<Int>]? = nil
         /// Also reduce textures embedded in drawables, fragments and particle resources.
         var includeEmbedded = true
+        /// Per-dictionary policy (graphics-memory budget, category limits); nil = `policy` for every dictionary.
+        var policyFor: ((String, YTDDocument) -> TextureReductionPolicy)? = nil
     }
     /// Resource kinds whose embedded texture dictionaries are processed (see YTDDocument.embeddedTextureVersions).
     static let embeddedExtensions = [".ydr", ".ydd", ".yft", ".ypt"]
@@ -204,7 +206,7 @@ enum RPFTexturePipeline {
                 ctx.report.scan.ytds.append(PipelineYTD(path: path, storedBytes: Int(node.storedLength), textures: [], parseError: error.localizedDescription))
                 return false
             }
-            var policy = ctx.options.policy
+            var policy = ctx.options.policyFor?(path, doc) ?? ctx.options.policy
             if let sel = ctx.options.selection { policy.skip = Set(doc.textures.map(\.id)).subtracting(sel[path] ?? []) }
             let plan = doc.planTextureReduction(policy: policy)
             ctx.report.scan.ytds.append(PipelineYTD(path: path, storedBytes: doc.originalFile.count, textures: plan.map { (t, d) -> PipelineTexture in

@@ -14,12 +14,29 @@ enum StudioProcessingSettings {
     static let resizeKey = "processing.resizeTexturesWithoutMips"
     static let convertKey = "processing.convertOpaqueDXT5"
     static let recompressKey = "processing.losslessRecompress"
+    static let customEdgeKey = "processing.customMaxTextureEdge"
+    /// Graphics-memory budget per texture dictionary in MB: 0 = no limit, -1 = automatic (device RAM based).
+    static let budgetKey = "processing.graphicsBudgetMB"
+    static let alternativesKey = "processing.useLowerResolutionFiles"
+    static func categoryKey(_ c: TextureUseCategory) -> String { "processing.categoryEdge." + String(describing: c) }
+    /// 0 in maxEdgeKey means "original resolution" (no general size limit).
+    static let originalEdge = 16384
+
+    /// Automatic budget: 1/48 of this device's RAM, clamped to 32–256 MB. This is a heuristic, not the
+    /// game's own limit (which its error message does not state); it is shown with its formula in Settings.
+    static var automaticBudgetBytes: Int {
+        let ram = Double(ProcessInfo.processInfo.physicalMemory)
+        return Int(min(256.0, max(32.0, ram / 48 / 1_048_576)) * 1_048_576)
+    }
     static let edgeChoices = [8192, 4096, 2048, 1024, 512, 256, 128]
+    static let budgetChoices = [16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512]
 
     static func options(_ d: UserDefaults = .standard) -> UniversalModEngine.Options {
         var o = UniversalModEngine.Options()
-        let maxEdge = d.integer(forKey: maxEdgeKey)
-        o.policy = TextureReductionPolicy(maxEdge: maxEdge == 0 ? 2048 : maxEdge)
+        let stored = d.object(forKey: maxEdgeKey) as? Int ?? 2048
+        let custom = d.integer(forKey: customEdgeKey)
+        let maxEdge = custom >= 64 ? custom : (stored == 0 ? originalEdge : stored)
+        o.policy = TextureReductionPolicy(maxEdge: min(originalEdge, maxEdge))
         let minEdge = d.integer(forKey: minEdgeKey)
         o.policy.minEdge = minEdge == 0 ? 64 : minEdge
         let decal = d.integer(forKey: decalEdgeKey)
@@ -29,6 +46,13 @@ enum StudioProcessingSettings {
         o.policy.resample = d.object(forKey: resizeKey) as? Bool ?? true
         o.policy.convertOpaqueDXT5 = d.object(forKey: convertKey) as? Bool ?? true
         o.recompressResources = d.object(forKey: recompressKey) as? Bool ?? true
+        let budget = d.integer(forKey: budgetKey)
+        o.budget.perFileBytes = budget > 0 ? budget * 1_048_576 : (budget < 0 ? automaticBudgetBytes : nil)
+        o.budget.useLowerResolutionAlternatives = d.object(forKey: alternativesKey) as? Bool ?? true
+        for c in TextureUseCategory.allCases {
+            let e = d.integer(forKey: categoryKey(c))
+            if e >= 64 { o.budget.categoryMaxEdge[c] = e }
+        }
         o.includeEmbeddedTextures = d.object(forKey: embeddedKey) as? Bool ?? true
         o.allowSwappedMagic = d.bool(forKey: swappedMagicKey)
         o.hashFiles = d.object(forKey: hashKey) as? Bool ?? true
@@ -49,12 +73,29 @@ struct ProcessingSettingsSection: View {
     @AppStorage(StudioProcessingSettings.resizeKey) private var resize = true
     @AppStorage(StudioProcessingSettings.convertKey) private var convert = true
     @AppStorage(StudioProcessingSettings.recompressKey) private var recompress = true
+    @AppStorage(StudioProcessingSettings.customEdgeKey) private var customEdge = 0
+    @AppStorage(StudioProcessingSettings.budgetKey) private var budgetMB = 0
+    @AppStorage(StudioProcessingSettings.alternativesKey) private var useAlternatives = true
 
     var body: some View {
         Section {
             Picker("Maximum texture size", selection: $maxEdge) {
-                ForEach(StudioProcessingSettings.edgeChoices, id: \.self) { Text("\($0) px").tag($0) }
+                Text("Original resolution").tag(0)
+                ForEach(StudioProcessingSettings.edgeChoices, id: \.self) { Text($0 >= 1024 ? "\($0 / 1024)K (\($0) px)" : "\($0) px").tag($0) }
             }
+            HStack {
+                Text("Custom maximum")
+                Spacer()
+                TextField("off", value: $customEdge, format: .number).keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 90)
+                Text("px").foregroundStyle(.secondary)
+            }
+            Picker("Graphics memory per texture file", selection: $budgetMB) {
+                Text("No limit").tag(0)
+                Text("Automatic (≈\(StudioProcessingSettings.automaticBudgetBytes / 1_048_576) MB)").tag(-1)
+                ForEach(StudioProcessingSettings.budgetChoices, id: \.self) { Text("\($0) MB").tag($0) }
+            }
+            Toggle("Use the download's lower-resolution files first", isOn: $useAlternatives)
+            ForEach(TextureUseCategory.allCases) { c in CategoryEdgePicker(category: c) }
             Picker("Never reduce below", selection: $minEdge) {
                 ForEach([16, 32, 64, 128, 256], id: \.self) { Text("\($0) px").tag($0) }
             }
@@ -73,7 +114,23 @@ struct ProcessingSettingsSection: View {
         } header: {
             Text("Processing and optimisation defaults")
         } footer: {
-            Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are halved: DXT1/DXT5/BC4/BC5 blocks are re-fitted and uncompressed formats are box-filtered. BC7 textures without mipmaps need a full encoder and are kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
+            Text("Graphics memory per texture file: any texture dictionary (for example x64/textures/fxdecal.ytd in a blood mod) whose estimated graphics memory is above this budget is fixed before it reaches the game: first by using a smaller copy of the same file shipped in the download (same file name and the same texture names), otherwise by lowering its texture sizes until it fits. Automatic = 1/48 of this device's RAM, clamped to 32–256 MB; the game does not publish its limit, so pick the value that stops its warning. Custom maximum overrides the size picker when 64 px or more. Category limits apply on top of the general limit; categories come from folder and file names. Originals are never modified. ")
+            + Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are halved: DXT1/DXT5/BC4/BC5 blocks are re-fitted and uncompressed formats are box-filtered. BC7 textures without mipmaps need a full encoder and are kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
+        }
+    }
+}
+
+private struct CategoryEdgePicker: View {
+    let category: TextureUseCategory
+    @AppStorage private var edge: Int
+    init(category: TextureUseCategory) {
+        self.category = category
+        _edge = AppStorage(wrappedValue: 0, StudioProcessingSettings.categoryKey(category))
+    }
+    var body: some View {
+        Picker("\(category.rawValue) limit", selection: $edge) {
+            Text("Same as maximum").tag(0)
+            ForEach([4096, 2048, 1024, 512, 256, 128], id: \.self) { Text("\($0) px").tag($0) }
         }
     }
 }
@@ -139,6 +196,15 @@ struct ModAnalyzerView: View {
             LabeledContent("Texture GPU memory (est.)", value: mb(r.gpuBytes))
             LabeledContent("After optimisation (est.)", value: mb(r.gpuBytesAfter))
             LabeledContent("Reducible textures", value: "\(r.reducibleTextures)")
+            if !r.overBudgetFiles.isEmpty {
+                LabeledContent("Over graphics-memory budget", value: "\(r.overBudgetFiles.count) file(s)")
+                LabeledContent("Still over after optimisation", value: "\(r.stillOverBudgetFiles.count)")
+                LabeledContent("Lower-resolution copies found", value: "\(r.alternativesFound)")
+                ForEach(r.overBudgetFiles) { f in
+                    Text("\(f.path): \(mb(f.gpuBytes)) → \(mb(f.gpuBytesAfter))" + (f.alternativePath.map { " using \($0)" } ?? "") + (f.fitsAfter == true ? " ✓ fits" : " ✗ still over"))
+                        .font(.caption).foregroundStyle(f.fitsAfter == true ? Color.green : Color.orange)
+                }
+            }
             if !r.duplicates.isEmpty { LabeledContent("Duplicate groups", value: "\(r.duplicates.count)") }
             if !r.unresolvedDependencies.isEmpty { LabeledContent("External references", value: "\(r.unresolvedDependencies.count)") }
             ForEach(r.counts.map { $0.0 }, id: \.self) { category in
@@ -151,7 +217,7 @@ struct ModAnalyzerView: View {
                 }
             }
             Button { optimize() } label: { Label("Optimise textures and export", systemImage: "bolt.fill") }
-                .disabled(busy || r.reducibleTextures == 0)
+                .disabled(busy || (r.reducibleTextures == 0 && r.overBudgetFiles.isEmpty))
             if let reportFile { ShareLink(item: reportFile) { Label("Share analysis report", systemImage: "doc.text") } }
         } header: { Text("Analysis") } footer: {
             Text("Change the size limit and texture rules in Settings ▸ Processing. Estimates come from texture dimensions, format and mip count; actual in-game memory also depends on the game build and other loaded assets.")
@@ -167,6 +233,11 @@ struct ModAnalyzerView: View {
             }
             if let out = r.outputURL {
                 LabeledContent("Textures reduced", value: "\(r.texturesReduced) of \(r.texturesSeen)")
+                if r.overBudgetBefore > 0 {
+                    LabeledContent("Over budget before → after", value: "\(r.overBudgetBefore) → \(r.overBudgetAfter)")
+                    LabeledContent("Lower-resolution copies used", value: "\(r.alternativesUsed)")
+                }
+                LabeledContent("Saved", value: "\(ByteCountFormatter.string(fromByteCount: r.savedBytes, countStyle: .file)) (\(String(format: "%.1f", r.savedPercent))%), texture memory \(String(format: "%.1f", r.gpuBytesBefore > 0 ? Double(r.gpuBytesBefore - r.gpuBytesAfter) / Double(r.gpuBytesBefore) * 100 : 0))% lower")
                 LabeledContent("Changed files", value: "\(r.changedFiles.count)")
                 LabeledContent("Preserved files", value: "\(r.preservedFiles)")
                 LabeledContent("Texture GPU memory (est.)", value: "\(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter))")

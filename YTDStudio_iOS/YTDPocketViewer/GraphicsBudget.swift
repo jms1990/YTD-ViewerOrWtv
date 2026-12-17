@@ -1,0 +1,148 @@
+import Foundation
+
+// Graphics-memory budgets for texture dictionaries, per-category size limits, and the "use the download's
+// lower-resolution files" workflow (the on-device equivalent of what the PC helper's `import-oiv --use`
+// is described as doing in the game's own error message: replace an oversized texture dictionary with
+// the smaller copy shipped in the same download, and only downscale when no such copy exists).
+//
+// Estimates: a texture's graphics memory is the size of its stored mip chain, computed from width,
+// height, format block size and mip count (TextureFormatInfo.chainBytes). Driver alignment/padding is
+// not included because it is not documented for the game's renderer; the figures are labelled "est.".
+
+enum TextureUseCategory: String, CaseIterable, Codable, Identifiable {
+    case vehicle = "Vehicles", ped = "Peds / characters", bloodDecal = "Blood & decals",
+         environment = "Environment / map", weapon = "Weapons", other = "Other"
+    var id: String { rawValue }
+
+    /// Classified from the file's path inside the mod (folder and file names), never from contents.
+    static func classify(_ path: String) -> TextureUseCategory {
+        let p = path.lowercased().replacingOccurrences(of: "\\", with: "/")
+        let name = ((p as NSString).lastPathComponent as NSString).deletingPathExtension
+        func any(_ keys: [String]) -> Bool { keys.contains { p.contains($0) } }
+        if any(["blood", "decal", "fxdecal", "splat", "gore", "wound", "bullet_hole", "bullethole"]) { return .bloodDecal }
+        if any(["/weapons", "weapon", "w_pi_", "w_ar_", "w_sg_", "w_sb_", "w_mg_", "w_sr_", "w_lr_", "w_me_", "w_ex_"]) || name.hasPrefix("w_") { return .weapon }
+        if any(["vehicles.rpf", "/vehicles/", "vehshare", "vehicle", "/cars/", "/bikes/"]) { return .vehicle }
+        if any(["peds.rpf", "streamedpeds", "/peds/", "componentpeds", "mp_m_", "mp_f_", "player_zero", "player_one", "player_two"])
+            || name.hasPrefix("a_m_") || name.hasPrefix("a_f_") || name.hasPrefix("s_m_") || name.hasPrefix("s_f_") || name.hasPrefix("u_m_") || name.hasPrefix("ig_") { return .ped }
+        if any(["levels/gta5", "/maps/", "/props/", "terrain", "/_citye", "/_cityw", "hills", "country", "/interiors/", "/dlc_int"]) { return .environment }
+        return .other
+    }
+}
+
+struct GraphicsBudget: Equatable {
+    /// Largest estimated graphics memory allowed for one texture dictionary (YTD or embedded). nil = no limit.
+    var perFileBytes: Int? = nil
+    /// Longest-edge limit per category; missing = the general limit applies.
+    var categoryMaxEdge: [TextureUseCategory: Int] = [:]
+    /// Replace an over-budget dictionary with a smaller copy of the same file found elsewhere in the import.
+    var useLowerResolutionAlternatives = true
+
+    static func estimatedBytes(_ doc: YTDDocument) -> Int { doc.textures.reduce(0) { $0 + ($1.estimatedGPUBytes ?? $1.data.count) } }
+
+    /// Estimated bytes after applying `plan` (kept textures count at their current size).
+    static func estimatedBytes(after plan: [(YTDTexture, TextureReduction.Decision)]) -> Int {
+        plan.reduce(0) { acc, item in
+            switch item.1 {
+            case .reduce(let p):
+                let fmt = p.convert ? TextureReduction.dxt1 : item.0.format
+                return acc + (TextureFormatInfo.chainBytes(format: fmt, width: p.newWidth, height: p.newHeight, mips: p.newMips) ?? p.newBytes)
+            case .keep: return acc + (item.0.estimatedGPUBytes ?? item.0.data.count)
+            }
+        }
+    }
+
+    struct Decision {
+        var policy: TextureReductionPolicy
+        let category: TextureUseCategory
+        let before: Int
+        let after: Int
+        /// nil when no budget is set.
+        let fits: Bool?
+    }
+
+    /// The policy to use for one dictionary: the category limit first, then the longest-edge limit is
+    /// halved until the estimate fits the budget (never below the user's minimum edge, never below 64 px).
+    static func decide(for doc: YTDDocument, path: String, base: TextureReductionPolicy, budget: GraphicsBudget) -> Decision {
+        var p = base
+        let category = TextureUseCategory.classify(path)
+        if let e = budget.categoryMaxEdge[category] { p.maxEdge = min(p.maxEdge, e) }
+        let before = estimatedBytes(doc)
+        var after = estimatedBytes(after: doc.planTextureReduction(policy: p))
+        if let limit = budget.perFileBytes, after > limit {
+            let largest = doc.textures.map { max($0.width, $0.height) }.max() ?? 0
+            var edge = min(p.maxEdge, largest)
+            while after > limit && edge > max(64, p.minEdge) {
+                edge = max(64, edge / 2)
+                p.maxEdge = edge
+                after = estimatedBytes(after: doc.planTextureReduction(policy: p))
+            }
+        }
+        return Decision(policy: p, category: category, before: before, after: after,
+                        fits: budget.perFileBytes.map { after <= $0 })
+    }
+
+    static func mb(_ b: Int) -> String { String(format: "%.1f MB", Double(b) / 1_048_576) }
+}
+
+/// Every texture dictionary found anywhere in an import (loose, inside ZIP/OIV packages, nested), indexed by
+/// file name. Used to find the lower-resolution copies a download ships next to the full-size one.
+struct TextureAlternativeIndex {
+    struct Candidate {
+        let path: String
+        let url: URL
+        let estimatedBytes: Int
+        let maxEdge: Int
+        let textureNames: Set<String>
+    }
+    private(set) var byName: [String: [Candidate]] = [:]
+    var count: Int { byName.values.reduce(0) { $0 + $1.count } }
+
+    static func build(_ files: [UniversalModEngine.StagedFile], work: URL, maxExpandedBytes: UInt64, cancel: CancelFlag) -> TextureAlternativeIndex {
+        var index = TextureAlternativeIndex()
+        let root = work.appendingPathComponent("alternatives", isDirectory: true)
+        func add(path: String, url: URL) {
+            guard StudioFiles.size(url) <= Int64(StudioMemory.maxInMemoryResourceBytes),
+                  let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
+                  let doc = try? YTDDocument.open(url: url, data: data) else { return }
+            let c = Candidate(path: path, url: url, estimatedBytes: GraphicsBudget.estimatedBytes(doc),
+                              maxEdge: doc.textures.map { max($0.width, $0.height) }.max() ?? 0,
+                              textureNames: Set(doc.textures.map { $0.name.lowercased() }))
+            index.byName[((path as NSString).lastPathComponent).lowercased(), default: []].append(c)
+        }
+        func walk(_ path: String, _ url: URL, depth: Int) {
+            if cancel.isSet { return }
+            let ext = url.pathExtension.lowercased()
+            if ext == "ytd" { add(path: path, url: url); return }
+            guard (ext == "zip" || ext == "oiv"), depth < UniversalModEngine.maxPackageDepth,
+                  let zip = try? ZipArchiveReader(url: url),
+                  zip.entries.reduce(UInt64(0), { $0 + $1.uncompressedSize }) <= maxExpandedBytes else { return }
+            let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            for e in zip.entries where !e.isDirectory && StudioFiles.isSafeRelativePath(e.path) {
+                let lower = e.path.lowercased()
+                guard lower.hasSuffix(".ytd") || lower.hasSuffix(".zip") || lower.hasSuffix(".oiv") else { continue }
+                let u = dir.appendingPathComponent(e.path)
+                guard (try? zip.extract(e, to: u, cancel: cancel)) != nil else { continue }
+                walk(path + "/" + e.path, u, depth: depth + 1)
+            }
+        }
+        for f in files { walk(f.path, f.url, depth: 0) }
+        return index
+    }
+
+    /// The best replacement for an over-budget dictionary: another copy of the same file name with exactly the
+    /// same texture names (so every reference still resolves) and a smaller estimate. Prefers the largest copy
+    /// that fits the budget; otherwise the smallest copy (which is then downscaled further).
+    func alternative(forPath path: String, textureNames: Set<String>, currentBytes: Int, budget: Int) -> Candidate? {
+        let name = ((path as NSString).lastPathComponent).lowercased()
+        let pool = (byName[name] ?? []).filter { $0.path != path && $0.estimatedBytes < currentBytes && $0.textureNames == textureNames }
+        if let fit = pool.filter({ $0.estimatedBytes <= budget }).max(by: { $0.estimatedBytes < $1.estimatedBytes }) { return fit }
+        return pool.min { $0.estimatedBytes < $1.estimatedBytes }
+    }
+
+    /// Same file name but different texture names: reported, never used.
+    func mismatched(forPath path: String, textureNames: Set<String>) -> [Candidate] {
+        let name = ((path as NSString).lastPathComponent).lowercased()
+        return (byName[name] ?? []).filter { $0.path != path && $0.textureNames != textureNames }
+    }
+}

@@ -52,6 +52,24 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 6 — graphics-memory budget and lower-resolution files (fxdecal.ytd warning)
+The game warns "x64/textures/fxdecal.ytd needs ??? MB of graphics memory … A smaller version can be made on a
+computer from the download's lower-resolution files (make_mod_rpf.py import-oiv --use)". The PC script's source
+was not available (its repository is not reachable from this session), so the behaviour was implemented from
+that description: `GraphicsBudget.swift` + `UniversalModEngine.budgetPlan`.
+- Every texture dictionary (loose, in ZIP/OIV, nested; embedded YDR/YFT/YPT; inside RPF via `policyFor`) is
+  estimated (sum of stored mip levels from width × height × format × mips; driver padding not modelled).
+- Over budget → use a smaller copy of the same file from the download (`TextureAlternativeIndex`: same file
+  name AND identical texture names, largest copy that fits) → otherwise halve the size limit until it fits.
+  The written file is re-parsed and its estimate recalculated; texture count and names must be unchanged.
+- Per-category limits (vehicles, peds, blood & decals, environment, weapons, other — from folder/file names),
+  "Original resolution", 4K/2K/1K/512/256, custom maximum, budget presets or automatic (RAM/48, 32–256 MB).
+- Not covered: lower-resolution copies inside RPF archives are not indexed (loose/ZIP/OIV only); the game's real
+  limit is unknown, so the budget is user-set; nothing verified on a device or in the game.
+- Tests: engine runtime **162 passed, 0 failed** (synthetic Blood-FX-style download: over-budget detection,
+  alternative used byte-for-byte, assembly unchanged, downscale-to-fit when no copy, mismatched names rejected,
+  vehicle limit inside an RPF). Python 124 OK.
+
 ## Session 5 — optimizer engine overhaul (184.7 MB → 184.7 MB report)
 Root cause: the **Mod Optimizer** screen (`ModOptimizerCore.swift`) sent OIV/ZIP to the old `ModSlimmerEngine`,
 which only re-zipped and touched top-level YTDs with mip chains. It never opened nested RPFs, textures without

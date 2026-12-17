@@ -580,5 +580,84 @@ check(big100.savedBytes == big100.inputBytes - big100.outputBytes, "saved bytes 
 check(big100.items.first { $0.path == "audio/stream.awc" }?.status == .unchanged, "audio kept unchanged (not counted as optimised)")
 noise = []
 
+// MARK: Graphics-memory budget + lower-resolution copies (Realistic-Blood-FX-style download, synthetic layout)
+print("== Graphics memory budget and lower-resolution alternatives")
+check(TextureUseCategory.classify("update/update.rpf/x64/textures/fxdecal.ytd") == .bloodDecal, "fxdecal.ytd classified as blood/decal")
+check(TextureUseCategory.classify("x64/vehicles.rpf/adder.ytd") == .vehicle && TextureUseCategory.classify("weapons/w_pi_pistol.ytd") == .weapon
+      && TextureUseCategory.classify("streamedpeds/a_m_y_hipster_01.ytd") == .ped, "vehicle / weapon / ped classified")
+var noConvert = TextureReductionPolicy(maxEdge: 16384); noConvert.resample = true
+let fullDoc = try YTDDocument.open(url: mURL, data: mData)
+let fullBytes = GraphicsBudget.estimatedBytes(fullDoc)
+var lowPolicy = TextureReductionPolicy(maxEdge: 256); lowPolicy.resample = true
+let lowData = try fullDoc.reduceTextures(policy: lowPolicy).data
+let lowBytes = GraphicsBudget.estimatedBytes(try YTDDocument.open(url: mURL, data: lowData))
+check(lowBytes < fullBytes, "fixture: lower-resolution copy is smaller (\(GraphicsBudget.mb(fullBytes)) vs \(GraphicsBudget.mb(lowBytes)))")
+let bfxAssembly = """
+<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.1" id="{1}" target="Five">
+  <metadata><name>Blood FX Test</name><version><major>1</major><minor>0</minor></version><author><displayName>Tester</displayName></author></metadata>
+  <content>
+    <archive path="update\\update.rpf" createIfNotExist="False" type="RPF7">
+      <add source="fxdecal.ytd">x64\\textures\\fxdecal.ytd</add>
+    </archive>
+  </content>
+</package>
+"""
+func makeBFX(_ name: String, ytd: Data) throws -> URL {
+    let u = file(name); let w = try ZipArchiveWriter(creating: u)
+    try w.add(path: "assembly.xml", data: Data(bfxAssembly.utf8)); try w.add(path: "content/fxdecal.ytd", data: ytd); _ = try w.finish(); return u
+}
+let fullOIV = try makeBFX("bfx_full.oiv", ytd: mData)
+let bfxZip = file("bloodfx_download.zip")
+let bz = try ZipArchiveWriter(creating: bfxZip)
+try bz.add(path: "Blood FX/Blood FX.oiv", file: fullOIV)
+try bz.add(path: "Blood FX/Lower resolution/1K/fxdecal.ytd", data: lowData)
+_ = try bz.finish()
+var bOpts = UniversalModEngine.Options(); bOpts.policy = noConvert
+bOpts.budget.perFileBytes = (fullBytes + lowBytes) / 2
+let bRep = try UniversalModEngine.analyze(bfxZip, options: bOpts)
+let target = bRep.files.first { $0.path == "Blood FX/Blood FX.oiv/content/fxdecal.ytd" }
+check(target?.overBudget == true && target?.fitsAfter == true && target?.alternativePath == "Blood FX/Lower resolution/1K/fxdecal.ytd", "analysis: over budget, lower-resolution copy found, fits after")
+check(target?.warnings.contains { $0.contains("needs") && $0.contains("graphics memory") } == true, "analysis: graphics-memory warning before the mod reaches the game")
+check(bRep.overBudgetFiles.count == 1 && bRep.stillOverBudgetFiles.isEmpty, "analysis: 1 over budget, 0 after")
+let bOpt = try UniversalModEngine.optimize(bfxZip, outputDirectory: tmp.appendingPathComponent("bfxout"), options: bOpts)
+check(bOpt.overBudgetBefore == 1 && bOpt.overBudgetAfter == 0 && bOpt.alternativesUsed == 1, "optimise: alternative used, nothing left over budget")
+let bOut = try ZipArchiveReader(url: bOpt.outputURL!)
+let rebuiltBFX = file("bfx_rebuilt.oiv"); try bOut.data(bOut.entry("Blood FX/Blood FX.oiv")!).write(to: rebuiltBFX)
+let (bPkg, bPZip) = try OIVPackage.open(rebuiltBFX)
+check(try bPZip.data(bPZip.entry("content/fxdecal.ytd")!) == lowData, "optimise: OIV content is the download's lower-resolution file, byte-for-byte")
+check(try bPZip.data(bPZip.entry("assembly.xml")!) == Data(bfxAssembly.utf8) && bPkg.operations.first?.target.lowercased().hasSuffix("fxdecal.ytd") == true, "optimise: assembly.xml and install target unchanged")
+check(try bOut.data(bOut.entry("Blood FX/Lower resolution/1K/fxdecal.ytd")!) == lowData, "optimise: the lower-resolution file itself stays in the download")
+check(try ZipArchiveReader(url: bfxZip).data(ZipArchiveReader(url: bfxZip).entry("Blood FX/Blood FX.oiv")!) == (try Data(contentsOf: fullOIV)), "original download untouched (recoverable)")
+
+// No lower-resolution copy: downscale until the budget is met, then recalculate from the written file.
+let soloZip = file("bloodfx_solo.zip")
+let sz = try ZipArchiveWriter(creating: soloZip); try sz.add(path: "Blood FX.oiv", file: fullOIV); _ = try sz.finish()
+var sOpts = bOpts; sOpts.budget.perFileBytes = lowBytes
+let sOpt = try UniversalModEngine.optimize(soloZip, outputDirectory: tmp.appendingPathComponent("soloout"), options: sOpts)
+check(sOpt.overBudgetBefore == 1 && sOpt.overBudgetAfter == 0 && sOpt.alternativesUsed == 0, "no alternative: downscaled to fit the budget")
+let sOut = try ZipArchiveReader(url: sOpt.outputURL!)
+let soloOIV = file("solo_rebuilt.oiv"); try sOut.data(sOut.entry("Blood FX.oiv")!).write(to: soloOIV)
+let (_, soloZ) = try OIVPackage.open(soloOIV)
+let soloDoc = try YTDDocument.open(url: mURL, data: soloZ.data(soloZ.entry("content/fxdecal.ytd")!))
+check(GraphicsBudget.estimatedBytes(soloDoc) <= lowBytes && soloDoc.textures.map(\.name) == fullDoc.textures.map(\.name), "re-parsed output fits the budget and keeps every texture name")
+check(zip(soloDoc.textures, fullDoc.textures).contains { max($0.0.width, $0.0.height) < max($0.1.width, $0.1.height) }, "texture dimensions actually changed")
+
+// A copy with the same file name but different texture names is never used (second real sample YTD).
+let otherYTD = try Data(contentsOf: samples.appendingPathComponent("04_a_sext_stripperinfernus.ytd"))
+let otherNames = Set(try YTDDocument.open(url: mURL, data: otherYTD).textures.map { $0.name.lowercased() })
+check(otherNames != Set(fullDoc.textures.map { $0.name.lowercased() }), "fixture: second sample has different texture names")
+let mmZip = file("mismatch.zip"); let mmw = try ZipArchiveWriter(creating: mmZip)
+try mmw.add(path: "a/fxdecal.ytd", data: mData); try mmw.add(path: "b/fxdecal.ytd", data: otherYTD); _ = try mmw.finish()
+var mmOpts = bOpts; mmOpts.budget.perFileBytes = 1   // everything over budget: an alternative would be taken if allowed
+let mm = try UniversalModEngine.analyze(mmZip, options: mmOpts)
+let mmA = mm.files.first { $0.path == "a/fxdecal.ytd" }
+check(mmA?.alternativePath == nil && mmA?.details.contains { $0.contains("different texture names") } == true, "copy with different texture names rejected and reported")
+
+// Per-category limit applied inside an RPF (vehicle category only).
+var catOpts = UniversalModEngine.Options(); catOpts.policy = noConvert; catOpts.budget.categoryMaxEdge[.vehicle] = 64
+let catOpt = try UniversalModEngine.optimize(modZip, outputDirectory: tmp.appendingPathComponent("catout"), options: catOpts)
+check(catOpt.changedFiles.contains("dlc.rpf") && !catOpt.changedFiles.contains("stream/michael_de_santa.ytd"), "vehicle limit reduces vehshare.ytd inside the RPF and leaves the character YTD alone")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

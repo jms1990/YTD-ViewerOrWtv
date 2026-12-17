@@ -54,6 +54,10 @@ struct ModFileReport: Identifiable {
     /// Estimated GPU bytes after applying the current policy (equal to gpuBytes when nothing changes).
     var gpuBytesAfter = 0
     var reducibleTextures = 0
+    /// Graphics-memory budget checks (texture dictionaries only; nil when no budget is set).
+    var overBudget: Bool? = nil
+    var fitsAfter: Bool? = nil
+    var alternativePath: String? = nil
 }
 
 struct ModAnalysisReport {
@@ -66,6 +70,9 @@ struct ModAnalysisReport {
     var gpuBytes: Int { files.reduce(0) { $0 + $1.gpuBytes } }
     var gpuBytesAfter: Int { files.reduce(0) { $0 + $1.gpuBytesAfter } }
     var reducibleTextures: Int { files.reduce(0) { $0 + $1.reducibleTextures } }
+    var overBudgetFiles: [ModFileReport] { files.filter { $0.overBudget == true } }
+    var stillOverBudgetFiles: [ModFileReport] { files.filter { $0.overBudget == true && $0.fitsAfter == false } }
+    var alternativesFound: Int { files.filter { $0.alternativePath != nil }.count }
     var counts: [(ModFileCategory, Int)] {
         ModFileCategory.allCases.compactMap { c in let n = files.filter { $0.category == c }.count; return n > 0 ? (c, n) : nil }
     }
@@ -110,6 +117,10 @@ enum UniversalModEngine {
         }()
         /// Lossless RSC7 re-deflate of every GTA resource (output must inflate to identical bytes).
         var recompressResources = false
+        /// Graphics-memory budget per texture dictionary, per-category limits, lower-resolution alternatives.
+        var budget = GraphicsBudget()
+        /// Filled by analyze/optimize when alternatives are enabled: every YTD in the import, by file name.
+        var alternatives: TextureAlternativeIndex? = nil
         var allowSwappedMagic = false
         var includeEmbeddedTextures = true
         /// Hard cap for ZIP/OIV expansion (zip-bomb guard).
@@ -166,6 +177,11 @@ enum UniversalModEngine {
         defer { try? FileManager.default.removeItem(at: work) }
         var report = ModAnalysisReport(source: input.lastPathComponent)
         let files = try stage(input, work: work, options: options, cancel: cancel, progress: progress, notes: &report.notes)
+        var options = options
+        if options.budget.useLowerResolutionAlternatives && options.budget.perFileBytes != nil {
+            progress("Indexing texture dictionaries for lower-resolution copies")
+            options.alternatives = TextureAlternativeIndex.build(files, work: work, maxExpandedBytes: options.maxExpandedBytes, cancel: cancel)
+        }
         MetaNames.register(assetNames: files.map { (($0.path as NSString).lastPathComponent as NSString).deletingPathExtension })
 
         let allNames = Set(files.map { ($0.path as NSString).lastPathComponent.lowercased() })
@@ -272,6 +288,47 @@ enum UniversalModEngine {
         return [r]
     }
 
+    /// Budget-aware source and policy for one texture dictionary: a lower-resolution copy from the same
+    /// download when the original is over budget (and one with identical texture names exists), then the
+    /// category limit and budget-driven downscaling.
+    struct BudgetPlan {
+        let doc: YTDDocument
+        let policy: TextureReductionPolicy
+        let alternative: TextureAlternativeIndex.Candidate?
+        let originalBytes: Int
+        let afterBytes: Int
+        let fits: Bool?
+        let category: TextureUseCategory
+        let rejected: [String]
+        var plan: [(YTDTexture, TextureReduction.Decision)] { doc.planTextureReduction(policy: policy) }
+    }
+
+    /// The general policy with the category's size limit applied (used for loose DDS textures).
+    static func categoryPolicy(_ path: String, _ options: Options) -> TextureReductionPolicy {
+        var p = options.policy
+        if let e = options.budget.categoryMaxEdge[TextureUseCategory.classify(path)] { p.maxEdge = min(p.maxEdge, e) }
+        return p
+    }
+
+    static func budgetPlan(_ doc: YTDDocument, path: String, options: Options, embedded: Bool) -> BudgetPlan {
+        var source = doc
+        var alt: TextureAlternativeIndex.Candidate? = nil
+        var rejected: [String] = []
+        let original = GraphicsBudget.estimatedBytes(doc)
+        if !embedded, options.budget.useLowerResolutionAlternatives, let limit = options.budget.perFileBytes, original > limit,
+           let index = options.alternatives {
+            let names = Set(doc.textures.map { $0.name.lowercased() })
+            if let c = index.alternative(forPath: path, textureNames: names, currentBytes: original, budget: limit),
+               let data = try? Data(contentsOf: c.url, options: .mappedIfSafe), let d = try? YTDDocument.open(url: c.url, data: data) {
+                source = d; alt = c
+            }
+            rejected = index.mismatched(forPath: path, textureNames: names).map { "\($0.path) (different texture names, not used)" }
+        }
+        let decision = GraphicsBudget.decide(for: source, path: path, base: options.policy, budget: options.budget)
+        return BudgetPlan(doc: source, policy: decision.policy, alternative: alt, originalBytes: original, afterBytes: decision.after,
+                          fits: decision.fits, category: decision.category, rejected: rejected)
+    }
+
     private static func texture(_ r: inout ModFileReport, url: URL, options: Options, embedded: Bool) {
         guard options.includeEmbeddedTextures || !embedded else { return }
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { r.warnings.append("Unreadable."); return }
@@ -280,21 +337,36 @@ enum UniversalModEngine {
         }
         do {
             let doc = try YTDDocument.open(url: url, data: data, allowEmbedded: embedded)
-            let plan = doc.planTextureReduction(policy: options.policy)
+            let bp = budgetPlan(doc, path: r.path, options: options, embedded: embedded)
+            let plan = bp.plan
             r.textureCount = doc.textures.count
+            r.gpuBytes = bp.originalBytes
+            r.gpuBytesAfter = bp.afterBytes
+            r.reducibleTextures = bp.alternative != nil ? doc.textures.count : plan.filter { if case .reduce = $0.1 { return true }; return false }.count
+            if let alt = bp.alternative {
+                r.alternativePath = alt.path
+                r.details.append("Lower-resolution copy in this download: \(alt.path) (\(alt.maxEdge) px, est. \(GraphicsBudget.mb(alt.estimatedBytes)))")
+            }
+            r.details += bp.rejected
+            for t in doc.textures where max(t.width, t.height) > 4096 { r.warnings.append("\(t.name) is \(t.width)×\(t.height): oversized for most hardware.") }
             for (t, d) in plan {
-                let before = t.estimatedGPUBytes ?? t.data.count
-                r.gpuBytes += before
                 switch d {
-                case .reduce(let p): r.gpuBytesAfter += p.newBytes; r.reducibleTextures += 1
-                    r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips -> \(p.newWidth)×\(p.newHeight)")
-                case .keep(let why): r.gpuBytesAfter += before
+                case .reduce(let p):
+                    r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips -> \(p.newWidth)×\(p.newHeight)" + (p.convert ? " DXT1" : ""))
+                case .keep(let why):
                     r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips — kept (\(why))")
                 }
-                if max(t.width, t.height) > 4096 { r.warnings.append("\(t.name) is \(t.width)×\(t.height): oversized for most hardware.") }
+            }
+            if let limit = options.budget.perFileBytes, !embedded || bp.originalBytes > limit {
+                r.overBudget = bp.originalBytes > limit
+                r.fitsAfter = bp.fits
+                if bp.originalBytes > limit {
+                    r.warnings.append("\(r.path) needs \(GraphicsBudget.mb(bp.originalBytes)) of graphics memory (est.), above the \(GraphicsBudget.mb(limit)) budget"
+                        + (bp.fits == true ? "; after optimisation \(GraphicsBudget.mb(bp.afterBytes)) — fits." : "; after optimisation still \(GraphicsBudget.mb(bp.afterBytes)) — lower the minimum edge or the size limits."))
+                }
             }
             r.summary = "\(doc.textures.count) texture(s)" + (embedded ? " in \(doc.dictionaryOffsets.count) embedded dictionar\(doc.dictionaryOffsets.count == 1 ? "y" : "ies")" : "")
-                + String(format: ", est. GPU %.2f MB", Double(r.gpuBytes) / 1_048_576)
+                + ", est. graphics memory \(GraphicsBudget.mb(r.gpuBytes)) → \(GraphicsBudget.mb(r.gpuBytesAfter)) (\(bp.category.rawValue))"
         } catch {
             if !embedded { r.warnings.append(error.localizedDescription) }
         }
@@ -309,10 +381,10 @@ enum UniversalModEngine {
         r.textureCount = 1; r.gpuBytes = before; r.gpuBytesAfter = before
         r.summary = "DDS texture \(t.width)×\(t.height) \(t.formatName), \(t.mipCount) mip(s)"
         // Dry run of the real reducer (nothing is written): exact sizes, including opaque DXT5 -> DXT1.
-        if let red = try? DDSTextureReducer.reduce(data, name: r.path, policy: options.policy) {
+        if let red = try? DDSTextureReducer.reduce(data, name: r.path, policy: categoryPolicy(r.path, options)) {
             r.gpuBytesAfter = red.newBytes; r.reducibleTextures = 1
             r.details.append("-> " + red.summary)
-        } else if case .keep(let why) = DDSTextureReducer.decide(t, name: r.path, dataBytes: data.count - t.dataOffset, policy: options.policy) {
+        } else if case .keep(let why) = DDSTextureReducer.decide(t, name: r.path, dataBytes: data.count - t.dataOffset, policy: categoryPolicy(r.path, options)) {
             r.details.append("Kept: \(why)")
         }
     }
@@ -367,6 +439,8 @@ enum UniversalModEngine {
         var inputBytes: Int64 = 0, outputBytes: Int64 = 0
         var gpuBytesBefore = 0, gpuBytesAfter = 0
         var texturesSeen = 0, texturesReduced = 0
+        /// Texture dictionaries above the graphics-memory budget before / still above it after; copies used.
+        var overBudgetBefore = 0, overBudgetAfter = 0, alternativesUsed = 0
         /// One entry per file examined (packages and their members), with sizes measured on disk.
         var items: [ItemResult] = []
         /// Live counters (updated as files are processed).
@@ -412,6 +486,11 @@ enum UniversalModEngine {
         var notes: [String] = []
         let files = try stage(input, work: work, options: options, cancel: cancel, progress: progress, notes: &notes)
         result.log += notes
+        var options = options
+        if options.budget.useLowerResolutionAlternatives && options.budget.perFileBytes != nil {
+            progress("Indexing texture dictionaries for lower-resolution copies")
+            options.alternatives = TextureAlternativeIndex.build(files, work: work, maxExpandedBytes: options.maxExpandedBytes, cancel: cancel)
+        }
         let staged = work.appendingPathComponent("out", isDirectory: true)
         try fm.createDirectory(at: staged, withIntermediateDirectories: true)
 
@@ -501,30 +580,58 @@ enum UniversalModEngine {
                 else { notes.append("no embedded texture dictionary found") }
                 break
             }
-            let plan = doc.planTextureReduction(policy: options.policy)
-            let before = plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+            let bp = budgetPlan(doc, path: f.path, options: options, embedded: cat == .modelWithTextures)
+            let plan = bp.plan
+            let before = bp.originalBytes
             result.gpuBytesBefore += before
-            result.texturesSeen += plan.count
+            result.texturesSeen += doc.textures.count
+            let limit = options.budget.perFileBytes
+            if let limit, before > limit { result.overBudgetBefore += 1 }
             let keptReasons = Set(plan.compactMap { if case .keep(let w) = $0.1 { return w }; return nil })
-            guard plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) else {
+            let anyReduce = plan.contains(where: { if case .reduce = $0.1 { return true }; return false })
+            guard anyReduce || bp.alternative != nil else {
                 result.gpuBytesAfter += before
+                if let limit, before > limit { result.overBudgetAfter += 1; notes.append("needs \(GraphicsBudget.mb(before)) of graphics memory (est.), above the \(GraphicsBudget.mb(limit)) budget, and nothing could be reduced") }
                 if !keptReasons.isEmpty { notes.append("all \(plan.count) texture(s) kept: " + keptReasons.sorted().joined(separator: "; ")) }
                 break
             }
             do {
-                let red = try studioAutoreleasepool { try doc.reduceTextures(policy: options.policy) }   // re-parses and validates its output
-                let reduced = red.entries.filter(\.reduced)
-                let saved = reduced.reduce(0) { $0 + $1.oldBytes - $1.newBytes }
-                try red.data.write(to: dst, options: .atomic)
-                result.gpuBytesAfter += before - saved
-                result.texturesReduced += reduced.count
+                var output: Data
+                var reducedCount = 0
+                if let alt = bp.alternative {
+                    method.append("lower-resolution copy from the download")
+                    notes.append("replaced by \(alt.path) (same \(doc.textures.count) texture names)")
+                    result.alternativesUsed += 1
+                    output = bp.doc.originalFile
+                    reducedCount = doc.textures.count
+                } else { output = data }
+                if anyReduce {
+                    let red = try studioAutoreleasepool { try bp.doc.reduceTextures(policy: bp.policy) }   // re-parses and validates its output
+                    output = red.data
+                    reducedCount = max(reducedCount, red.entries.filter(\.reduced).count)
+                    method.append(red.entries.contains { $0.format.contains("→ DXT1") } ? "mip drop / resize / opaque DXT5→DXT1" : "mip drop / resize")
+                    notes.append(red.summary)
+                }
+                // Recalculate from the written bytes: the output must parse and its estimate is the real "after".
+                let check = try YTDDocument.open(url: f.url, data: output, allowEmbedded: cat == .modelWithTextures)
+                guard check.textures.count == doc.textures.count,
+                      Set(check.textures.map { $0.name.lowercased() }) == Set(doc.textures.map { $0.name.lowercased() }) else {
+                    throw YTDError("rebuilt dictionary lost or renamed textures")
+                }
+                let after = GraphicsBudget.estimatedBytes(check)
+                try output.write(to: dst, options: .atomic)
+                result.gpuBytesAfter += after
+                result.texturesReduced += reducedCount
                 replaced = true
-                status = reduced.count == plan.count ? .optimized : .partial
-                method.append(reduced.contains { $0.format.contains("→ DXT1") } ? "mip drop / resize / opaque DXT5→DXT1" : "mip drop / resize")
-                notes.append(red.summary)
-                if reduced.count < plan.count { notes.append("\(plan.count - reduced.count) texture(s) preserved byte-for-byte: " + keptReasons.sorted().joined(separator: "; ")) }
+                status = reducedCount >= doc.textures.count ? .optimized : .partial
+                if let limit, before > limit {
+                    if after > limit { result.overBudgetAfter += 1; notes.append("still \(GraphicsBudget.mb(after)) of graphics memory (est.), above the \(GraphicsBudget.mb(limit)) budget") }
+                    else { notes.append("graphics memory (est.) \(GraphicsBudget.mb(before)) → \(GraphicsBudget.mb(after)): fits the \(GraphicsBudget.mb(limit)) budget") }
+                }
+                if reducedCount < doc.textures.count, !keptReasons.isEmpty { notes.append("\(doc.textures.count - reducedCount) texture(s) preserved byte-for-byte: " + keptReasons.sorted().joined(separator: "; ")) }
             } catch {
                 result.gpuBytesAfter += before
+                if let limit, before > limit { result.overBudgetAfter += 1 }
                 fail(error); notes.append("original kept")
             }
         case .image where f.url.pathExtension.lowercased() == "dds":
@@ -534,19 +641,21 @@ enum UniversalModEngine {
             let before = t.chainBytes ?? (data.count - t.dataOffset)
             result.gpuBytesBefore += before; result.texturesSeen += 1
             do {
-                if let red = try DDSTextureReducer.reduce(data, name: f.path, policy: options.policy) {
+                if let red = try DDSTextureReducer.reduce(data, name: f.path, policy: categoryPolicy(f.path, options)) {
                     try red.data.write(to: dst, options: .atomic)
                     result.gpuBytesAfter += red.newBytes; result.texturesReduced += 1
                     replaced = true; status = .optimized; method.append("DDS"); notes.append(red.summary)
                 } else {
                     result.gpuBytesAfter += before
-                    if case .keep(let why) = DDSTextureReducer.decide(t, name: f.path, dataBytes: data.count - t.dataOffset, policy: options.policy) { notes.append(why) }
+                    if case .keep(let why) = DDSTextureReducer.decide(t, name: f.path, dataBytes: data.count - t.dataOffset, policy: categoryPolicy(f.path, options)) { notes.append(why) }
                 }
             } catch { result.gpuBytesAfter += before; fail(error); notes.append("original kept") }
         case .archive:
             progress("Optimising archive \(f.path)")
             var o = RPFTexturePipeline.Options()
             o.allowSwappedMagic = options.allowSwappedMagic; o.policy = options.policy; o.includeEmbedded = options.includeEmbeddedTextures
+            let budget = options.budget, base = options.policy, archivePath = f.path
+            o.policyFor = { member, doc in GraphicsBudget.decide(for: doc, path: archivePath + "/" + member, base: base, budget: budget).policy }
             let outDir = work.appendingPathComponent("rpf-\(UUID().uuidString)", isDirectory: true)
             defer { try? fm.removeItem(at: outDir) }
             do {

@@ -68,6 +68,14 @@ extension OptimizationSettings {
     /// so both are used at every intensity.
     var engineOptions: UniversalModEngine.Options {
         var o = UniversalModEngine.Options()
+        // Graphics-memory budget, per-category limits and lower-resolution files come from Settings ▸ Processing.
+        let shared = StudioProcessingSettings.options()
+        o.budget = shared.budget
+        o.policy.preserveNormalMaps = shared.policy.preserveNormalMaps
+        o.policy.preserveSpecularMaps = shared.policy.preserveSpecularMaps
+        o.policy.decalMaxEdge = shared.policy.decalMaxEdge
+        o.includeEmbeddedTextures = shared.includeEmbeddedTextures
+        o.allowSwappedMagic = shared.allowSwappedMagic
         o.policy.maxEdge = textureMaxEdge ?? 16384
         o.policy.minEdge = textureMinEdge
         o.policy.resample = textureMaxEdge != nil
@@ -242,7 +250,12 @@ extension ModAnalyzer {
             if encrypted > 0 { parts.append("\(encrypted) encrypted member(s) preserved") }
             rec.contents = parts.joined(separator: " • ")
             let rsc7 = report.files.filter { [.textureDictionary, .modelWithTextures, .collisionOrNavigation, .metadata, .otherResource].contains($0.category) }.count
-            if reducible > 0 || (settings.intensity.recompressResources && rsc7 > 0) {
+            if let limit = settings.engineOptions.budget.perFileBytes, !report.overBudgetFiles.isEmpty {
+                let still = report.stillOverBudgetFiles.count
+                rec.contents += " • \(report.overBudgetFiles.count) file(s) above the \(GraphicsBudget.mb(limit)) graphics-memory budget, \(still) still above after"
+                    + (report.alternativesFound > 0 ? ", \(report.alternativesFound) lower-resolution copy(ies) in the download" : "")
+            }
+            if reducible > 0 || !report.overBudgetFiles.isEmpty || (settings.intensity.recompressResources && rsc7 > 0) {
                 rec.action = .contents
                 rec.reason = (reducible > 0 ? "\(reducible) of \(textures) texture(s) will be reduced (mip drop, resize of textures without mipmaps, or opaque DXT5→DXT1); every output is re-parsed and checked. " : "No texture needs reducing at this limit. ")
                     + (rsc7 > 0 && settings.intensity.recompressResources ? "\(rsc7) GTA resource(s) get lossless recompression (kept only if smaller and byte-identical after inflate). " : "")
@@ -418,7 +431,8 @@ enum ModOptimizerEngine {
                         + (i.method.isEmpty ? "" : " • \(i.method)") + (i.notes.isEmpty ? "" : " — " + i.notes.joined(separator: "; "))
                 }
                 func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
-                let summary = "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; texture memory (est.) \(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter)); "
+                let budgetNote = r.overBudgetBefore > 0 ? "over graphics budget \(r.overBudgetBefore) → \(r.overBudgetAfter) file(s), \(r.alternativesUsed) lower-resolution copy(ies) used; " : ""
+                let summary = "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; texture memory (est.) \(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter)); " + budgetNote
                     + "\(r.count(.optimized) + r.count(.partial)) optimized, \(r.count(.unchanged)) unchanged, \(r.count(.skipped)) skipped, \(r.count(.failed)) failed"
                 guard let out = r.outputURL else {
                     try copyOriginal()

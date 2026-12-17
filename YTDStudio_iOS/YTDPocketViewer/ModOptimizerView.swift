@@ -270,7 +270,12 @@ private struct ScanStep: View {
                     .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
                 Toggle("Optimize archive contents (ZIP/OIV/7Z/RAR…)", isOn: Binding(get: { model.settings.recompressArchives }, set: { model.settings.recompressArchives = $0; model.replan() })).font(.system(size: 12))
                 Toggle("Copy untouched files into the output folder", isOn: $model.settings.copyUntouchedFiles).font(.system(size: 12))
-                Text("Disk savings only. This does not measure VRAM use or in-game FPS.").font(.system(size: 10)).foregroundStyle(.white.opacity(0.45))
+                let budget = StudioProcessingSettings.options().budget
+                Text("Graphics-memory budget per texture file: \(budget.perFileBytes.map { GraphicsBudget.mb($0) } ?? "no limit")"
+                     + (budget.perFileBytes != nil && budget.useLowerResolutionAlternatives ? " • the download's lower-resolution files are used first" : "")
+                     + (budget.categoryMaxEdge.isEmpty ? "" : " • category limits: " + budget.categoryMaxEdge.map { "\($0.key.rawValue) \($0.value) px" }.sorted().joined(separator: ", "))
+                     + ". Change in Settings ▸ Processing.").font(.system(size: 10)).foregroundStyle(.cyan.opacity(0.8))
+                Text("Sizes are measured from files on disk. Texture memory figures are estimates from size, format and mip count, not in-game measurements.").font(.system(size: 10)).foregroundStyle(.white.opacity(0.45))
             }
             ForEach(recs.indices, id: \.self) { i in
                 let r = recs[i]
