@@ -11,7 +11,7 @@ import Foundation
 
 enum TextureUseCategory: String, CaseIterable, Codable, Identifiable {
     case vehicle = "Vehicles", ped = "Peds / characters", bloodDecal = "Blood & decals",
-         environment = "Environment / map", weapon = "Weapons", other = "Other"
+         environment = "Environment / map", weapon = "Weapons", effects = "Effects / particles", other = "Other"
     var id: String { rawValue }
 
     /// Classified from the file's path inside the mod (folder and file names), never from contents.
@@ -25,6 +25,7 @@ enum TextureUseCategory: String, CaseIterable, Codable, Identifiable {
         if any(["peds.rpf", "streamedpeds", "/peds/", "componentpeds", "mp_m_", "mp_f_", "player_zero", "player_one", "player_two"])
             || name.hasPrefix("a_m_") || name.hasPrefix("a_f_") || name.hasPrefix("s_m_") || name.hasPrefix("s_f_") || name.hasPrefix("u_m_") || name.hasPrefix("ig_") { return .ped }
         if any(["levels/gta5", "/maps/", "/props/", "terrain", "/_citye", "/_cityw", "hills", "country", "/interiors/", "/dlc_int"]) { return .environment }
+        if any(["ptfx", "particle", "/effects/", "explosion", "/vfx", "_fx_", "fxfire"]) || p.hasSuffix(".ypt") || name.hasPrefix("fx_") { return .effects }
         return .other
     }
 }

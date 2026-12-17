@@ -496,6 +496,8 @@ struct SaveToFilesButton: View {
     let title: String
     let filename: String
     let source: ExportSource
+    /// Called after a successful save; returns true when the app's own copy was then removed (storage policy).
+    var onSaved: ((URL) -> Bool)? = nil
     @State private var status: String?
     @State private var failure: String?
 
@@ -521,7 +523,15 @@ struct SaveToFilesButton: View {
             ModDocumentExporter.present(fileURL: url) { result in
                 switch result {
                 case .success(let saved):
-                    if let saved { status = "Saved \(saved.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: ModDocumentExporter.fileSize(url), countStyle: .file)))" }
+                    if let saved { status = "Saved \(saved.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: ModDocumentExporter.fileSize(url), countStyle: .file)))"
+                        // The staging copy made for the picker (never the source itself).
+                        if url.deletingLastPathComponent().lastPathComponent.hasPrefix("YTDStudio-Export-"), case .file(let src) = source, src != url {
+                            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                        }
+                        if case .file(let original) = source, onSaved?(original) == true {
+                            status! += " — the app's copy was deleted (storage policy: temporary processing)"
+                        }
+                    }
                 case .failure(let error):
                     failure = error.localizedDescription
                 }

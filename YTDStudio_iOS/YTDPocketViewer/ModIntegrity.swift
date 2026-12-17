@@ -240,6 +240,7 @@ enum ModIntegrity {
                     case .weapon: v = .weapon
                     case .ped: v = .ped
                     case .environment: v = .map
+                    case .effects: v = .particle
                     case .other: v = .textures
                     }
                 } else if lower.contains("blood") || lower.contains("decal") || lower.contains("vfx") { v = .blood }

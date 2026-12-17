@@ -11,6 +11,10 @@ extension UTType {
 @main
 struct YTDPocketViewerApp: App {
     @StateObject private var appearance = StudioAppearance.shared
+    init() {
+        // Scratch data left behind by an interrupted or crashed run (never exports or kept mods).
+        Task.detached(priority: .utility) { _ = StudioStorage.cleanAbandoned() }
+    }
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -252,6 +256,9 @@ struct ContentView: View {
     @State private var showOptimizer = false
     @State private var showModAnalyzer = false
     @State private var showModLab = false
+    @State private var showStorage = false
+    @State private var showDevice = false
+    @State private var showAdvanced = false
 
     /// Opens the real iOS Files browser through UIKit (see ModDocumentPicker) for single-file open.
     private func presentFilePicker() {
@@ -336,6 +343,9 @@ struct ContentView: View {
             .fullScreenCover(isPresented: $showOptimizer) { ModOptimizerView() }
             .fullScreenCover(isPresented: $showModAnalyzer) { ModAnalyzerView() }
             .fullScreenCover(isPresented: $showModLab) { ModLabView() }
+            .sheet(isPresented: $showStorage) { StorageManagerView() }
+            .sheet(isPresented: $showDevice) { DeviceCompatibilityView() }
+            .fullScreenCover(isPresented: $showAdvanced) { AdvancedControlsView() }
             .sheet(isPresented: $showAppearanceSettings) { AppearanceSettingsView().environmentObject(appearance) }
             .sheet(isPresented: $showCharacterPack) {
                 CharacterSamplePackView { url in routeImportedFile(url) }
@@ -360,6 +370,10 @@ struct ContentView: View {
                 Image(systemName: "slider.horizontal.3").font(.system(size: 20, weight: .bold)).foregroundStyle(appearance.accentColor)
                     .frame(width: 48, height: 48).background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
             }.accessibilityLabel("Customize interface")
+            Button { showStorage = true } label: {
+                Image(systemName: "internaldrive").font(.system(size: 20, weight: .bold)).foregroundStyle(appearance.accentColor)
+                    .frame(width: 48, height: 48).background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
+            }.accessibilityLabel("Mod Storage Manager")
             Image(systemName: "square.stack.3d.up.fill").font(.system(size: 26)).foregroundStyle(appearance.accentColor)
                 .frame(width: 54, height: 54).background(appearance.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: appearance.cardRadius))
         }.padding(.top, 10)
@@ -390,6 +404,12 @@ struct ContentView: View {
                     .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))
                     .foregroundStyle(appearance.accentColor)
             }
+            HStack(spacing: 8) {
+                Button { showAdvanced = true } label: { Label("Advanced", systemImage: "slider.horizontal.3").frame(maxWidth: .infinity).padding(.vertical, 12) }
+                Button { showDevice = true } label: { Label("Device", systemImage: "iphone").frame(maxWidth: .infinity).padding(.vertical, 12) }
+                Button { showStorage = true } label: { Label("Storage", systemImage: "internaldrive").frame(maxWidth: .infinity).padding(.vertical, 12) }
+            }
+            .font(.system(size: 13, weight: .bold)).buttonStyle(.bordered).tint(appearance.accentColor)
             Button { presentFilePicker() } label: {
                 Label("Open single file or archive", systemImage: "folder").font(.system(size: 15, weight: .bold))
                     .frame(maxWidth: .infinity).padding(.vertical, 15)

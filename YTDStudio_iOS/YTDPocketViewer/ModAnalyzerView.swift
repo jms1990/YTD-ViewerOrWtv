@@ -20,6 +20,33 @@ enum StudioProcessingSettings {
     static let alternativesKey = "processing.useLowerResolutionFiles"
     /// Relative texture scale: 0 original, 1 = 50 %, 2 = 25 %, 3 = 12.5 % of each texture's own size.
     static let scaleKey = "processing.textureScaleSteps"
+    /// Continuous relative scale in percent (0 or 100 = off).
+    static let scalePercentKey = "processing.textureScalePercent"
+    static let normalEdgeKey = "processing.normalMapEdge"
+    static let specularEdgeKey = "processing.specularMapEdge"
+    static let diffuseEdgeKey = "processing.diffuseEdge"
+    static let presetKey = "processing.devicePreset"
+
+    /// Every key the processing settings use (for undo/redo snapshots and reset).
+    static var allKeys: [String] {
+        [maxEdgeKey, minEdgeKey, decalEdgeKey, preserveNormalsKey, preserveSpecularKey, embeddedKey, swappedMagicKey, hashKey, resizeKey,
+         convertKey, recompressKey, customEdgeKey, budgetKey, alternativesKey, scaleKey, scalePercentKey, normalEdgeKey, specularEdgeKey,
+         diffuseEdgeKey, presetKey] + TextureUseCategory.allCases.map(categoryKey)
+    }
+
+    /// Writes a device preset into the stored settings (which is all the engine reads).
+    static func apply(_ p: DevicePreset, _ d: UserDefaults = .standard) {
+        d.set(p.kind.rawValue, forKey: presetKey)
+        guard p.kind != .custom else { return }
+        d.set(p.maxEdge, forKey: maxEdgeKey); d.set(0, forKey: customEdgeKey)
+        d.set(0, forKey: scaleKey); d.set(p.scalePercent >= 100 ? 0 : p.scalePercent, forKey: scalePercentKey)
+        d.set(p.budgetBytes.map { $0 / 1_048_576 } ?? 0, forKey: budgetKey)
+        d.set(p.decalEdge ?? 0, forKey: decalEdgeKey)
+        d.set(p.keepNormalAndSpecular, forKey: preserveNormalsKey); d.set(p.keepNormalAndSpecular, forKey: preserveSpecularKey)
+        d.set(true, forKey: resizeKey); d.set(true, forKey: convertKey)
+        for k in [normalEdgeKey, specularEdgeKey, diffuseEdgeKey] { d.set(0, forKey: k) }
+        for c in TextureUseCategory.allCases { d.set(0, forKey: categoryKey(c)) }
+    }
 
     /// One-tap presets. Each only sets the stored values below, which the engine reads; nothing else.
     enum Preset: String, CaseIterable, Identifiable {
@@ -73,6 +100,12 @@ enum StudioProcessingSettings {
         o.policy.resample = d.object(forKey: resizeKey) as? Bool ?? true
         o.policy.convertOpaqueDXT5 = d.object(forKey: convertKey) as? Bool ?? true
         o.policy.scaleSteps = max(0, min(3, d.integer(forKey: scaleKey)))
+        let pct = d.double(forKey: scalePercentKey)
+        if pct > 0 && pct < 100 { o.policy.scalePercent = max(5, pct) }
+        func edge(_ k: String) -> Int? { let v = d.integer(forKey: k); return v >= 16 ? v : nil }
+        o.policy.normalMaxEdge = edge(normalEdgeKey)
+        o.policy.specularMaxEdge = edge(specularEdgeKey)
+        o.policy.diffuseMaxEdge = edge(diffuseEdgeKey)
         o.recompressResources = d.object(forKey: recompressKey) as? Bool ?? true
         let budget = d.integer(forKey: budgetKey)
         o.budget.perFileBytes = budget > 0 ? budget * 1_048_576 : (budget < 0 ? automaticBudgetBytes : nil)
@@ -181,7 +214,12 @@ private struct CategoryEdgePicker: View {
 /// Universal mod import, analysis and optimisation screen.
 struct ModAnalyzerView: View {
     @Environment(\.dismiss) private var dismiss
+    /// A mod already stored in the app (Storage Manager ▸ Re-optimise). It belongs to the Storage Manager:
+    /// this screen never deletes it.
+    var initialSource: URL? = nil
     @State private var source: URL?
+    /// True when this screen staged `source` itself (and so may release it on close).
+    @State private var ownsSource = false
     @State private var report: ModAnalysisReport?
     @State private var result: UniversalModEngine.OptimizeResult?
     @State private var status = ""
@@ -200,10 +238,11 @@ struct ModAnalyzerView: View {
                 if let result { resultSection(result) }
                 if let report { filesSection(report) }
             }
+            .onAppear { if source == nil, let s = initialSource { source = s; ownsSource = false; analyze() } }
             .navigationTitle("Mod Analyzer")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); releaseSource(); dismiss() } }
             }
             .alert("Mod Analyzer", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
@@ -300,7 +339,7 @@ struct ModAnalyzerView: View {
                 LabeledContent("Graphics memory the game allocates", value: declaredPair(r.declaredBefore, r.declaredAfter))
                 LabeledContent("Mod size", value: "\(ByteCountFormatter.string(fromByteCount: r.inputBytes, countStyle: .file)) → \(ByteCountFormatter.string(fromByteCount: r.outputBytes, countStyle: .file))")
                 Text(out.lastPathComponent).font(.footnote.monospaced())
-                SaveToFilesButton(title: "Save optimised mod to Files", filename: out.lastPathComponent, source: .file(out))
+                SaveToFilesButton(title: "Save optimised mod to Files", filename: out.lastPathComponent, source: .file(out), onSaved: { StudioStorage.exportSaved($0, policy: .current()) })
                 ShareLink(item: out) { Label("Share", systemImage: "square.and.arrow.up") }
             }
             if let i = r.integrity { integrityView(i) }
@@ -336,16 +375,23 @@ struct ModAnalyzerView: View {
 
     /// Files are copied into app storage first (Milestone 22 rule: never depend on a provider URL later).
     /// Folders cannot be copied by iOS; their security-scoped URL is used and the engines hold the scope.
+    /// The staged copy of a picked file is temporary: it goes when the screen closes (unless the storage
+    /// policy keeps imports). A picked folder is read in place and is never touched.
+    private func releaseSource() {
+        if let source, ownsSource { StudioStorage.release(importedCopy: source, policy: .current(), keepAnswer: false) }
+    }
+
     private func pick(folder: Bool) {
         ModDocumentPicker.present(folder: folder, multiple: false) { urls in
             guard let picked = urls.first else { return }
+            releaseSource()
             report = nil; result = nil; filter = nil
-            if folder { source = picked; analyze(); return }
+            if folder { source = picked; ownsSource = false; analyze(); return }
             busy = true; status = "Copying \(picked.lastPathComponent) into app storage…"
             Task.detached(priority: .userInitiated) {
                 do {
                     let staged = try ImportStager.stage(picked)
-                    await MainActor.run { source = staged; busy = false; analyze() }
+                    await MainActor.run { source = staged; ownsSource = true; busy = false; analyze() }
                 } catch {
                     await MainActor.run { busy = false; errorText = error.localizedDescription }
                 }
@@ -377,8 +423,8 @@ struct ModAnalyzerView: View {
         busy = true; status = "Optimising…"
         Task.detached(priority: .userInitiated) {
             do {
-                let docs = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                let out = docs.appendingPathComponent("Optimized Mods", isDirectory: true)
+                // Exports wait in the app's Exports folder until saved; the Storage Manager lists them.
+                let out = try StudioStorage.makeExportDirectory()
                 let r = try UniversalModEngine.optimize(source, outputDirectory: out, options: options, cancel: flag) { s in Task { @MainActor in status = s } }
                 await MainActor.run { result = r; busy = false }
             } catch {

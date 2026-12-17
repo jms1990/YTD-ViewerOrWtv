@@ -61,6 +61,19 @@ struct ModFileReport: Identifiable {
     var overBudget: Bool? = nil
     var fitsAfter: Bool? = nil
     var alternativePath: String? = nil
+    /// One row per texture: what the current settings will do to it (from the same plan the optimiser runs).
+    var texturePlan: [TexturePlanRow] = []
+}
+
+struct TexturePlanRow: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let format: String
+    let width: Int, height: Int, mips: Int
+    let newWidth: Int, newHeight: Int
+    let bytes: Int, newBytes: Int
+    /// Empty when the texture is reduced.
+    let keptBecause: String
 }
 
 struct ModAnalysisReport {
@@ -110,6 +123,17 @@ struct ModAnalysisReport {
     }
 }
 
+/// The ten stages a mod goes through, in order. Reported as each starts (never estimated).
+enum ProcessingStage: Int, CaseIterable, Comparable {
+    case importing = 1, inspecting, readingArchives, analyzing, calculatingMemory, optimizing, rebuilding, validating, exporting, cleaning
+    static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+    var title: String {
+        ["Importing", "Inspecting", "Reading archives", "Analyzing assets", "Calculating memory", "Optimizing", "Rebuilding",
+         "Validating", "Exporting", "Cleaning temporary files"][rawValue - 1]
+    }
+    var label: String { "Stage \(rawValue) of 10: \(title)" }
+}
+
 enum UniversalModEngine {
     typealias Progress = (String) -> Void
     /// Depth used by single-file inspection: archives and packages list their members but are not expanded.
@@ -139,6 +163,12 @@ enum UniversalModEngine {
         /// Test-only fault injection: called with (item path, written file) after a texture dictionary is
         /// rewritten, so the regression suite can prove that a broken output is detected and repaired.
         var faultInjection: ((String, URL) -> Void)? = nil
+        /// Per-file longest-edge overrides by item path (0 = keep the file's textures unchanged).
+        var fileMaxEdge: [String: Int] = [:]
+        /// Per-texture overrides by item path, then lowercased texture name (0 = keep unchanged).
+        var textureOverrides: [String: [String: Int]] = [:]
+        /// Called with each processing stage as it starts.
+        var onStage: ((ProcessingStage) -> Void)? = nil
         /// Called as soon as each file inside the mod has been processed and measured (live progress).
         var onItem: ((ItemResult) -> Void)? = nil
     }
@@ -324,8 +354,19 @@ enum UniversalModEngine {
 
     /// The general policy with the category's size limit applied (used for loose DDS textures).
     static func categoryPolicy(_ path: String, _ options: Options) -> TextureReductionPolicy {
-        var p = options.policy
+        var p = basePolicy(path, options)
         if let e = options.budget.categoryMaxEdge[TextureUseCategory.classify(path)] { p.maxEdge = min(p.maxEdge, e) }
+        return p
+    }
+
+    /// The general policy with this file's own overrides (per-file limit, per-texture limits) applied.
+    static func basePolicy(_ path: String, _ options: Options) -> TextureReductionPolicy {
+        var p = options.policy
+        if let e = options.fileMaxEdge[path] {
+            if e <= 0 { p.maxEdge = 16384; p.scaleSteps = 0; p.scalePercent = 100; p.resample = false; p.normalMaxEdge = nil; p.specularMaxEdge = nil; p.diffuseMaxEdge = nil; p.decalMaxEdge = nil; p.convertOpaqueDXT5 = false }
+            else { p.maxEdge = e }
+        }
+        if let t = options.textureOverrides[path] { p.nameCaps.merge(t) { _, new in new } }
         return p
     }
 
@@ -343,7 +384,9 @@ enum UniversalModEngine {
             }
             rejected = index.rejected(forPath: path, original: doc)
         }
-        let decision = GraphicsBudget.decide(for: source, path: path, base: options.policy, budget: options.budget)
+        var budget = options.budget
+        if (options.fileMaxEdge[path] ?? -1) == 0 { budget.perFileBytes = nil; budget.categoryMaxEdge = [:] }   // "keep this file" wins
+        let decision = GraphicsBudget.decide(for: source, path: path, base: basePolicy(path, options), budget: budget)
         return BudgetPlan(doc: source, policy: decision.policy, alternative: alt, originalBytes: original, afterBytes: decision.after,
                           requiredBefore: required, requiredAfter: decision.requiredAfter,
                           fits: decision.fits, category: decision.category, rejected: rejected)
@@ -375,6 +418,15 @@ enum UniversalModEngine {
             r.details += bp.rejected
             for t in doc.textures where max(t.width, t.height) > 4096 { r.warnings.append("\(t.name) is \(t.width)×\(t.height): oversized for most hardware.") }
             for (t, d) in plan {
+                let bytes = TextureFormatInfo.chainBytes(format: t.format, width: t.width, height: t.height, mips: t.mipLevels) ?? t.data.count
+                switch d {
+                case .reduce(let p):
+                    r.texturePlan.append(TexturePlanRow(name: t.name, format: t.formatName, width: t.width, height: t.height, mips: t.mipLevels,
+                                                        newWidth: p.newWidth, newHeight: p.newHeight, bytes: bytes, newBytes: p.newBytes, keptBecause: ""))
+                case .keep(let why):
+                    r.texturePlan.append(TexturePlanRow(name: t.name, format: t.formatName, width: t.width, height: t.height, mips: t.mipLevels,
+                                                        newWidth: t.width, newHeight: t.height, bytes: bytes, newBytes: bytes, keptBecause: why))
+                }
                 switch d {
                 case .reduce(let p):
                     r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips -> \(p.newWidth)×\(p.newHeight)" + (p.convert ? " DXT1" : ""))
@@ -517,7 +569,9 @@ enum UniversalModEngine {
     /// Files whose optimised version breaks a requirement get their original restored and the mod is rebuilt and
     /// verified again (up to two repair passes). If it still fails, nothing is exported.
     static func optimize(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
+        defer { options.onStage?(.cleaning) }
         guard options.verifyExport else { return try optimizeOnce(input, outputDirectory: outputDirectory, options: options, cancel: cancel, progress: progress) }
+        options.onStage?(.inspecting)
         progress("Recording what the mod contains and needs")
         let original: ModFunctionalityProfile
         do { original = try ModIntegrity.profile(input, options: options, cancel: cancel) }
@@ -532,6 +586,7 @@ enum UniversalModEngine {
         var history: [String] = []
         for attempt in 0...2 {
             guard let out = result.outputURL else { break }
+            options.onStage?(.validating)
             progress("Verifying the exported mod (reopened from scratch)")
             let exported = try ModIntegrity.profile(out, options: options, cancel: cancel, singleFileName: input.lastPathComponent)
             let report = ModIntegrity.verify(original: original, exported: exported, budget: options.budget)
@@ -570,9 +625,11 @@ enum UniversalModEngine {
         defer { try? fm.removeItem(at: work) }
         var result = OptimizeResult()
         var notes: [String] = []
+        options.onStage?(.readingArchives)
         let files = try stage(input, work: work, options: options, cancel: cancel, progress: progress, notes: &notes)
         result.log += notes
         var options = options
+        options.onStage?(.calculatingMemory)
         if options.budget.useLowerResolutionAlternatives && options.budget.perFileBytes != nil {
             progress("Indexing texture dictionaries for lower-resolution copies")
             options.alternatives = TextureAlternativeIndex.build(files, work: work, maxExpandedBytes: options.maxExpandedBytes, cancel: cancel)
@@ -581,6 +638,7 @@ enum UniversalModEngine {
         try fm.createDirectory(at: staged, withIntermediateDirectories: true)
 
         var replacedTop = Set<String>()
+        options.onStage?(.optimizing)
         for f in files {
             if cancel.isSet { throw ZipError.cancelled }
             let dst = staged.appendingPathComponent(f.path)
@@ -605,6 +663,7 @@ enum UniversalModEngine {
                 throw YTDError("Integrity check failed for preserved file \(f.path); nothing was exported.")
             }
         }
+        options.onStage?(.rebuilding)
         try fm.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let base = input.deletingPathExtension().lastPathComponent + "_optimized"
         let ext = input.pathExtension.lowercased()
@@ -619,6 +678,7 @@ enum UniversalModEngine {
             out = StudioFiles.uniqueURL(in: outputDirectory, name: base + (ext.isEmpty ? "" : "." + ext))
             try fm.moveItem(at: staged.appendingPathComponent(files[0].path), to: out)
         }
+        options.onStage?(.exporting)
         result.outputBytes = StudioFiles.size(out)
         if result.declaredBefore > 0 {
             if result.declaredAfter >= result.declaredBefore {
@@ -802,8 +862,13 @@ enum UniversalModEngine {
             progress("Optimising archive \(f.path)")
             var o = RPFTexturePipeline.Options()
             o.allowSwappedMagic = options.allowSwappedMagic; o.policy = options.policy; o.includeEmbedded = options.includeEmbeddedTextures
-            let budget = options.budget, base = options.policy, archivePath = f.path
-            o.policyFor = { member, doc in GraphicsBudget.decide(for: doc, path: archivePath + "/" + member, base: base, budget: budget).policy }
+            let archivePath = f.path, opts = options
+            o.policyFor = { member, doc in
+                let path = archivePath + "/" + member
+                var budget = opts.budget
+                if (opts.fileMaxEdge[path] ?? -1) == 0 { budget.perFileBytes = nil; budget.categoryMaxEdge = [:] }
+                return GraphicsBudget.decide(for: doc, path: path, base: basePolicy(path, opts), budget: budget).policy
+            }
             let outDir = work.appendingPathComponent("rpf-\(UUID().uuidString)", isDirectory: true)
             defer { try? fm.removeItem(at: outDir) }
             do {

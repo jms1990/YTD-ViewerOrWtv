@@ -60,6 +60,7 @@ enum StudioFiles {
     static func makeWorkDirectory(_ label: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(label)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        ActiveWorkRegistry.shared.add(url)   // storage cleanup never deletes a folder a job is using
         return url
     }
 
@@ -184,3 +185,14 @@ extension URL {
     func stopAccessingSecurityScopedResource() {}
 }
 #endif
+
+/// Folders a running job is using: cleanup never deletes them.
+final class ActiveWorkRegistry: @unchecked Sendable {
+    static let shared = ActiveWorkRegistry()
+    private let lock = NSLock()
+    private var paths = Set<String>()
+    func add(_ url: URL) { lock.lock(); paths.insert(url.standardizedFileURL.path); lock.unlock() }
+    func remove(_ url: URL) { lock.lock(); paths.remove(url.standardizedFileURL.path); lock.unlock() }
+    func contains(_ url: URL) -> Bool { lock.lock(); defer { lock.unlock() }; return paths.contains(url.standardizedFileURL.path) }
+}
+

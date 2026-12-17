@@ -39,7 +39,7 @@ struct ModLabView: View {
             }
             .navigationTitle("Mod Lab")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); releaseSources(); dismiss() } } }
             .alert("Mod Lab", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
             } message: { Text(errorText ?? "") }
@@ -162,7 +162,7 @@ struct ModLabView: View {
             Text(repairDeclaredLine(r)).font(.footnote)
             ForEach(Array(r.log.suffix(6).enumerated()), id: \.offset) { Text($0.element).font(.caption).foregroundStyle(.secondary) }
             if let out = r.outputURL {
-                SaveToFilesButton(title: "Save repaired mod to Files", filename: out.lastPathComponent, source: .file(out))
+                SaveToFilesButton(title: "Save repaired mod to Files", filename: out.lastPathComponent, source: .file(out), onSaved: { StudioStorage.exportSaved($0, policy: .current()) })
                 ShareLink(item: out) { Label("Share", systemImage: "square.and.arrow.up") }
             } else {
                 Text("Nothing was exported.").font(.footnote.weight(.semibold))
@@ -172,9 +172,15 @@ struct ModLabView: View {
 
     // MARK: Actions
 
+    /// Staged copies are temporary (deleted on close unless the storage policy keeps imports).
+    private func releaseSources() {
+        for s in sources { StudioStorage.release(importedCopy: s, policy: .current(), keepAnswer: false) }
+    }
+
     private func pick() {
         ModDocumentPicker.present(folder: false, multiple: true) { urls in
             guard !urls.isEmpty else { return }
+            releaseSources()
             busy = true; status = "Copying into app storage…"; report = nil; repairResult = nil
             Task.detached(priority: .userInitiated) {
                 do {
@@ -214,9 +220,9 @@ struct ModLabView: View {
         let options = StudioProcessingSettings.options()
         let flag = CancelFlag(); cancel = flag
         busy = true; status = "\(action.rawValue)…"; repairResult = nil; repairTarget = input.lastPathComponent + " — " + action.rawValue
-        let outDir = FileManager.default.temporaryDirectory.appendingPathComponent("ModLab-\(UUID().uuidString)", isDirectory: true)
         Task.detached(priority: .userInitiated) {
             do {
+                let outDir = try StudioStorage.makeExportDirectory()
                 let r = try ModIntelligence.repair(input, action: action, outputDirectory: outDir, base: options, cancel: flag) { s in Task { @MainActor in status = s } }
                 await MainActor.run { repairResult = r; busy = false }
             } catch {

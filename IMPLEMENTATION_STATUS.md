@@ -52,6 +52,40 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 10 — storage, device detection, advanced controls, stages, more formats
+
+**Storage (was: every Mod Optimizer import and its output stayed in Application Support forever).**
+| Behaviour | Where | Evidence |
+|---|---|---|
+| Storage policy, default *Temporary processing only*; also keep imports / keep exports only / ask each time | `StudioStorage.swift` (`StoragePolicy`), Storage Manager | SWIFT-LINUX |
+| Imported copy released on Close / New project per policy; "ask" shows Keep / Delete; "Delete imported mod from the app now" button | `ModOptimizerView` | code path |
+| Analyzer, Mod Lab and Advanced Controls delete the copies they staged when they close (a folder is read in place, never copied) | `ModAnalyzerView`, `ModLabView`, `WorkstationViews` | code path |
+| Exports go to `Application Support/YTDStudio/Exports/<id>/` and are deleted only after a confirmed Save to Files under the temporary policy, or by the user | `StudioStorage.makeExportDirectory`, `SaveToFilesButton(onSaved:)` | SWIFT-LINUX |
+| Scratch folders: registered while a job uses them; deleted after each job; at launch, leftovers older than 2 min are deleted (crash recovery) | `ActiveWorkRegistry`, `StudioStorage.cleanAbandoned` | SWIFT-LINUX |
+| Mod Storage Manager: imported mods, exports awaiting action, staged files, temporary data, sizes, app total, free space; Delete (confirmed), Export to Files, Details, Re-optimise, delete all temporary data, delete everything | `WorkstationViews.swift` | IOS-BUILD pending |
+
+**Device.** `DeviceProfile` reads the model identifier (uname / simulator), RAM, memory this process may still
+allocate (`os_proc_available_memory`), free storage, CPU cores, GPU name/family and native BC support (Metal),
+Low Power Mode, thermal state and screen. The identifier table only names the device (iPhone 11 … iPhone 17 /
+iPhone Air); presets come from the measured figures. Seven presets (Ultra … Extreme + Custom), each with target,
+mip/format policy, exact example arithmetic, quality and processing trade-offs; budgets are a stated rule, not a
+game measurement.
+
+**Controls.** Continuous logarithmic sliders (optional snap on release) for maximum size, minimum size, every
+texture role (diffuse/normal/specular/decal) and every category (blood, vehicles, characters, world, weapons,
+effects, other); continuous percent scale (lands on the largest halving step ≤ target, shown live); undo/redo;
+reset to the device recommendation; preview on a mod with per-texture before/after rows; per-file and
+per-texture overrides used by the Optimise button there.
+
+**Engine.** `TextureReductionPolicy.scalePercent`, role limits, `nameCaps`; `Options.fileMaxEdge`,
+`textureOverrides`, `onStage` (10 stages); `ModFileReport.texturePlan`; `TextureUseCategory.effects`;
+signatures for RSC5 (GTA IV wtd/wdr/wft/wbd/wbn/wpl), RPF2/3/6, GXT2, AWC.
+
+Not done: the OIV lower-resolution workflow was already in the engine (Session 6, `TextureAlternativeIndex`);
+nothing about `make_mod_rpf.py` beyond that is claimed (the script is not available to inspect). GTA IV formats,
+GXT/GXT2, YND/YLD are recognised only. Pause/resume, unused-asset detection, mip generation, in-game testing.
+Tests: engine runtime **334 passed, 0 failed** (40 new); other runtime suites pass; Python 124 OK.
+
 ## Session 9 — mod intelligence, Blood FX validation, repair center, live progress
 
 **Blood of the Fallen: what is and is not known.** No new root cause was found beyond the five from Session 8:

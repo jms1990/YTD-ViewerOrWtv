@@ -37,6 +37,17 @@ struct TextureReductionPolicy: Equatable {
     /// 2 = 25 %, 3 = 12.5 % of each texture's own longest edge. Halving steps only, because GTA V mip chains
     /// halve per level: any other factor would need a full re-encode of every level.
     var scaleSteps = 0
+    /// Continuous relative scale in percent of each texture's own longest edge (100 = off). Because mip levels
+    /// halve, the result is the largest halving step that is not above this target (70 % of 2048 → 1024).
+    var scalePercent: Double = 100
+    /// Limits by texture role (nil = the general limit): normal maps (BC5 / *_n), specular maps (*_s),
+    /// and everything else ("diffuse").
+    var normalMaxEdge: Int? = nil
+    var specularMaxEdge: Int? = nil
+    var diffuseMaxEdge: Int? = nil
+    /// Per-texture overrides by lowercased texture name: a longest-edge limit, or 0 = keep unchanged.
+    /// They win over every other limit, including the graphics-memory budget.
+    var nameCaps: [String: Int] = [:]
 }
 
 struct TextureReductionEntry: Identifiable {
@@ -191,12 +202,22 @@ enum TextureReduction {
         if policy.preserveNormalMaps && t.isLikelyNormalMap { return .keep("normal map preserved by setting") }
         if policy.preserveSpecularMaps && t.isLikelySpecularMap { return .keep("specular map preserved by setting") }
         var policy = policy
-        if let decal = policy.decalMaxEdge, policy.caps[t.id] == nil, t.name.lowercased().contains("decal") { policy.caps[t.id] = decal }
+        let overridden = policy.nameCaps[t.name.lowercased()]
+        if let o = overridden {
+            if o <= 0 { return .keep("kept unchanged by your per-texture setting") }
+            policy.caps[t.id] = o
+            policy.maxEdge = max(policy.maxEdge, o)
+        } else {
+            if let decal = policy.decalMaxEdge, policy.caps[t.id] == nil, t.name.lowercased().contains("decal") { policy.caps[t.id] = decal }
+            let roleEdge = t.isLikelyNormalMap ? policy.normalMaxEdge : (t.isLikelySpecularMap ? policy.specularMaxEdge : policy.diffuseMaxEdge)
+            if let r = roleEdge { policy.caps[t.id] = min(policy.caps[t.id] ?? policy.maxEdge, r) }
+        }
         guard let fmt = layout(for: t.format) else { return .keep("format not supported for reduction") }
         guard t.width > 0, t.height > 0 else { return .keep("damaged dimensions, preserved") }
         guard t.depth <= 1 else { return .keep("volume/cube texture") }
         let longest = max(t.width, t.height)
-        let limit = min(policy.caps[t.id] ?? policy.maxEdge, policy.scaleSteps > 0 ? max(1, longest >> min(policy.scaleSteps, 8)) : Int.max)
+        var limit = min(policy.caps[t.id] ?? policy.maxEdge, policy.scaleSteps > 0 ? max(1, longest >> min(policy.scaleSteps, 8)) : Int.max)
+        if overridden == nil, policy.scalePercent < 100 { limit = min(limit, max(1, Int(Double(longest) * max(1, policy.scalePercent) / 100))) }
         guard longest > limit else { return .keep("already within limit") }
         let single = t.mipLevels == 1
         if single {

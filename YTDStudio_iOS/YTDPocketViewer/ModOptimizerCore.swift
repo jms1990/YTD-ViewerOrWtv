@@ -79,7 +79,11 @@ extension OptimizationSettings {
         o.policy.maxEdge = textureMaxEdge ?? 16384
         o.policy.minEdge = textureMinEdge
         o.policy.scaleSteps = shared.policy.scaleSteps
-        o.policy.resample = textureMaxEdge != nil || shared.policy.scaleSteps > 0
+        o.policy.scalePercent = shared.policy.scalePercent
+        o.policy.normalMaxEdge = shared.policy.normalMaxEdge
+        o.policy.specularMaxEdge = shared.policy.specularMaxEdge
+        o.policy.diffuseMaxEdge = shared.policy.diffuseMaxEdge
+        o.policy.resample = textureMaxEdge != nil || shared.policy.scaleSteps > 0 || shared.policy.scalePercent < 100
         o.policy.convertOpaqueDXT5 = true
         o.recompressResources = intensity.recompressResources
         return o
@@ -468,7 +472,7 @@ enum ModOptimizerEngine {
                 return result(.optimized, validation, note, at: target)
 
             case .contents:
-                let tmp = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Opt-\(UUID().uuidString)", isDirectory: true)
+                let tmp = try StudioFiles.makeWorkDirectory("YTDStudio-Opt")
                 defer { try? fm.removeItem(at: tmp) }
                 let r = try UniversalModEngine.optimize(rec.url, outputDirectory: tmp, options: engineOptions(settings, record: rec.relativePath, live: live), cancel: cancel)
                 let details = r.items.flatMap(Self.detailLines)
@@ -510,7 +514,7 @@ enum ModOptimizerEngine {
                 // 7Z / RAR / TAR / CAB (and ZIP/OIV when engine planning was not used): extract with libarchive,
                 // optimise every file with the universal engine, export as ZIP (no writer exists for 7Z/RAR).
                 let ext = rec.url.pathExtension.lowercased()
-                let tmp = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Arc-\(UUID().uuidString)", isDirectory: true)
+                let tmp = try StudioFiles.makeWorkDirectory("YTDStudio-Arc")
                 defer { try? fm.removeItem(at: tmp) }
                 let folder = tmp.appendingPathComponent(rec.url.deletingPathExtension().lastPathComponent, isDirectory: true)
                 try fm.createDirectory(at: folder, withIntermediateDirectories: true)

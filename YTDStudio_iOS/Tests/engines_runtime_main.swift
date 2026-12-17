@@ -1162,5 +1162,137 @@ let liveLeaf = liveLog.items.filter { $0.category != .package && $0.category != 
 check(liveLeaf.count >= 2 && liveLeaf.reduce(Int64(0)) { $0 + $1.bytesBefore } > 0, "live progress: \(liveLeaf.count) measured item(s) with real byte sizes (not 0 KB → 0 KB)")
 check(liveLeaf.contains { $0.path.hasSuffix("fxdecal.ytd") && ($0.declaredAfter ?? Int.max) < ($0.declaredBefore ?? 0) } && liveRes.outputURL != nil, "live progress: the decal dictionary's declared memory drop is reported per item")
 
+
+// MARK: Storage management (temporary processing, cleanup, policy)
+print("== Storage manager: scan, policy, cleanup")
+let sroot = file("storage-test")
+let roots = StudioStorage.Roots(projects: sroot.appendingPathComponent("Projects"), inbox: sroot.appendingPathComponent("Inbox"),
+                                exports: sroot.appendingPathComponent("Exports"), temporary: sroot.appendingPathComponent("tmp"))
+let fmS = FileManager.default
+let projID = UUID()
+let projDir = roots.projects.appendingPathComponent(projID.uuidString)
+try fmS.createDirectory(at: projDir.appendingPathComponent("original/Blood Test"), withIntermediateDirectories: true)
+try fmS.createDirectory(at: projDir.appendingPathComponent("optimized"), withIntermediateDirectories: true)
+try Data(repeating: 7, count: 300_000).write(to: projDir.appendingPathComponent("original/Blood Test/mod.oiv"))
+try Data(repeating: 8, count: 100_000).write(to: projDir.appendingPathComponent("optimized/mod_optimized.oiv"))
+try Data(#"{"name":"Blood Test"}"#.utf8).write(to: projDir.appendingPathComponent("project.json"))
+let inboxDir = roots.inbox.appendingPathComponent(UUID().uuidString); try fmS.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+let stagedFile = inboxDir.appendingPathComponent("fxdecal.ytd"); try Data(repeating: 1, count: 50_000).write(to: stagedFile)
+let exportDir = try StudioStorage.makeExportDirectory(roots)
+let exportFile = exportDir.appendingPathComponent("fxdecal_optimized.ytd"); try Data(repeating: 2, count: 20_000).write(to: exportFile)
+let oldScratch = roots.temporary.appendingPathComponent("ModOptimize-OLD"); try fmS.createDirectory(at: oldScratch, withIntermediateDirectories: true)
+try Data(repeating: 3, count: 40_000).write(to: oldScratch.appendingPathComponent("x.bin"))
+try fmS.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: oldScratch.appendingPathComponent("x.bin").path)
+try fmS.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: oldScratch.path)
+let freshScratch = roots.temporary.appendingPathComponent("ModProfile-NEW"); try fmS.createDirectory(at: freshScratch, withIntermediateDirectories: true)
+try Data(repeating: 4, count: 10_000).write(to: freshScratch.appendingPathComponent("y.bin"))
+let activeScratch = roots.temporary.appendingPathComponent("ModAnalysis-ACTIVE"); try fmS.createDirectory(at: activeScratch, withIntermediateDirectories: true)
+try Data(repeating: 5, count: 10_000).write(to: activeScratch.appendingPathComponent("z.bin"))
+try fmS.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: activeScratch.appendingPathComponent("z.bin").path)
+try fmS.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: activeScratch.path)
+ActiveWorkRegistry.shared.add(activeScratch)
+
+let sscan = StudioStorage.scan(roots)
+check(sscan.items(.importedMod).count == 1 && sscan.items(.importedMod)[0].name == "Blood Test" && sscan.bytes(.importedMod) >= 300_000, "storage scan: imported mod listed with its name and measured size")
+check(sscan.items(.export).count == 2 && sscan.items(.staged).count == 1, "storage scan: project output + finished export listed as awaiting action; staged file listed")
+check(sscan.items(.temporary).count == 2 && !sscan.items(.temporary).contains { $0.url == activeScratch }, "storage scan: scratch folders listed, a running job's folder hidden")
+check(sscan.totalBytes >= 300_000 + 100_000 + 50_000 + 20_000 + 40_000 && sscan.availableBytes != nil, "storage scan: total and free space reported")
+let cleaned = StudioStorage.deleteTemporary(roots, minimumAge: 120)
+check(cleaned.count == 1 && !fmS.fileExists(atPath: oldScratch.path) && fmS.fileExists(atPath: freshScratch.path) && fmS.fileExists(atPath: activeScratch.path),
+      "delete temporary: only the stale scratch folder removed; a fresh one and a running job's folder kept")
+let launch = StudioStorage.cleanAbandoned(roots, minimumAge: 0)
+check(launch.count >= 1 && !fmS.fileExists(atPath: freshScratch.path) && fmS.fileExists(atPath: activeScratch.path), "launch cleanup: abandoned scratch removed, active job untouched")
+check(fmS.fileExists(atPath: exportFile.path) && fmS.fileExists(atPath: projDir.appendingPathComponent("optimized/mod_optimized.oiv").path) && fmS.fileExists(atPath: stagedFile.path),
+      "cleanup never touches exports, project outputs or fresh staged files")
+expectThrows("refuses to delete outside the app's storage") {
+    try StudioStorage.delete(StorageItem(kind: .other, name: "user file", url: botfDownload, bytes: 1, fileCount: 1, modified: Date()), roots: roots)
+}
+check(fmS.fileExists(atPath: botfDownload.path), "a file outside the storage roots survives a delete request")
+// Policies.
+check(StudioStorage.release(importedCopy: projDir.appendingPathComponent("original"), policy: .keepImports, roots: roots) == 0 && fmS.fileExists(atPath: projDir.appendingPathComponent("original").path), "policy keep imports: imported copy kept")
+check(StudioStorage.release(importedCopy: projDir.appendingPathComponent("original"), policy: .askEachTime, keepAnswer: nil, roots: roots) == 0, "policy ask, not answered: nothing deleted")
+check(StudioStorage.release(importedCopy: projDir.appendingPathComponent("original"), policy: .temporaryOnly, roots: roots) >= 300_000 && !fmS.fileExists(atPath: projDir.appendingPathComponent("original").path), "policy temporary only: imported copy deleted when the screen closes")
+check(StudioStorage.release(importedCopy: stagedFile, policy: .keepExportsOnly, roots: roots) > 0 && !fmS.fileExists(atPath: inboxDir.path), "staged single file: its whole Inbox folder removed")
+check(!StudioStorage.exportSaved(exportFile, policy: .keepExportsOnly, roots: roots) && fmS.fileExists(atPath: exportFile.path), "policy keep exports: saved export kept")
+check(StudioStorage.exportSaved(exportFile, policy: .temporaryOnly, roots: roots) && !fmS.fileExists(atPath: exportDir.path), "policy temporary only: export deleted only after it was saved")
+check(StoragePolicy.current(UserDefaults(suiteName: "ytd-test-\(UUID().uuidString)")!) == .temporaryOnly, "default storage policy is temporary processing only")
+ActiveWorkRegistry.shared.remove(activeScratch)
+
+// MARK: Device profile and presets
+print("== Device detection and presets")
+let dev = DeviceProfile.current()
+check(!dev.identifier.isEmpty && dev.physicalMemory > 0 && dev.processorCount > 0, "device: identifier '\(dev.identifier)', \(String(format: "%.1f", dev.ramGB)) GB RAM read from the system")
+check(DeviceProfile.machineIdentifier(environment: ["SIMULATOR_MODEL_IDENTIFIER": "iPhone18,4"]) == "iPhone18,4", "device: simulator identifier honoured")
+check(DeviceProfile.names["iPhone18,4"] == "iPhone Air" && DeviceProfile.family("iPhone18,4") == "iPhone" && DeviceProfile.names["iPhone99,9"] == nil, "device: identifier → name table; unknown models stay unnamed")
+func fakeDevice(_ gb: Double, avail: UInt64? = nil) -> DeviceProfile {
+    var d = dev; d.identifier = "iPhone99,9"; d.marketingName = nil; d.physicalMemory = UInt64(gb * 1_073_741_824); d.availableProcessMemory = avail; d.lowPowerMode = false; d.thermalState = "nominal"; return d
+}
+let air = fakeDevice(12), small = fakeDevice(3), squeezed = fakeDevice(12, avail: 1 << 30)
+check(air.baseBudgetBytes == 256 << 20 && small.baseBudgetBytes == 64 << 20, "presets: budget follows measured RAM (12 GB → 256 MB, 3 GB → 64 MB)")
+check(squeezed.baseBudgetBytes < air.baseBudgetBytes, "presets: less free process memory lowers the budget (total RAM is not available memory)")
+check(air.recommended == .balanced && small.recommended == .lowMemory, "presets: recommendation follows the device")
+let ps = air.presets()
+check(ps.count == 6 && zip(ps, ps.dropFirst()).allSatisfy { ($0.budgetBytes ?? 0) >= ($1.budgetBytes ?? 0) && $0.example.after >= $1.example.after }, "presets: Ultra → Extreme strictly lower memory targets")
+check(ps.allSatisfy { $0.summary.contains("Texture target") && $0.summary.contains("Mipmaps") && $0.summary.contains("Formats") && $0.summary.contains("Quality") }, "presets: each explains target, mip policy, format policy and trade-offs")
+let extreme = ps.last!
+check(extreme.example.edge == 512 && extreme.example.after < extreme.example.before / 50, "preset Extreme: 4096² DXT5 → 512² (exact arithmetic)")
+// A preset's settings change real output.
+var presetOpts = UniversalModEngine.Options(); presetOpts.policy = TextureReductionPolicy(maxEdge: extreme.maxEdge); presetOpts.policy.scalePercent = extreme.scalePercent; presetOpts.policy.resample = true
+presetOpts.budget.perFileBytes = extreme.budgetBytes
+let presetRun = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("preset"), options: presetOpts)
+check(presetRun.outputURL != nil && presetRun.integrity?.passed == true && presetRun.gpuBytesAfter < presetRun.gpuBytesBefore / 4, "preset Extreme applied to a mod: verified export, texture memory \(presetRun.gpuBytesBefore >> 10) → \(presetRun.gpuBytesAfter >> 10) KB")
+
+// MARK: Controls: continuous percent, role limits, per-file and per-texture overrides
+print("== Advanced controls reach the engine")
+let roleDoc = try YTDDocument.open(url: bloodURL, data: synthYTD([SynthTex(name: "body_d", w: 2048, h: 2048, format: 0x35545844, mips: 12),
+                                                                    SynthTex(name: "body_n", w: 2048, h: 2048, format: 0x32495441, mips: 12),
+                                                                    SynthTex(name: "body_s", w: 2048, h: 2048, format: 0x31545844, mips: 12)]))
+func edges(_ pol: TextureReductionPolicy) -> [String: Int] {
+    Dictionary(uniqueKeysWithValues: roleDoc.planTextureReduction(policy: pol).map { (t, d) -> (String, Int) in
+        if case .reduce(let p) = d { return (t.name, max(p.newWidth, p.newHeight)) }; return (t.name, max(t.width, t.height)) })
+}
+var rp = TextureReductionPolicy(maxEdge: 16384); rp.normalMaxEdge = 512; rp.specularMaxEdge = 256; rp.diffuseMaxEdge = 1024
+check(edges(rp) == ["body_d": 1024, "body_n": 512, "body_s": 256], "role limits: diffuse 1024, normal 512, specular 256 (\(edges(rp)))")
+var pp = TextureReductionPolicy(maxEdge: 16384); pp.scalePercent = 70
+check(edges(pp).values.allSatisfy { $0 == 1024 }, "percent 70 %: 2048 lands on 1024 (largest halving step ≤ 1434)")
+pp.scalePercent = 30
+check(edges(pp).values.allSatisfy { $0 == 512 }, "percent 30 %: 2048 lands on 512")
+var op = rp; op.nameCaps = ["body_n": 0, "body_d": 256]
+check(edges(op) == ["body_d": 256, "body_n": 2048, "body_s": 256], "per-texture overrides win: body_n kept, body_d 256")
+var ovOpts = UniversalModEngine.Options(); ovOpts.policy = TextureReductionPolicy(maxEdge: 256); ovOpts.policy.resample = true
+ovOpts.budget.perFileBytes = 1 << 20
+ovOpts.fileMaxEdge = ["update/x64/textures/fxdecal.ytd": 0]
+let ovRun = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("override-keep"), options: ovOpts)
+check(ovRun.texturesReduced == 0 && ovRun.outputURL == nil, "per-file override 'keep unchanged' beats the size limit and the budget (nothing exported because nothing changed)")
+ovOpts.fileMaxEdge = [:]; ovOpts.textureOverrides = ["update/x64/textures/fxdecal.ytd": ["blood_splat_a": 0]]
+let ovRun2 = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("override-tex"), options: ovOpts)
+let ovTex = ovRun2.items.first { $0.path.hasSuffix("fxdecal.ytd") }?.textures ?? []
+check(ovTex.first { $0.name == "blood_splat_a" }.map { $0.widthAfter == $0.widthBefore } == true && ovTex.first { $0.name == "blood_splat_b" }.map { $0.widthAfter < $0.widthBefore } == true,
+      "per-texture override: blood_splat_a kept, blood_splat_b reduced, in the written file")
+let planReport = try UniversalModEngine.analyze(bgZip, options: ovOpts)
+let planRows = planReport.files.first { $0.path.hasSuffix("fxdecal.ytd") }?.texturePlan ?? []
+check(planRows.count == 2 && planRows.contains { $0.name == "blood_splat_a" && !$0.keptBecause.isEmpty } && planRows.contains { $0.name == "blood_splat_b" && $0.newWidth < $0.width && $0.newBytes < $0.bytes },
+      "preview rows: per-texture before/after sizes and the reason a texture is kept")
+check(TextureUseCategory.classify("x64/data/effects/ptfx/ptfx_fire.ypt") == .effects && TextureUseCategory.classify("x64/textures/fxdecal.ytd") == .bloodDecal, "categories: effects textures have their own limit")
+
+// MARK: Processing stages
+print("== Processing stages are reported in order")
+final class StageLog: @unchecked Sendable { var stages: [ProcessingStage] = [] }
+let stageLog = StageLog()
+var stOpts = bgOpts; stOpts.onStage = { stageLog.stages.append($0) }
+_ = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("stages"), options: stOpts)
+let distinct = stageLog.stages.reduce(into: [ProcessingStage]()) { if $0.last != $1 { $0.append($1) } }
+check(Set(distinct).isSuperset(of: [.inspecting, .readingArchives, .calculatingMemory, .optimizing, .rebuilding, .exporting, .validating, .cleaning]) && distinct.last == .cleaning,
+      "stages: \(distinct.map(\.rawValue)) — real stages, cleaning last")
+
+// MARK: Format detection by signature
+print("== Format detection by signature (not extension)")
+func detect(_ name: String, _ bytes: [UInt8]) throws -> AssetDetectionResult { let u = file(name); try Data(bytes + [UInt8](repeating: 0, count: 32)).write(to: u); return try AssetFormatRegistry.inspect(url: u) }
+check(try detect("a.wtd", [0x52, 0x53, 0x43, 0x05]).displayName.contains("RSC5") , "GTA IV RSC5 resource recognised by signature")
+check(try detect("strings.gxt2", Array("2TXG".utf8)).displayName.contains("GXT2"), "GXT2 text table recognised")
+check(try detect("sfx.awc", Array("ADAT".utf8)).displayName.contains("AWC"), "AWC audio container recognised")
+check(try detect("renamed.ytd", Array("RPF7".utf8)).confidence == .signatureMismatch, "RPF7 inside a .ytd name: reported as a mismatch, not trusted by extension")
+check(try detect("gta4.rpf", Array("RPF3".utf8)).explanation.contains("Not readable"), "GTA IV RPF3: recognised and honestly reported as not readable")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

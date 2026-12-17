@@ -126,8 +126,32 @@ final class ModOptimizerModel: ObservableObject {
         }
     }
 
-    func newProject() {
+    func newProject() { newProject(keep: nil) }
+
+    func newProject(keep: Bool?) {
+        releaseImport(keep: keep)
         importer.reset(); records = []; results = []; exportURL = nil; manifestURL = nil; phase = .importing
+    }
+
+    /// The imported copy of this project (Projects/<id>/original), if it still exists.
+    var importedCopy: URL? {
+        let u = importer.originalRoot
+        return FileManager.default.fileExists(atPath: u.path) ? u : nil
+    }
+
+    /// Storage policy when leaving the project. `keep` is the user's answer under "Ask before keeping".
+    func releaseImport(keep: Bool?) {
+        guard let u = importedCopy else { return }
+        StudioStorage.release(importedCopy: u, policy: .current(), keepAnswer: keep)
+    }
+
+    /// After the export was saved to Files: under "temporary processing" the app's export copies are removed.
+    func exportSaved(_ url: URL) -> Bool {
+        let policy = StoragePolicy.current()
+        guard policy.deletesExportAfterSave else { return false }
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())   // YTDStudio-Export-<id>/
+        try? FileManager.default.removeItem(at: ModProjectStore.optimizedRoot(for: importer.projectID))
+        return true
     }
 }
 
@@ -135,6 +159,18 @@ struct ModOptimizerView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = ModOptimizerModel()
     @State private var showHistory = false
+    @State private var askKeep = false
+
+    private var keepQuestion: String {
+        let size = model.importedCopy.map { ByteCountFormatter.string(fromByteCount: StudioStorage.measure($0).bytes, countStyle: .file) } ?? ""
+        return "Keep the imported mod (\(size)) in the app?"
+    }
+
+    private func close() {
+        if StoragePolicy.current() == .askEachTime, model.importedCopy != nil { askKeep = true; return }
+        model.releaseImport(keep: nil)
+        dismiss()
+    }
 
     var body: some View {
         NavigationStack {
@@ -155,10 +191,15 @@ struct ModOptimizerView: View {
             }
             .navigationTitle("Mod Optimizer").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(model.phase == .running) }
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { close() }.disabled(model.phase == .running) }
                 ToolbarItem(placement: .primaryAction) { Button { showHistory = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("History") }
             }
             .sheet(isPresented: $showHistory) { HistoryView(model: model) }
+            .confirmationDialog(keepQuestion, isPresented: $askKeep, titleVisibility: .visible) {
+                Button("Keep in YTD Studio") { model.releaseImport(keep: true); dismiss() }
+                Button("Delete the imported copy", role: .destructive) { model.releaseImport(keep: false); dismiss() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("Your original in Files is not affected either way. Kept mods are listed in Mod Storage Manager.") }
             .alert("Problem", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(model.errorMessage ?? "") }
@@ -473,7 +514,7 @@ private struct ResultsStep: View {
                     Text("Ready to export").font(.system(size: 13, weight: .heavy))
                     Text("\(url.lastPathComponent) • \(bytes(ModDocumentExporter.fileSize(url)))").font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
                 }
-                SaveToFilesButton(title: "Save to Files…", filename: url.lastPathComponent, source: .file(url))
+                SaveToFilesButton(title: "Save to Files…", filename: url.lastPathComponent, source: .file(url), onSaved: { model.exportSaved($0) })
                 ShareLink(item: url) { Label("Share…", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity).padding(.vertical, 12) }.buttonStyle(.bordered)
             } else {
                 Button { model.buildExport() } label: {
@@ -482,7 +523,18 @@ private struct ResultsStep: View {
                 }.buttonStyle(.borderedProminent).disabled(model.isBuildingExport)
             }
             if let m = model.manifestURL { ShareLink(item: m) { Label("Share manifest (hashes, sizes, settings)", systemImage: "doc.text").frame(maxWidth: .infinity).padding(.vertical, 12) }.buttonStyle(.bordered) }
-            Button("Start a new project") { model.newProject() }.frame(maxWidth: .infinity)
+            if model.importedCopy != nil {
+                Button(role: .destructive) { model.releaseImport(keep: false) ; model.objectWillChange.send() } label: {
+                    Label("Delete imported mod from the app now", systemImage: "trash").frame(maxWidth: .infinity).padding(.vertical, 12)
+                }.buttonStyle(.bordered)
+            }
+            if StoragePolicy.current() == .askEachTime && model.importedCopy != nil {
+                Button("Start a new project and keep the imported mod") { model.newProject(keep: true) }.frame(maxWidth: .infinity)
+                Button("Start a new project and delete the imported mod") { model.newProject(keep: false) }.frame(maxWidth: .infinity)
+            } else {
+                Button("Start a new project") { model.newProject() }.frame(maxWidth: .infinity)
+            }
+            Text(StoragePolicy.current().explanation).font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
         }
     }
 }
