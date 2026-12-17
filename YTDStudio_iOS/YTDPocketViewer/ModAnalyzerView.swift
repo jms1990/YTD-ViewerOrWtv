@@ -11,6 +11,7 @@ enum StudioProcessingSettings {
     static let embeddedKey = "processing.includeEmbeddedTextures"
     static let swappedMagicKey = "processing.allowSwappedRPFMagic"
     static let hashKey = "processing.hashFiles"
+    static let resizeKey = "processing.resizeTexturesWithoutMips"
     static let edgeChoices = [8192, 4096, 2048, 1024, 512, 256, 128]
 
     static func options(_ d: UserDefaults = .standard) -> UniversalModEngine.Options {
@@ -23,6 +24,7 @@ enum StudioProcessingSettings {
         o.policy.decalMaxEdge = decal == 0 ? nil : decal
         o.policy.preserveNormalMaps = d.bool(forKey: preserveNormalsKey)
         o.policy.preserveSpecularMaps = d.bool(forKey: preserveSpecularKey)
+        o.policy.resample = d.object(forKey: resizeKey) as? Bool ?? true
         o.includeEmbeddedTextures = d.object(forKey: embeddedKey) as? Bool ?? true
         o.allowSwappedMagic = d.bool(forKey: swappedMagicKey)
         o.hashFiles = d.object(forKey: hashKey) as? Bool ?? true
@@ -40,6 +42,7 @@ struct ProcessingSettingsSection: View {
     @AppStorage(StudioProcessingSettings.embeddedKey) private var embedded = true
     @AppStorage(StudioProcessingSettings.swappedMagicKey) private var swapped = false
     @AppStorage(StudioProcessingSettings.hashKey) private var hashFiles = true
+    @AppStorage(StudioProcessingSettings.resizeKey) private var resize = true
 
     var body: some View {
         Section {
@@ -53,6 +56,7 @@ struct ProcessingSettingsSection: View {
                 Text("Same as maximum").tag(0)
                 ForEach([1024, 512, 256, 128], id: \.self) { Text("\($0) px").tag($0) }
             }
+            Toggle("Resize textures that have no mipmaps", isOn: $resize)
             Toggle("Keep normal maps at full size", isOn: $preserveNormals)
             Toggle("Keep specular maps at full size", isOn: $preserveSpecular)
             Toggle("Include textures embedded in models (YDR/YDD/YFT/YPT)", isOn: $embedded)
@@ -61,7 +65,7 @@ struct ProcessingSettingsSection: View {
         } header: {
             Text("Processing and optimisation defaults")
         } footer: {
-            Text("Textures are reduced by dropping their largest mip levels: no re-encoding, alpha and normal data stay intact. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
+            Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are halved: DXT1/DXT5/BC4/BC5 blocks are re-fitted and uncompressed formats are box-filtered. BC7 textures without mipmaps need a full encoder and are kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
         }
     }
 }
@@ -148,11 +152,17 @@ struct ModAnalyzerView: View {
 
     private func resultSection(_ r: UniversalModEngine.OptimizeResult) -> some View {
         Section("Result") {
+            if r.outputURL == nil {
+                LabeledContent("Textures found", value: "\(r.texturesSeen)")
+                LabeledContent("Texture GPU memory (est.)", value: mb(r.gpuBytesBefore))
+                Text("Nothing was reduced with the current settings. Each file's reason is listed below; lower the maximum texture size in Settings ▸ Processing to reduce more.").font(.footnote).foregroundStyle(.secondary)
+            }
             if let out = r.outputURL {
+                LabeledContent("Textures reduced", value: "\(r.texturesReduced) of \(r.texturesSeen)")
                 LabeledContent("Changed files", value: "\(r.changedFiles.count)")
                 LabeledContent("Preserved files", value: "\(r.preservedFiles)")
                 LabeledContent("Texture GPU memory (est.)", value: "\(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter))")
-                LabeledContent("Output size", value: ByteCountFormatter.string(fromByteCount: r.outputBytes, countStyle: .file))
+                LabeledContent("Mod size", value: "\(ByteCountFormatter.string(fromByteCount: r.inputBytes, countStyle: .file)) → \(ByteCountFormatter.string(fromByteCount: r.outputBytes, countStyle: .file))")
                 Text(out.lastPathComponent).font(.footnote.monospaced())
                 SaveToFilesButton(title: "Save optimised mod to Files", filename: out.lastPathComponent, source: .file(out))
                 ShareLink(item: out) { Label("Share", systemImage: "square.and.arrow.up") }

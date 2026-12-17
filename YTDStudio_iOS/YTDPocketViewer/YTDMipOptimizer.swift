@@ -69,6 +69,21 @@ enum TextureReduction {
         var resample = false
     }
     enum Decision { case reduce(Plan), keep(String) }
+    /// Formats that can be halved without a full encoder: DXT1/DXT5 and BC4/BC5 are re-fitted block by
+    /// block (BlockResampler); uncompressed 8/32-bit formats are box-filtered per byte channel.
+    static let resampleFormats: Set<UInt32> = [0x31545844, 0x35545844, 0x31495441, 0x32495441, 21, 22, 32, 28, 50, 51]
+
+    /// Halves one level of `format` (width × height). Returns nil for formats not in resampleFormats.
+    static func halveLevel(_ data: Data, format: UInt32, width: Int, height: Int) -> Data? {
+        switch format {
+        case 0x31495441, 0x32495441: return BlockResampler.halveChannels(data, width: width, height: height, channels: format == 0x32495441 ? 2 : 1)
+        case 0x31545844, 0x35545844: return BlockResampler.halve(data, width: width, height: height, bc3: format == 0x35545844)
+        case 21, 22, 32: return BlockResampler.halveUncompressed(data, width: width, height: height, bytesPerPixel: 4)
+        case 51: return BlockResampler.halveUncompressed(data, width: width, height: height, bytesPerPixel: 2)
+        case 28, 50: return BlockResampler.halveUncompressed(data, width: width, height: height, bytesPerPixel: 1)
+        default: return nil
+        }
+    }
 
     /// Storage layout for formats whose size calculation is known. nil = format not handled.
     static func layout(for format: UInt32) -> (bytesPerBlock: Int, blockCompressed: Bool)? { TextureFormatInfo.layout(format) }
@@ -94,13 +109,17 @@ enum TextureReduction {
         guard t.depth <= 1 else { return .keep("volume/cube texture") }
         guard max(t.width, t.height) > (policy.caps[t.id] ?? policy.maxEdge) else { return .keep("already within limit") }
         let single = t.mipLevels == 1
-        guard !single || (policy.resample && [0x31545844, 0x35545844, 0x31495441, 0x32495441].contains(t.format) && t.width % 4 == 0 && t.height % 4 == 0) else { return .keep("no mip chain (resampling needs an encoder)") }
+        if single {
+            guard policy.resample else { return .keep("no mip chain (enable resizing of textures without mipmaps)") }
+            guard TextureReduction.resampleFormats.contains(t.format) else { return .keep("no mip chain and \(t.formatName) cannot be resized without a full encoder") }
+            guard !fmt.blockCompressed || (t.width % 4 == 0 && t.height % 4 == 0) else { return .keep("no mip chain and size is not a multiple of 4") }
+        }
 
         let floorEdge = max(policy.minEdge, fmt.blockCompressed ? 4 : 1)
         var w = t.width, h = t.height, drop = 0
         while max(w, h) > (policy.caps[t.id] ?? policy.maxEdge), drop < (single ? 8 : t.mipLevels - 1) {
             let nw = max(1, w / 2), nh = max(1, h / 2)
-            if min(nw, nh) < floorEdge || (single && (nw % 4 != 0 || nh % 4 != 0)) { break }
+            if min(nw, nh) < floorEdge || (single && fmt.blockCompressed && (nw % 4 != 0 || nh % 4 != 0)) || (single && (w % 2 != 0 || h % 2 != 0)) { break }
             w = nw; h = nh; drop += 1
         }
         guard drop > 0 else { return .keep("minimum edge \(policy.minEdge)px reached") }
@@ -111,7 +130,7 @@ enum TextureReduction {
         let total = sizes.reduce(0, +)
         guard total == t.data.count else { return .keep("mip layout does not match stored size") }
         if single {
-            let new = levelSizes(width: w, height: h, mips: 1, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: true)[0]
+            let new = levelSizes(width: w, height: h, mips: 1, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: fmt.blockCompressed)[0]
             return .reduce(Plan(drop: drop, newWidth: w, newHeight: h, newStride: t.stride * w / t.width,
                                 newMips: 1, skipBytes: 0, oldBytes: total, newBytes: new, resample: true))
         }
@@ -170,12 +189,12 @@ extension YTDDocument {
                 }
                 var tail = patched.subdata(in: (start + p.skipBytes)..<(start + p.oldBytes))
                 if p.resample {
-                    for i in 0..<p.drop { if t.format == 0x31495441 || t.format == 0x32495441 {
-                        tail = BlockResampler.halveChannels(tail, width: t.width >> i, height: t.height >> i, channels: t.format == 0x32495441 ? 2 : 1)
-                    } else {
-                        tail = BlockResampler.halve(tail, width: t.width >> i, height: t.height >> i, bc3: t.format == 0x35545844)
+                    for i in 0..<p.drop {
+                        guard let half = TextureReduction.halveLevel(tail, format: t.format, width: t.width >> i, height: t.height >> i) else {
+                            throw YTDError("Texture \(t.name) cannot be resized. Nothing was exported.")
+                        }
+                        tail = half
                     }
-                }
                 }
                 expected[t.id] = tail
                 patched.replaceSubrange(start..<(start + p.newBytes), with: tail)

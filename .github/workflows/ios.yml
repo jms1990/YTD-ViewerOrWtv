@@ -60,6 +60,7 @@ jobs:
             "YTDPocketViewer/YTDCore.swift" \
             "YTDPocketViewer/GTAResourceEngine.swift" \
             "YTDPocketViewer/UniversalModEngine.swift" \
+            "YTDPocketViewer/DDSTextureReducer.swift" \
             "YTDPocketViewer/ModAnalyzerView.swift" \
             "Tests/test_engines_runtime.sh"; do
             if [ ! -f "$SOURCE_ROOT/$required" ]; then

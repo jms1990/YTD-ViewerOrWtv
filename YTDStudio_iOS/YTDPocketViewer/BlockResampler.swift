@@ -1,6 +1,27 @@
 import Foundation
 
 enum BlockResampler {
+    /// Halves an uncompressed image with a 2×2 box filter applied to each byte channel independently
+    /// (valid for 8-bit-per-channel formats such as A8R8G8B8, A8L8, L8, A8). Width and height must be even.
+    static func halveUncompressed(_ data: Data, width: Int, height: Int, bytesPerPixel bpp: Int) -> Data {
+        let w = width / 2, h = height / 2
+        var out = [UInt8](repeating: 0, count: w * h * bpp)
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let src = raw.bindMemory(to: UInt8.self)
+            let row = width * bpp
+            for y in 0..<h {
+                for x in 0..<w {
+                    let a = (2 * y) * row + (2 * x) * bpp, o = (y * w + x) * bpp
+                    for c in 0..<bpp {
+                        let sum = Int(src[a + c]) + Int(src[a + bpp + c]) + Int(src[a + row + c]) + Int(src[a + row + bpp + c])
+                        out[o + c] = UInt8((sum + 2) / 4)
+                    }
+                }
+            }
+        }
+        return Data(out)
+    }
+
     /// Halves BC4 (channels: 1) or BC5 (channels: 2). Each channel is an independent 8-byte block.
     static func halveChannels(_ data: Data, width: Int, height: Int, channels: Int) -> Data {
         let src = [UInt8](data), w = width / 2, h = height / 2

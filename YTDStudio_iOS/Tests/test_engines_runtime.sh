@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/YTDPocketViewer"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 ENGINES=(StudioPlatform YTDCore BlockResampler RPF7ArchiveEditor RPFTexturePipeline YTDMipOptimizer
-         GTAResourceEngine PluginScriptAnalyzer ZipArchive AudioEngine OIVPackage UniversalModEngine)
+         GTAResourceEngine PluginScriptAnalyzer ZipArchive AudioEngine OIVPackage DDSTextureReducer UniversalModEngine)
 FILES=(); for e in "${ENGINES[@]}"; do FILES+=("$SRC/$e.swift"); done
 cp "$ROOT/Tests/engines_runtime_main.swift" "$TMP/main.swift"
 clang -c "$SRC/YTDInflater.c" -o "$TMP/YTDInflater.o"

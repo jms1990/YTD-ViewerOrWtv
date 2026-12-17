@@ -393,5 +393,63 @@ let loneOpt = try UniversalModEngine.optimize(oivURL, outputDirectory: tmp.appen
 let loneOps = try OIVPackage.open(loneOpt.outputURL!).0.operations.count
 check(loneOpt.outputURL?.pathExtension == "oiv" && loneOps == pkg.operations.count, "single OIV optimise -> OIV")
 
+// MARK: Loose DDS textures and accounting
+print("== Loose DDS reduction")
+func makeDDS(width: Int, height: Int, mips: Int, fourCC: UInt32? = nil, rgba32: Bool = false, dxgi: UInt32? = nil, cube: Bool = false, fill: UInt8 = 0x5A) -> Data {
+    func le(_ v: UInt32) -> [UInt8] { (0..<4).map { UInt8((v >> UInt32(8 * $0)) & 0xFF) } }
+    var h = [UInt8](repeating: 0, count: 128)
+    func put(_ o: Int, _ v: UInt32) { h.replaceSubrange(o..<(o + 4), with: le(v)) }
+    put(0, 0x20534444); put(4, 124); put(8, 0x1 | 0x2 | 0x4 | 0x1000 | (mips > 1 ? 0x20000 : 0) | 0x80000)
+    put(12, UInt32(height)); put(16, UInt32(width)); put(28, UInt32(mips)); put(76, 32)
+    let code: UInt32
+    if let dxgi { put(80, 0x4); put(84, 0x30315844); code = dxgi == 98 ? 0x20374342 : 0x35545844 }
+    else if rgba32 { put(80, 0x41); put(88, 32); put(92, 0x00FF0000); put(96, 0x0000FF00); put(100, 0x000000FF); put(104, 0xFF000000); code = 21 }
+    else { put(80, 0x4); put(84, fourCC!); code = fourCC! }
+    put(108, 0x1000 | (mips > 1 ? 0x400008 : 0)); if cube { put(112, 0x200 | 0xFC00) }
+    var d = Data(h)
+    if let dxgi { d += Data(le(dxgi) + le(3) + le(0) + le(1) + le(0)) }
+    let n = TextureFormatInfo.chainBytes(format: code, width: width, height: height, mips: mips)!
+    d += Data(repeating: fill, count: n)
+    return d
+}
+var ddsPolicy = TextureReductionPolicy(maxEdge: 256); ddsPolicy.resample = true
+let ddsMips = makeDDS(width: 1024, height: 512, mips: 11, fourCC: 0x35545844)
+let rm = try DDSTextureReducer.reduce(ddsMips, name: "blood_decal.dds", policy: ddsPolicy)!
+let pm = DDSTexture.parse(rm.data)!
+check(pm.width == 256 && pm.height == 128 && pm.mipCount == 9 && rm.data.count == 128 + TextureFormatInfo.chainBytes(format: 0x35545844, width: 256, height: 128, mips: 9)!, "DDS DXT5 with mips: largest levels dropped")
+check(rm.data.suffix(64) == ddsMips.suffix(64), "DDS mip drop keeps the smaller levels byte-identical")
+let ddsSingle = makeDDS(width: 512, height: 512, mips: 1, fourCC: 0x31545844)
+let rs = try DDSTextureReducer.reduce(ddsSingle, name: "splat.dds", policy: ddsPolicy)!
+check(DDSTexture.parse(rs.data)!.width == 256 && rs.data.count == 128 + 256 * 256 / 2, "DDS DXT1 without mips: resized")
+var noResize = ddsPolicy; noResize.resample = false
+check(try DDSTextureReducer.reduce(ddsSingle, name: "splat.dds", policy: noResize) == nil, "DDS without mips kept when resizing is off")
+var rgba = makeDDS(width: 64, height: 64, mips: 1, rgba32: true, fill: 0)
+for i in stride(from: 128, to: rgba.count, by: 8) { rgba[i] = 200 }   // every other pixel's first channel = 200
+var smallPolicy = TextureReductionPolicy(maxEdge: 32); smallPolicy.resample = true; smallPolicy.minEdge = 8
+let rr = try DDSTextureReducer.reduce(rgba, name: "ui.dds", policy: smallPolicy)!
+check(DDSTexture.parse(rr.data)!.width == 32 && rr.data.count == 128 + 32 * 32 * 4 && rr.data[128] == 100, "DDS A8R8G8B8 without mips: box-filtered")
+let dx10 = makeDDS(width: 512, height: 512, mips: 10, dxgi: 77)
+check(DDSTexture.parse(try DDSTextureReducer.reduce(dx10, name: "x.dds", policy: ddsPolicy)!.data)!.width == 256, "DDS DX10 header BC3 reduced")
+let bc7 = makeDDS(width: 512, height: 512, mips: 1, dxgi: 98)
+check(try DDSTextureReducer.reduce(bc7, name: "x.dds", policy: ddsPolicy) == nil, "BC7 without mips kept (no encoder)")
+check(try DDSTextureReducer.reduce(makeDDS(width: 512, height: 512, mips: 10, fourCC: 0x35545844, cube: true), name: "sky.dds", policy: ddsPolicy) == nil, "cube map kept")
+check(try DDSTextureReducer.reduce(makeDDS(width: 128, height: 128, mips: 8, fourCC: 0x35545844), name: "small.dds", policy: ddsPolicy) == nil, "DDS within limit kept")
+
+// A mod with loose DDS + RPF: totals must be non-zero and the RPF's saving must be counted.
+check(opt.gpuBytesBefore > 0 && opt.gpuBytesAfter < opt.gpuBytesBefore && opt.texturesReduced >= 2, "optimise: GPU totals include textures reduced inside RPF archives")
+let ddsZip = file("ddsmod.zip")
+let dz = try ZipArchiveWriter(creating: ddsZip)
+try dz.add(path: "textures/blood_decal.dds", data: ddsMips)
+try dz.add(path: "textures/splat.dds", data: ddsSingle)
+try dz.add(path: "textures/bc7.dds", data: bc7)
+_ = try dz.finish()
+var ddsOpts = UniversalModEngine.Options(); ddsOpts.policy = ddsPolicy
+let ddsRep = try UniversalModEngine.analyze(ddsZip, options: ddsOpts)
+check(ddsRep.reducibleTextures == 2 && ddsRep.gpuBytes > ddsRep.gpuBytesAfter, "analysis: loose DDS counted")
+let ddsOpt = try UniversalModEngine.optimize(ddsZip, outputDirectory: tmp.appendingPathComponent("ddsout"), options: ddsOpts)
+check(ddsOpt.texturesReduced == 2 && ddsOpt.texturesSeen == 3 && ddsOpt.gpuBytesAfter < ddsOpt.gpuBytesBefore, "optimise: loose DDS reduced, totals non-zero")
+check(ddsOpt.log.contains { $0.hasPrefix("textures/bc7.dds: kept") }, "optimise: reason logged for kept file")
+check(ddsOpt.outputBytes < ddsOpt.inputBytes, "optimise: output ZIP smaller than input ZIP")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

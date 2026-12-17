@@ -105,7 +105,9 @@ enum UniversalModEngine {
     static let maxPackageDepth = 4
 
     struct Options {
-        var policy = TextureReductionPolicy(maxEdge: 2048)
+        var policy: TextureReductionPolicy = {
+            var p = TextureReductionPolicy(maxEdge: 2048); p.resample = true; return p
+        }()
         var allowSwappedMagic = false
         var includeEmbeddedTextures = true
         /// Hard cap for ZIP/OIV expansion (zip-bomb guard).
@@ -260,6 +262,8 @@ enum UniversalModEngine {
                 let p = PluginScriptAnalyzer.analyzeText(name: f.path, data: d)
                 r.summary = p.kind; r.details += p.findings; r.warnings += p.warnings; r.dependencies += p.dependencies
             }
+        case .image where ext == "dds":
+            dds(&r, url: f.url, options: options)
         case .image, .other:
             r.summary = cat.rawValue
         }
@@ -291,6 +295,23 @@ enum UniversalModEngine {
                 + String(format: ", est. GPU %.2f MB", Double(r.gpuBytes) / 1_048_576)
         } catch {
             if !embedded { r.warnings.append(error.localizedDescription) }
+        }
+    }
+
+    private static func dds(_ r: inout ModFileReport, url: URL, options: Options) {
+        guard StudioFiles.size(url) <= Int64(StudioMemory.maxInMemoryResourceBytes),
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe), let t = DDSTexture.parse(data) else {
+            r.summary = "DDS image"; r.warnings.append("Not a readable DDS file; preserved."); return
+        }
+        let before = t.chainBytes ?? (data.count - t.dataOffset)
+        r.textureCount = 1; r.gpuBytes = before; r.gpuBytesAfter = before
+        r.summary = "DDS texture \(t.width)×\(t.height) \(t.formatName), \(t.mipCount) mip(s)"
+        switch DDSTextureReducer.decide(t, name: r.path, dataBytes: data.count - t.dataOffset, policy: options.policy) {
+        case .reduce(let drop, let resample, let w, let h):
+            let after = TextureFormatInfo.chainBytes(format: t.format, width: w, height: h, mips: resample ? 1 : t.mipCount - drop) ?? before
+            r.gpuBytesAfter = after; r.reducibleTextures = 1
+            r.details.append("-> \(w)×\(h)" + (resample ? " (resized, no mipmaps)" : " (largest mips dropped)"))
+        case .keep(let why): r.details.append("Kept: \(why)")
         }
     }
 
@@ -343,6 +364,7 @@ enum UniversalModEngine {
         var log: [String] = []
         var inputBytes: Int64 = 0, outputBytes: Int64 = 0
         var gpuBytesBefore = 0, gpuBytesAfter = 0
+        var texturesSeen = 0, texturesReduced = 0
     }
 
     /// Writes an optimised copy of the mod into `outputDirectory`: a folder becomes a folder, a ZIP/OIV
@@ -377,6 +399,7 @@ enum UniversalModEngine {
         if let before, try StudioHash.sha256Hex(of: input) != before {
             throw YTDError("The original changed during processing; output discarded.")
         }
+        if !isDir.boolValue { result.inputBytes = StudioFiles.size(input) }   // compare file to file, not extracted to packed
         guard !result.changedFiles.isEmpty else {
             result.log.append("Nothing needed optimising with these settings; no output was written.")
             return result
@@ -423,16 +446,43 @@ enum UniversalModEngine {
                (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
                let doc = try? YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) {
                 let plan = doc.planTextureReduction(policy: options.policy)
-                result.gpuBytesBefore += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                let before = plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                result.gpuBytesBefore += before
+                result.texturesSeen += plan.count
                 if plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) {
                     let red = try studioAutoreleasepool { try doc.reduceTextures(policy: options.policy) }   // re-parses and validates its output
                     try red.data.write(to: dst, options: .atomic)
-                    result.gpuBytesAfter += red.entries.reduce(0) { $0 + $1.newBytes }
+                    let saved = red.entries.filter(\.reduced).reduce(0) { $0 + $1.oldBytes - $1.newBytes }
+                    result.gpuBytesAfter += before - saved
+                    result.texturesReduced += red.entries.filter(\.reduced).count
                     result.changedFiles.append(f.path); replaced = true
                     result.log.append("\(f.path): \(red.summary)")
+                    progress("Optimised \(f.path): saved \(ByteCountFormatter.string(fromByteCount: Int64(saved), countStyle: .memory))")
                 } else {
-                    result.gpuBytesAfter += plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+                    result.gpuBytesAfter += before
+                    if !plan.isEmpty { result.log.append("\(f.path): kept — " + Set(plan.compactMap { if case .keep(let w) = $0.1 { return w }; return nil }).sorted().joined(separator: "; ")) }
                 }
+            } else if cat == .textureDictionary {
+                result.log.append("\(f.path): kept — could not be opened as a PC/Legacy texture dictionary (or too large for this device's memory)")
+            }
+        case .image where f.url.pathExtension.lowercased() == "dds":
+            if StudioFiles.size(f.url) <= Int64(StudioMemory.maxInMemoryResourceBytes),
+               let data = try? Data(contentsOf: f.url, options: .mappedIfSafe), let t = DDSTexture.parse(data) {
+                let before = t.chainBytes ?? (data.count - t.dataOffset)
+                result.gpuBytesBefore += before; result.texturesSeen += 1
+                do {
+                    if let red = try DDSTextureReducer.reduce(data, name: f.path, policy: options.policy) {
+                        try red.data.write(to: dst, options: .atomic)
+                        result.gpuBytesAfter += red.newBytes; result.texturesReduced += 1
+                        result.changedFiles.append(f.path); replaced = true
+                        result.log.append("\(f.path): DDS \(red.summary)")
+                    } else {
+                        result.gpuBytesAfter += before
+                        if case .keep(let why) = DDSTextureReducer.decide(t, name: f.path, dataBytes: data.count - t.dataOffset, policy: options.policy) {
+                            result.log.append("\(f.path): kept — \(why)")
+                        }
+                    }
+                } catch { result.gpuBytesAfter += before; result.log.append("\(f.path): kept — \(error.localizedDescription)") }
             }
         case .archive:
             progress("Optimising archive \(f.path)")
@@ -442,6 +492,15 @@ enum UniversalModEngine {
             defer { try? fm.removeItem(at: outDir) }
             do {
                 let rep = try RPFTexturePipeline.optimize(f.url, outputDirectory: outDir, options: o, cancel: cancel) { progress($0) }
+                let before = rep.scan.ytds.reduce(0) { $0 + $1.textures.reduce(0) { $0 + $1.bytes } }
+                result.gpuBytesBefore += before
+                result.gpuBytesAfter += before - rep.textureBytesSaved
+                result.texturesSeen += rep.scan.ytds.reduce(0) { $0 + $1.textures.count }
+                result.texturesReduced += rep.reducedTextures
+                let kept = Set(rep.scan.ytds.flatMap { $0.textures.compactMap(\.keepReason) })
+                if rep.outputURL == nil && !kept.isEmpty { result.log.append("\(f.path): kept — " + kept.sorted().joined(separator: "; ")) }
+                for y in rep.scan.ytds where y.parseError != nil { result.log.append("\(f.path)/\(y.path): kept — \(y.parseError!)") }
+                for sk in rep.scan.skipped.prefix(20) { result.log.append("\(f.path): \(sk)") }
                 if let out = rep.outputURL {
                     try fm.moveItem(at: out, to: dst); replaced = true
                     result.changedFiles.append(f.path)
