@@ -91,7 +91,8 @@ struct PipelineReport {
 
 enum RPFTexturePipeline {
     struct Options {
-        var allowSwappedMagic = false
+        /// "7FPR" is GTA V's own header byte order (see RPF7ArchiveEditor.MagicVariant): opened by default.
+        var allowSwappedMagic = true
         /// nil keeps the outer archive's magic variant. Inner archives always keep theirs.
         var outputMagic: RPF7ArchiveEditor.MagicVariant? = nil
         var policy = TextureReductionPolicy(maxEdge: 1024)

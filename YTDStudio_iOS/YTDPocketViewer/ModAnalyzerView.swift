@@ -115,7 +115,7 @@ enum StudioProcessingSettings {
             if e >= 64 { o.budget.categoryMaxEdge[c] = e }
         }
         o.includeEmbeddedTextures = d.object(forKey: embeddedKey) as? Bool ?? true
-        o.allowSwappedMagic = d.bool(forKey: swappedMagicKey)
+        o.allowSwappedMagic = d.object(forKey: swappedMagicKey) as? Bool ?? true
         o.hashFiles = d.object(forKey: hashKey) as? Bool ?? true
         return o
     }
@@ -129,7 +129,7 @@ struct ProcessingSettingsSection: View {
     @AppStorage(StudioProcessingSettings.preserveNormalsKey) private var preserveNormals = false
     @AppStorage(StudioProcessingSettings.preserveSpecularKey) private var preserveSpecular = false
     @AppStorage(StudioProcessingSettings.embeddedKey) private var embedded = true
-    @AppStorage(StudioProcessingSettings.swappedMagicKey) private var swapped = false
+    @AppStorage(StudioProcessingSettings.swappedMagicKey) private var swapped = true
     @AppStorage(StudioProcessingSettings.hashKey) private var hashFiles = true
     @AppStorage(StudioProcessingSettings.resizeKey) private var resize = true
     @AppStorage(StudioProcessingSettings.convertKey) private var convert = true
@@ -185,7 +185,7 @@ struct ProcessingSettingsSection: View {
             Toggle("Keep normal maps at full size", isOn: $preserveNormals)
             Toggle("Keep specular maps at full size", isOn: $preserveSpecular)
             Toggle("Include textures embedded in models (YDR/YDD/YFT/YPT)", isOn: $embedded)
-            Toggle("Allow byte-swapped 7FPR archives", isOn: $swapped)
+            Toggle("Open 7FPR archives (GTA V's own header byte order)", isOn: $swapped)
             Toggle("Hash files to find duplicates", isOn: $hashFiles)
         } header: {
             Text("Processing and optimisation defaults")

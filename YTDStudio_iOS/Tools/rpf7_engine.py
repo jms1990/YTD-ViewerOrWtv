@@ -8,9 +8,9 @@ preserved raw but cannot be extracted.
 import os, struct, zlib, tempfile, shutil
 
 MAGIC = 0x37465052
-# Bytes '7FPR': the RPF7 magic written as the big-endian integer 0x52504637 in little-endian
-# order (a producer byte-order bug). Seen in the user's _ios_car_textures.rpf. Only accepted when
-# the caller opts in AND the rest of the header/TOC validates strictly; never accepted silently.
+# Bytes '7FPR' = the integer 0x52504637 little-endian. Correction (Session 11): this is GTA V's own
+# header (CodeWalker RpfFile.cs and the GTA V iOS port's loader check 0x52504637); it is not a bug.
+# This reference keeps its original opt-in API (allow_swapped_magic) so its tests stay comparable.
 MAGIC_SWAPPED = 0x52504637
 OPEN = 0x4E45504F
 DIR_MARK = 0x7FFFFF00

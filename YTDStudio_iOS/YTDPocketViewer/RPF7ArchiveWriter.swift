@@ -143,7 +143,9 @@ enum RPF7ArchiveWriter {
         }
 
         var toc = Data()
-        toc.append(contentsOf: Array("RPF7".utf8))
+        // GTA V's own byte order: the integer 0x52504637 little-endian = bytes "7FPR" (CodeWalker RpfFile.cs and the
+        // GTA V iOS port's loader both check this value; an "RPF7"-byte header is refused by CodeWalker).
+        toc.append(contentsOf: Array("7FPR".utf8))
         toc.appendU32LE(UInt32(planned.count))
         toc.appendU32LE(UInt32(nameTable.count) | (UInt32(shift) << 28))
         toc.appendU32LE(0x4E45_504F) // OPEN — unencrypted TOC

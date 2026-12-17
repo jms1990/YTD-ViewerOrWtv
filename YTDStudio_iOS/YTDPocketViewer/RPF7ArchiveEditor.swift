@@ -12,8 +12,11 @@ final class RPF7ArchiveEditor {
         }
     }
     enum Kind { case directory, binary, resource }
-    /// `swapped` = bytes "7FPR" (the RPF7 magic integer written in the wrong byte order by some
-    /// producers). Accepted only when the caller opts in; the full TOC is still validated strictly.
+    /// `swapped` = bytes "7FPR": the integer 0x52504637 stored little-endian. Correction (Session 11): this
+    /// is the byte order of GTA V's own archives. CodeWalker (MIT, RpfFile.cs: "GTAV should be 0x52504637")
+    /// and the GTA V iOS port's loader (MIT, NativeAssets.m) both require it. `standard` = bytes "RPF7",
+    /// which those tools refuse. The case names are kept for compatibility; the app opts in by default
+    /// (UniversalModEngine / RPFTexturePipeline options). The full TOC is still validated strictly.
     enum MagicVariant: String { case standard, swapped }
     static let magicStandard: UInt32 = 0x3746_5052   // bytes 52 50 46 37 "RPF7"
     static let magicSwapped: UInt32 = 0x5250_4637    // bytes 37 46 50 52 "7FPR"
@@ -88,7 +91,7 @@ final class RPF7ArchiveEditor {
         switch header.le32(0) {
         case Self.magicStandard: magicVariant = .standard
         case Self.magicSwapped:
-            guard allowSwappedMagic else { throw EditorError.unsupported("Header reads \"7FPR\" (byte-swapped RPF7 magic). It can be opened explicitly; the original is not modified.") }
+            guard allowSwappedMagic else { throw EditorError.unsupported("Header reads \"7FPR\" (GTA V's own byte order). This caller did not enable it; the original is not modified.") }
             magicVariant = .swapped
         default: throw EditorError.invalid("Not an RPF7 archive.")
         }

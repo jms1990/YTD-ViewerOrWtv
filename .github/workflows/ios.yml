@@ -68,6 +68,8 @@ jobs:
             "YTDPocketViewer/StudioStorage.swift" \
             "YTDPocketViewer/DeviceProfile.swift" \
             "YTDPocketViewer/WorkstationViews.swift" \
+            "YTDPocketViewer/IOSPortCompatibility.swift" \
+            "YTDPocketViewer/IOSPortView.swift" \
             "YTDPocketViewer/ModAnalyzerView.swift" \
             "Tests/test_engines_runtime.sh"; do
             if [ ! -f "$SOURCE_ROOT/$required" ]; then

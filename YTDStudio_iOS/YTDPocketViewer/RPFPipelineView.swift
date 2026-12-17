@@ -11,8 +11,9 @@ final class RPFPipelineModel: ObservableObject {
     @Published var status = "Checking archive header…"
     @Published var error: String?
     @Published var magic: RPF7ArchiveEditor.MagicVariant?
-    @Published var allowSwapped = false
-    @Published var writeStandardMagic = false
+    @Published var allowSwapped = true
+    /// Archives whose header bytes read "RPF7" (not the game's order) can be written with "7FPR".
+    @Published var writeGameMagic = true
     @Published var intensity: OptimizationIntensity = .balanced
     @Published var scan = PipelineScan()
     @Published var selected = Set<String>()            // PipelineTexture.id
@@ -26,7 +27,7 @@ final class RPFPipelineModel: ObservableObject {
     var options: RPFTexturePipeline.Options {
         var o = RPFTexturePipeline.Options()
         o.allowSwappedMagic = allowSwapped
-        o.outputMagic = writeStandardMagic ? .standard : nil
+        o.outputMagic = magic == .standard && writeGameMagic ? .swapped : nil
         o.policy = TextureReductionPolicy(maxEdge: intensity.ytdMaxEdge ?? 2048)
         return o
     }
@@ -41,8 +42,7 @@ final class RPFPipelineModel: ObservableObject {
                 guard let self else { return }
                 self.magic = variant
                 switch variant {
-                case .standard?: self.rescan()
-                case .swapped?: self.phase = .needsMagicDecision
+                case .standard?, .swapped?: self.rescan()
                 case nil:
                     self.phase = .failed
                     self.error = "This is not an editable RPF7 archive (encrypted AES/NG archives and damaged files are refused). The file was not changed."
@@ -118,7 +118,7 @@ struct RPFPipelineView: View {
                     Text(model.sourceURL.lastPathComponent).font(.system(size: 13, weight: .semibold, design: .monospaced))
                     Text("Your imported file is never modified. The result is a new archive.").font(.caption).foregroundStyle(.secondary)
                 }
-                if model.magic == .swapped { magicSection }
+                if model.magic == .standard { magicSection }
                 if [RPFPipelineModel.Phase.ready, .running, .done].contains(model.phase) || !model.scan.archives.isEmpty {
                     settingsSection
                     archivesSection
@@ -135,18 +135,14 @@ struct RPFPipelineView: View {
     }
 
     private var magicSection: some View {
-        Section("Non-standard header") {
-            Label("This archive starts with \"7FPR\" instead of \"RPF7\": the signature bytes are in reverse order. The rest of the table of contents was checked and is valid.", systemImage: "exclamationmark.triangle.fill")
+        Section("Header byte order") {
+            Label("This archive's header bytes read \"RPF7\". GTA V's own archives read \"7FPR\" (the value 0x52504637, which CodeWalker and the GTA V iOS port check). The rest of the table of contents was checked and is valid.", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption).foregroundStyle(.orange)
-            Toggle("Open it anyway (read-only)", isOn: $model.allowSwapped)
-                .onChange(of: model.allowSwapped) { on in if on { model.rescan() } }
-            if model.allowSwapped {
-                Toggle("Write standard \"RPF7\" header in output", isOn: $model.writeStandardMagic)
-                Text(model.writeStandardMagic
-                     ? "Output outer archive gets the standard signature; nested archives keep theirs. Loaders that expect 7FPR may reject it."
-                     : "Output keeps \"7FPR\", exactly like the original. Standard tools (OpenIV) will not open it.")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
+            Toggle("Write the game's \"7FPR\" header in the output", isOn: $model.writeGameMagic)
+            Text(model.writeGameMagic
+                 ? "The outer archive gets the game's header; nested archives keep theirs (the iOS port check fixes those too)."
+                 : "The output keeps \"RPF7\", exactly like the original.")
+                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
@@ -242,7 +238,7 @@ struct RPFPipelineView: View {
             if let out = r.outputURL {
                 Label("Rebuilt and validated: \(r.rebuilt.joined(separator: ", "))", systemImage: "checkmark.seal.fill").foregroundStyle(.green).font(.caption)
                 Text("\(r.reducedTextures) texture(s) reduced • texture data −\(bytes(r.textureBytesSaved))").font(.caption)
-                Text("Archive: \(bytes(Int(r.inputBytes))) → \(bytes(Int(r.outputBytes))) (measured) • header \(r.outputMagic == .standard ? "RPF7" : "7FPR")").font(.caption)
+                Text("Archive: \(bytes(Int(r.inputBytes))) → \(bytes(Int(r.outputBytes))) (measured) • header \(r.outputMagic == .standard ? "RPF7 bytes" : "7FPR (game order)")").font(.caption)
                 ForEach(r.results.filter(\.changed)) { y in
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(y.path): \(bytes(y.bytesBefore)) → \(bytes(y.bytesAfter))").font(.system(size: 10, design: .monospaced))

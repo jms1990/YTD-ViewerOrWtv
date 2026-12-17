@@ -245,7 +245,7 @@ struct ImportedFileWorkspaceView: View {
             }
             .buttonStyle(.borderedProminent).tint(.cyan)
             .disabled(stagedURL == nil)
-            Text("Opens every nested archive, reduces selected YTD textures, rebuilds and validates each archive, and exports a new file. Archives whose header reads \"7FPR\" can be opened after you confirm.")
+            Text("Opens every nested archive, reduces selected YTD textures, rebuilds and validates each archive, and exports a new file. Archives with GTA V's own \"7FPR\" header and with \"RPF7\" header bytes are both opened.")
                 .font(.system(size: 10)).foregroundStyle(.white.opacity(0.55))
             Text("RPF7 is a GTA V archive with a dedicated table of contents. YTD Studio now parses unencrypted NONE/OPEN archives, builds the directory tree, and opens supported entries individually.")
                 .font(.system(size: 12)).foregroundStyle(.white.opacity(0.7))
@@ -327,7 +327,7 @@ struct ImportedFileWorkspaceView: View {
             if isRPF {
                 if let header = try? Self.readHeader(sourceURL) {
                     rpfHeader = header.map { String(format: "%02X", $0) }.joined(separator: " ")
-                    rpfSignatureValid = header.starts(with: Data("RPF7".utf8))
+                    rpfSignatureValid = header.starts(with: Data("RPF7".utf8)) || header.starts(with: Data("7FPR".utf8))
                 }
             }
             errorMessage = error.localizedDescription

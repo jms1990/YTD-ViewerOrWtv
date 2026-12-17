@@ -60,7 +60,8 @@ struct RPF7ArchiveReader {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         #endif
         data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        guard data.count >= 16, try data.readU32LE(at: 0) == 0x37465052 else {
+        // "RPF7" bytes (0x37465052) or "7FPR" bytes (0x52504637, GTA V's own byte order: CodeWalker, the iOS port).
+        guard data.count >= 16, [0x37465052, 0x52504637].contains(try data.readU32LE(at: 0)) else {
             throw ReaderError.invalidHeader("The file does not contain a valid RPF7 header.")
         }
         let count32 = try data.readU32LE(at: 4)

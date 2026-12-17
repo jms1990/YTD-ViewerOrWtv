@@ -1294,5 +1294,74 @@ check(try detect("sfx.awc", Array("ADAT".utf8)).displayName.contains("AWC"), "AW
 check(try detect("renamed.ytd", Array("RPF7".utf8)).confidence == .signatureMismatch, "RPF7 inside a .ytd name: reported as a mismatch, not trusted by extension")
 check(try detect("gta4.rpf", Array("RPF3".utf8)).explanation.contains("Not readable"), "GTA IV RPF3: recognised and honestly reported as not readable")
 
+// MARK: GTA V iOS port rules (facts from the port's MIT source; not run on the port)
+print("== GTA V iOS port compatibility")
+check(try { let w = file("writer.rpf"); try RPF7ArchiveWriter.write(files: [RPF7WriteFile(path: "a.txt", sourceURL: modJSON)], to: w); return try Data(contentsOf: w).prefix(4) == Data("7FPR".utf8) && RPF7ArchiveReader(url: w).entries.map(\.path) == ["a.txt"] }(),
+      "new archives are written with GTA V's own 7FPR header and read back")
+check(IOSPortRules.gamePath("Altima/x64e.rpf/levels/gta5/vehicles.rpf/oracle.yft") == "x64/levels/gta5/vehicles.rpf/oracle.yft"
+      && IOSPortRules.gamePath("update/x64/dlcpacks/a80/dlc.rpf") == "x64/dlcPacks/a80/dlc.rpf"
+      && IOSPortRules.gamePath("update/update.rpf/common/data/handling.meta") == "common/data/handling.meta"
+      && IOSPortRules.gamePath("readme.txt") == nil, "port path translation: OpenIV paths to the port's game paths, mod folder dropped")
+check(IOSPortRules.resourceVersion(system: 0, graphics: 0xD000_0000) == 13 && IOSPortRules.versionProblem(name: "a.ytd", version: 13) == nil
+      && IOSPortRules.versionProblem(name: "adder.yft", version: 171)?.contains("Enhanced") == true
+      && IOSPortRules.versionProblem(name: "x.ydr", version: 160)?.contains("another game version") == true, "port resource versions: Legacy passes, Enhanced and other versions are named")
+// Layout, unsupported and PC-only files, Enhanced resource.
+let portZip = file("port_layout.zip")
+var enhanced = mData; enhanced.replaceSubrange(4..<8, with: Data([5, 0, 0, 0]))
+do { let w = try ZipArchiveWriter(creating: portZip)
+     try w.add(path: "MyMod/x64e.rpf/levels/gta5/vehicles.rpf/oracle.ytd", data: mData)
+     try w.add(path: "MyMod/update/x64/dlcpacks/a80/dlc.rpf/x64/levels/gta5/vehicles.rpf/a80.ytd", data: mData)
+     try w.add(path: "MyMod/x64e.rpf/levels/gta5/vehicles.rpf/enh.ytd", data: enhanced)
+     try w.add(path: "scripts/NativeUI.dll", data: Data("MZ".utf8))
+     try w.add(path: "update/update.rpf/common/data/gameconfig.xml", data: Data("<x/>".utf8))
+     _ = try w.finish() }
+let portRep = try IOSPortCompatibility.check(portZip)
+check(portRep.findings.contains { $0.level == .ignored && $0.path.hasSuffix("a80.ytd") && $0.message.contains("archive within an archive") }, "port: a car inside a DLC pack's vehicles.rpf is reported as left out")
+check(portRep.findings.contains { $0.level == .stops && $0.path.hasSuffix("enh.ytd") && $0.message.contains("Enhanced") }, "port: GTA V Enhanced texture dictionary reported as stopping the game")
+check(portRep.findings.contains { $0.level == .unsupported && $0.path.hasSuffix("NativeUI.dll") }, "port: .NET script DLL reported as unsupported")
+check(portRep.findings.contains { $0.level == .notNeeded && $0.path.hasSuffix("gameconfig.xml") }, "port: gameconfig.xml reported as not needed")
+check(!portRep.findings.contains { $0.path.hasSuffix("oracle.ytd") }, "port: a correct car replacement has no finding")
+check(IOSPortCompatibility.endOfCentralDirectory(portZip)?.count == 5, "zip end record read (5 members, not ZIP64)")
+// NONE archive tables, nested included: reported, then marked OPEN in place on a copy.
+let noneRPF = file("none_outer.rpf"); try FileManager.default.copyItem(at: outerURL, to: noneRPF)
+do { let h = try FileHandle(forUpdating: noneRPF); defer { try? h.close() }
+     let size = UInt64(StudioFiles.size(noneRPF))
+     try h.seek(toOffset: 12); try h.write(contentsOf: Data([0, 0, 0, 0]))
+     if let t = IOSPortCompatibility.readTable(h, base: 0, fileSize: size), let inner = t.entries.first(where: { $0.name.lowercased().hasSuffix(".rpf") }) {
+         try h.seek(toOffset: inner.offset + 12); try h.write(contentsOf: Data([0, 0, 0, 0])) } }
+var noneRep = IOSPortReport(); IOSPortCompatibility.scanArchive(noneRPF, label: "none_outer.rpf", into: &noneRep)
+check(noneRep.unencryptedArchives.count == 2 && noneRep.findings.filter { $0.level == .stops && $0.fix == .markOpen }.count == 2, "port: NONE tables found in the archive and in its nested archive")
+check(noneRep.wrongMagicArchives.count == 2 && noneRep.findings.filter { $0.fix == .gameMagic }.count == 2, "port: 'RPF7' header bytes (not the game's 7FPR) found on both archives")
+let noneZip = file("none_mod.zip")
+do { let w = try ZipArchiveWriter(creating: noneZip); try w.add(path: "update/x64/dlcpacks/mypack/dlc.rpf", file: noneRPF); _ = try w.finish() }
+let noneZipSHA = try StudioHash.sha256Hex(of: noneZip)
+let noneReady = try IOSPortCompatibility.makeReady(noneZip, outputDirectory: tmp.appendingPathComponent("port-none"), options: UniversalModEngine.Options())
+let fixtureOnly: (IOSPortReport) -> Bool = { r in r.problems.allSatisfy { $0.path.hasSuffix("sample.ytd") && $0.message.contains("version 0") } }
+check(noneReady.markedOpen.count == 2 && noneReady.outputURL != nil && noneReady.after.unencryptedArchives.isEmpty && noneReady.after.wrongMagicArchives.isEmpty
+      && noneReady.after.problems.count == 2 && fixtureOnly(noneReady.after) && noneReady.before.problems.filter { $0.path.hasSuffix("sample.ytd") }.count == 2,
+      "port: makeReady marks both tables OPEN and writes the game's 7FPR header; the re-check only keeps the fixture's version-0 sample.ytd, which the input had too (\(noneReady.markedOpen))")
+check(!noneReady.ready, "port: an export with a remaining version problem is not called ready")
+check(try StudioHash.sha256Hex(of: noneZip) == noneZipSHA, "port: the input package is untouched")
+if let out = noneReady.outputURL, let z = try? ZipArchiveReader(url: out), let e = z.entries.first(where: { $0.path.hasSuffix("dlc.rpf") }) {
+    let x = file("none_out.rpf"); try z.extract(e, to: x)
+    check(try Data(contentsOf: x).prefix(4) == Data("7FPR".utf8) && RPF7ArchiveValidator.validate(x).isEmpty
+          && (try? RPF7ArchiveEditor(url: x, allowSwappedMagic: true).find("x64/mods/assets.rpf")) != nil, "port: the fixed archive still validates and opens with its nested archive")
+} else { check(false, "port: OPEN-marked archive found in the export") }
+// A texture dictionary of 16 MB or more: left out by the port; makeReady shrinks it pass by pass.
+let bigYTD = file("bigcar.ytd"); try synthYTD([SynthTex(name: "bigcar_body", w: 4096, h: 4096, format: 0x35545844, mips: 13)]).write(to: bigYTD)
+let bigZip = file("bigcar_mod.zip")
+do { let w = try ZipArchiveWriter(creating: bigZip); try w.add(path: "x64e.rpf/levels/gta5/vehicles.rpf/bigcar.ytd", file: bigYTD); _ = try w.finish() }
+let bigRep = try IOSPortCompatibility.check(bigZip)
+check(bigRep.oversized.count == 1 && bigRep.findings.contains { $0.level == .ignored && $0.fix == .shrinkResource }, "port: \(GraphicsBudget.mb(Int(StudioFiles.size(bigYTD)))) texture dictionary flagged (16 MB limit inside archives)")
+var keepBig = UniversalModEngine.Options(); keepBig.policy.maxEdge = 8192
+let bigReady = try IOSPortCompatibility.makeReady(bigZip, outputDirectory: tmp.appendingPathComponent("port-big"), options: keepBig)
+check(bigReady.ready && bigReady.passes == 2 && bigReady.after.oversized.isEmpty, "port: a second pass with a 2048 px limit brings it under 16 MB (passes \(bigReady.passes), \(bigReady.log))")
+if let out = bigReady.outputURL, let z = try? ZipArchiveReader(url: out), let e = z.entries.first(where: { $0.path.hasSuffix("bigcar.ytd") }) {
+    let x = file("bigcar_out.ytd"); try z.extract(e, to: x)
+    let d = try YTDDocument.open(url: x, data: Data(contentsOf: x))
+    check(StudioFiles.size(x) < Int64(IOSPortRules.maxResourceInsideArchive) && d.textures.first?.width == 2048 && d.version == 13, "port: exported dictionary is under 16 MB, 2048 px, still version 13")
+} else { check(false, "port: shrunk dictionary found in the export") }
+check(try FileManager.default.contentsOfDirectory(atPath: tmp.appendingPathComponent("port-big").path).count == 1, "port: only the final export is left in the output folder")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

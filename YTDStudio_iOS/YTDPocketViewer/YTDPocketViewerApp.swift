@@ -256,6 +256,7 @@ struct ContentView: View {
     @State private var showOptimizer = false
     @State private var showModAnalyzer = false
     @State private var showModLab = false
+    @State private var showIOSPort = false
     @State private var showStorage = false
     @State private var showDevice = false
     @State private var showAdvanced = false
@@ -343,6 +344,7 @@ struct ContentView: View {
             .fullScreenCover(isPresented: $showOptimizer) { ModOptimizerView() }
             .fullScreenCover(isPresented: $showModAnalyzer) { ModAnalyzerView() }
             .fullScreenCover(isPresented: $showModLab) { ModLabView() }
+            .fullScreenCover(isPresented: $showIOSPort) { IOSPortView() }
             .sheet(isPresented: $showStorage) { StorageManagerView() }
             .sheet(isPresented: $showDevice) { DeviceCompatibilityView() }
             .fullScreenCover(isPresented: $showAdvanced) { AdvancedControlsView() }
@@ -399,6 +401,13 @@ struct ContentView: View {
             }
             Button { showModLab = true } label: {
                 Label("Mod Lab: Blood FX, repair, conflicts", systemImage: "stethoscope").font(.system(size: 15, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(.vertical, 15)
+                    .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
+                    .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))
+                    .foregroundStyle(appearance.accentColor)
+            }
+            Button { showIOSPort = true } label: {
+                Label("GTA V iOS Port: check & make port-ready", systemImage: "iphone.gen3.badge.play").font(.system(size: 15, weight: .bold))
                     .frame(maxWidth: .infinity).padding(.vertical, 15)
                     .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
                     .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))
@@ -708,7 +717,7 @@ struct ContentView: View {
                 let header = try readCoordinatedHeader(source, count: 262)
                 if header.starts(with: Data("RSC7".utf8)) {
                     loadYTD(from: source)
-                } else if header.starts(with: Data("RPF7".utf8)) {
+                } else if header.starts(with: Data("RPF7".utf8)) || header.starts(with: Data("7FPR".utf8)) {
                     importedWorkspaceURL = source
                     importedWorkspaceIsRPF = true
                     showImportedWorkspace = true

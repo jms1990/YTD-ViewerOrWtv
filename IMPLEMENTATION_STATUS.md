@@ -27,7 +27,7 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Area | Parse | Modify / rebuild | Evidence | Notes |
 |---|---|---|---|---|
 | RPF7 open/browse/extract/replace/insert/delete/rebuild | yes | yes | PY, SWIFT-LINUX | unencrypted/OPEN only; AES/NG refused by design |
-| 7FPR byte-swapped magic | diagnose | opt-in, reversible (new file) | PY, SWIFT-LINUX | |
+| 7FPR header (GTA V's own byte order — corrected in Session 11) | yes | opened by default; new archives written as 7FPR; "RPF7"-byte headers fixable | PY, SWIFT-LINUX | see Session 11 |
 | Nested RPF → YTD → reduce → rebuild inner+outer → validate | yes | yes | PY, SWIFT-LINUX (real michael YTD in a 2-level archive) | source SHA-256 re-checked |
 | YTD v13 textures | yes | mip-drop reduction, DXT1 replace (UIKit) | PY, SWIFT-LINUX | |
 | Texture formats reduced | DXT1/3/5, BC4, BC5, BC7, 8/16/32-bit uncompressed | mip-drop, no re-encode | SWIFT-LINUX | |
@@ -51,6 +51,34 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Universal import → analyse → optimise → export | folder, ZIP, OIV, RPF (nested), single files | textures only; others byte-identical | SWIFT-LINUX | duplicates by SHA-256, unresolved references listed |
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
+
+## Session 11 — GTA V iOS port compatibility; RPF7 header byte-order correction
+
+**make_mod_rpf.py was not found.** The upstream port repo (kevinerikjs/gta5-ios-port) and its git.qilk.de mirror
+are gone (404 / no DNS). The public MIT forks HoopersSkyy/gta5-ios-port (fa30e53) and Amiruddin9/gta5-ios-port
+(5872441) contain the port's mod loader but no make_mod_rpf.py or `import-oiv`. Rules were re-implemented from
+that source (no code copied; attribution in `ThirdPartyNotices.txt`). The forks were read, never executed.
+
+| Port rule (port source) | YTD Studio | Evidence |
+|---|---|---|
+| Resource versions: yft 162, ydr/ydd 165, ytd 13; Enhanced (171/159/159/5) stops the game (`NativeAssets.m`) | `IOSPortRules.versionProblem`, loose RSC7 + inside NONE/OPEN RPF tables, nested to depth 4 | SWIFT-LINUX |
+| Resources served from Mods inside archives must be < 0xFFFFFF bytes (16 MB) (`NativeAssets.m`) | flagged; `makeReady` re-optimises with 2048/1024/512/256 px per-file limits, re-measured each pass | SWIFT-LINUX (21.4 MB → under 16 MB in 2 passes) |
+| NONE archive tables: "Unencrypted archives no longer supported"; OPEN is left alone (`docs/MODS.md`, `prepare_mod_archives.py`) | flagged; marker → OPEN in the export (4 bytes, nested stored archives too), re-validated | SWIFT-LINUX |
+| Archive inside an archive (e.g. a car in a DLC pack's vehicles.rpf) is left out | flagged (path rules = port's `modTranslate`/`isGameLocation`) | SWIFT-LINUX |
+| PC-only files (gameconfig.xml, dlclist.xml, heapsizes.xml, extratitleupdatedata.meta), loaders, .NET / RAGE Plugin Hook DLLs, .7z, ZIP64 .oiv, non-deflate members | reported (never deleted from the mod) | SWIFT-LINUX |
+UI: `IOSPortView` (hub button "GTA V iOS Port"): check, "Fix and optimise", re-check, Save to Files, install steps from docs/MODS.md. Not run on the port or a device.
+
+**Correction: "7FPR" is GTA V's real header.** CodeWalker (MIT, `RpfFile.cs`: "GTAV should be 0x52504637") and the
+port's loader both require the integer 0x52504637, i.e. bytes `37 46 50 52` = "7FPR". Sessions 2–3 called that a
+"byte-swapped producer bug" and made it opt-in; the user's `_ios_car_textures.rpf` was in fact in the game's format.
+Fixed: `UniversalModEngine.Options` / `RPFTexturePipeline.Options` / Settings open 7FPR by default;
+`RPF7ArchiveReader` accepts both; `RPF7ArchiveWriter` (Mod Projects, Graphics Memory repack) now writes "7FPR"
+(it wrote "RPF7", which CodeWalker refuses); RPF pipeline view offers writing "7FPR" for "RPF7"-byte inputs; the iOS
+port check fixes "RPF7"-byte headers. The low-level `RPF7ArchiveEditor` still needs `allowSwappedMagic: true`
+explicitly (its tests and enum names are unchanged).
+
+Tests: engines 353 passed / 0 failed (new: 19 iOS-port + writer-header checks); RPF7 reader, RPF7 editor,
+BC4/BC5, DDS export pass; Python 124 OK.
 
 ## Session 10 — storage, device detection, advanced controls, stages, more formats
 
@@ -240,6 +268,9 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
 - No real AWC, real embedded-texture YDR/YFT, or the user's `_ios_car_textures.rpf` were available.
 
 ## Exact next task
+00. For the GTA V iOS port: open "GTA V iOS Port", import the mod, tap "Fix and optimise", save the .zip/.oiv and
+   install it with the port's Settings › Mods › Install a mod…. Read the port's log (Settings › This device) for
+   "Mods: … ignored" lines and report any that YTD Studio's check did not predict.
 0. Open Mod Lab, import Blood of the Fallen together with any other blood mod you have installed, and read
    Blood FX + Compatibility. A failed check or a blood-chain conflict is the first thing to fix.
 1. If the latest Actions run fails, read "Show first compiler errors" / `YTDStudio-build-logs`, fix in
@@ -249,4 +280,4 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
    game's number does not follow the page-flag figure, capture the installed fxdecal.ytd for analysis.
 3. On success download `YTDStudio-LiveContainer-IPA` (IPA + `.sha256` + build info), install on the iPhone Air,
    run the Mod Analyzer on `SampleFiles/YTD_Studio_Import_Test.zip` and on the real `_ios_car_textures.rpf`
-   (enable 7FPR in Settings ▸ Processing), record texture format codes and memory (Xcode/Instruments).
+   (7FPR is now opened by default), record texture format codes and memory (Xcode/Instruments).

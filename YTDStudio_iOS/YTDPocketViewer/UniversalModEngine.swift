@@ -151,7 +151,8 @@ enum UniversalModEngine {
         var budget = GraphicsBudget()
         /// Filled by analyze/optimize when alternatives are enabled: every YTD in the import, by file name.
         var alternatives: TextureAlternativeIndex? = nil
-        var allowSwappedMagic = false
+        /// "7FPR" headers are GTA V's own byte order (see RPF7ArchiveEditor.MagicVariant): opened by default.
+        var allowSwappedMagic = true
         var includeEmbeddedTextures = true
         /// Hard cap for ZIP/OIV expansion (zip-bomb guard).
         var maxExpandedBytes: UInt64 = 8 << 30
@@ -482,7 +483,7 @@ enum UniversalModEngine {
             r.warnings.append("Not an RPF7 archive or encrypted header; preserved."); return [r]
         }
         if magic == .swapped && !options.allowSwappedMagic {
-            r.warnings.append("Header magic is byte-swapped (7FPR). Enable 7FPR handling to look inside; the file is preserved.")
+            r.warnings.append("Header reads 7FPR (GTA V's own byte order) and 7FPR handling is turned off in Settings; the file is preserved.")
             return [r]
         }
         let editor: RPF7ArchiveEditor
@@ -490,7 +491,7 @@ enum UniversalModEngine {
         catch { r.warnings.append(error.localizedDescription); return [r] }
         defer { editor.cleanup() }
         let members = editor.walk().filter { $0.kind != .directory }
-        r.summary = "RPF7 archive (\(magic == .swapped ? "7FPR" : "RPF7")), \(members.count) file(s)"
+        r.summary = "RPF7 archive (\(magic == .swapped ? "7FPR, game byte order" : "RPF7 bytes, not the game's byte order")), \(members.count) file(s)"
         guard depth < RPFTexturePipeline.maxDepth else {
             if depth != inspectorDepth { r.warnings.append("Nested deeper than \(RPFTexturePipeline.maxDepth) archives; not opened.") }
             return [r]
