@@ -187,6 +187,13 @@ struct ModAnalyzerView: View {
         }
     }
 
+    private func budgetLine(_ f: ModFileReport) -> String {
+        var line = "\(f.path): \(mb(f.gpuBytes)) → \(mb(f.gpuBytesAfter))"
+        if let alt = f.alternativePath { line += " using \(alt)" }
+        line += f.fitsAfter == true ? " ✓ fits" : " ✗ still over"
+        return line
+    }
+
     private func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
 
     private func summarySection(_ r: ModAnalysisReport) -> some View {
@@ -201,8 +208,7 @@ struct ModAnalyzerView: View {
                 LabeledContent("Still over after optimisation", value: "\(r.stillOverBudgetFiles.count)")
                 LabeledContent("Lower-resolution copies found", value: "\(r.alternativesFound)")
                 ForEach(r.overBudgetFiles) { f in
-                    Text("\(f.path): \(mb(f.gpuBytes)) → \(mb(f.gpuBytesAfter))" + (f.alternativePath.map { " using \($0)" } ?? "") + (f.fitsAfter == true ? " ✓ fits" : " ✗ still over"))
-                        .font(.caption).foregroundStyle(f.fitsAfter == true ? Color.green : Color.orange)
+                    Text(budgetLine(f)).font(.caption).foregroundStyle(f.fitsAfter == true ? Color.green : Color.orange)
                 }
             }
             if !r.duplicates.isEmpty { LabeledContent("Duplicate groups", value: "\(r.duplicates.count)") }

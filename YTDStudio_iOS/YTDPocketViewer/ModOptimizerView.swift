@@ -160,6 +160,23 @@ struct ModOptimizerView: View {
     }
 }
 
+/// One line describing the graphics-memory settings shared with Settings ▸ Processing.
+private func budgetSummary() -> String {
+    let budget = StudioProcessingSettings.options().budget
+    var text = "Graphics-memory budget per texture file: "
+    if let limit = budget.perFileBytes {
+        text += GraphicsBudget.mb(limit)
+        if budget.useLowerResolutionAlternatives { text += " • the download's lower-resolution files are used first" }
+    } else {
+        text += "no limit"
+    }
+    if !budget.categoryMaxEdge.isEmpty {
+        let parts: [String] = budget.categoryMaxEdge.map { entry in "\(entry.key.rawValue) \(entry.value) px" }
+        text += " • category limits: " + parts.sorted().joined(separator: ", ")
+    }
+    return text + ". Change in Settings ▸ Processing."
+}
+
 private func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
 private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
     VStack(alignment: .leading, spacing: 10, content: content).padding(14).frame(maxWidth: .infinity, alignment: .leading)
@@ -270,11 +287,7 @@ private struct ScanStep: View {
                     .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
                 Toggle("Optimize archive contents (ZIP/OIV/7Z/RAR…)", isOn: Binding(get: { model.settings.recompressArchives }, set: { model.settings.recompressArchives = $0; model.replan() })).font(.system(size: 12))
                 Toggle("Copy untouched files into the output folder", isOn: $model.settings.copyUntouchedFiles).font(.system(size: 12))
-                let budget = StudioProcessingSettings.options().budget
-                Text("Graphics-memory budget per texture file: \(budget.perFileBytes.map { GraphicsBudget.mb($0) } ?? "no limit")"
-                     + (budget.perFileBytes != nil && budget.useLowerResolutionAlternatives ? " • the download's lower-resolution files are used first" : "")
-                     + (budget.categoryMaxEdge.isEmpty ? "" : " • category limits: " + budget.categoryMaxEdge.map { "\($0.key.rawValue) \($0.value) px" }.sorted().joined(separator: ", "))
-                     + ". Change in Settings ▸ Processing.").font(.system(size: 10)).foregroundStyle(.cyan.opacity(0.8))
+                Text(budgetSummary()).font(.system(size: 10)).foregroundStyle(.cyan.opacity(0.8))
                 Text("Sizes are measured from files on disk. Texture memory figures are estimates from size, format and mip count, not in-game measurements.").font(.system(size: 10)).foregroundStyle(.white.opacity(0.45))
             }
             ForEach(recs.indices, id: \.self) { i in
