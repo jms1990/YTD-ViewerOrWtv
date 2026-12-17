@@ -33,6 +33,10 @@ struct TextureReductionPolicy: Equatable {
     /// Convert DXT5 textures whose alpha is fully opaque (every texel decodes to 255) to DXT1. The colour
     /// blocks are re-ordered, not re-encoded, so every texel decodes to the same RGBA value at half the size.
     var convertOpaqueDXT5 = false
+    /// Relative scale applied to every texture on top of the size limits: 0 = original size, 1 = 50 %,
+    /// 2 = 25 %, 3 = 12.5 % of each texture's own longest edge. Halving steps only, because GTA V mip chains
+    /// halve per level: any other factor would need a full re-encode of every level.
+    var scaleSteps = 0
 }
 
 struct TextureReductionEntry: Identifiable {
@@ -191,7 +195,9 @@ enum TextureReduction {
         guard let fmt = layout(for: t.format) else { return .keep("format not supported for reduction") }
         guard t.width > 0, t.height > 0 else { return .keep("damaged dimensions, preserved") }
         guard t.depth <= 1 else { return .keep("volume/cube texture") }
-        guard max(t.width, t.height) > (policy.caps[t.id] ?? policy.maxEdge) else { return .keep("already within limit") }
+        let longest = max(t.width, t.height)
+        let limit = min(policy.caps[t.id] ?? policy.maxEdge, policy.scaleSteps > 0 ? max(1, longest >> min(policy.scaleSteps, 8)) : Int.max)
+        guard longest > limit else { return .keep("already within limit") }
         let single = t.mipLevels == 1
         if single {
             guard policy.resample else { return .keep("no mip chain (enable resizing of textures without mipmaps)") }
@@ -201,7 +207,7 @@ enum TextureReduction {
 
         let floorEdge = max(policy.minEdge, fmt.blockCompressed ? 4 : 1)
         var w = t.width, h = t.height, drop = 0
-        while max(w, h) > (policy.caps[t.id] ?? policy.maxEdge), drop < (single ? 8 : t.mipLevels - 1) {
+        while max(w, h) > limit, drop < (single ? 8 : t.mipLevels - 1) {
             let nw = max(1, w / 2), nh = max(1, h / 2)
             if min(nw, nh) < floorEdge || (single && fmt.blockCompressed && (nw % 4 != 0 || nh % 4 != 0)) || (single && (w % 2 != 0 || h % 2 != 0)) { break }
             w = nw; h = nh; drop += 1

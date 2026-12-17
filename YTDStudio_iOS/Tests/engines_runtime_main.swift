@@ -1080,5 +1080,87 @@ var bgOpts = UniversalModEngine.Options(); bgOpts.budget.categoryMaxEdge[.bloodD
 let bg = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("bg"), options: bgOpts)
 check(bg.outputURL != nil && bg.integrity?.passed == true && bg.texturesReduced == 1 && bg.declaredAfter < bg.declaredBefore, "Blood-&-Gore-style mod still optimises and verifies (1 texture reduced, declared memory lower)")
 
+
+// MARK: Mod intelligence — dependency graph, Blood FX validation, conflicts, repair center
+print("== Mod intelligence: identifiers, dependency graph, Blood FX validation")
+check(ModIntelligence.identifiers(in: Data("\u{0}\u{1}blood_pool_decal\u{0}ab\u{0}9xyz\u{0}Fx_Blood_Spray.dds\u{2}".utf8)) == ["blood_pool_decal", "fx_blood_spray.dds"],
+      "identifiers: printable names ≥ 4 chars starting with a letter, lowercased; no structure is parsed")
+let intel = try ModIntelligence.analyze([botfDownload], options: fnOpts)
+let datEdges = Set(intel.edges.filter { $0.kind == .dataTexture && $0.from.hasSuffix("content/bloodfx.dat") && $0.to.hasSuffix("content/fxdecal.ytd") }.map(\.name))
+check(datEdges == ["blood_pool_decal", "blood_splatter_atlas", "fx_blood_spray", "blood_drip_cutout"], "graph: bloodfx.dat → fxdecal.ytd edges for every decal it names (\(datEdges.sorted()))")
+check(intel.edges.contains { $0.kind == .installs && $0.to.hasSuffix("x64\\textures\\fxdecal.ytd") }, "graph: OIV install targets recorded")
+check(intel.categories[.bloodGore, default: 0] > 0 && intel.categories[.particle, default: 0] > 0, "categories: blood & particle detected")
+func fx(_ r: ModIntelligenceReport, _ n: String) -> BloodFXCheck.Status? { r.bloodFX.first { $0.name == n }?.status }
+check(fx(intel, "Blood / decal textures present") == .pass && fx(intel, "Data references resolve") == .pass && fx(intel, "Required files open and are included") == .pass,
+      "Blood FX: textures present, data references resolve, every required file opens")
+check(fx(intel, "Decal transparency") == .pass, "Blood FX: decal transparency passes on the original (\(intel.bloodFX.first { $0.name == "Decal transparency" }?.detail ?? ""))")
+check(fx(intel, "Graphics memory") == .fail && intel.diagnostics.contains { $0.code == "over-budget" && $0.asset.hasSuffix("content/fxdecal.ytd") && $0.repair == .fitToBudget },
+      "Blood FX: the 32 MB fxdecal.ytd is reported over the 8 MB budget, with an automatic repair")
+check(!intel.bloodFXPassed, "Blood FX: overall NOT passed while a dictionary is over budget (no fake success)")
+check(intel.diagnostics.contains { $0.code == "texture-name-clash" }, "diagnostics: Uninstall copy with the same texture names flagged as a load-order clash")
+check(fx(intel, "Verified in game") == .notApplicable, "Blood FX: in-game verification is never claimed")
+check(intel.diagnostics.allSatisfy { !$0.what.isEmpty && !$0.why.isEmpty }, "every diagnostic says what is wrong and why it matters")
+
+print("== Mod intelligence: repair center (verified, separate output)")
+let botfSHA = try StudioHash.sha256Hex(of: botfDownload)
+let fixed = try ModIntelligence.repair(botfDownload, action: .fitToBudget, outputDirectory: tmp.appendingPathComponent("intel-fit"), base: fnOpts)
+check(fixed.outputURL != nil && fixed.integrity?.passed == true, "repair fit-to-budget: output written and verified against the original")
+if let out = fixed.outputURL {
+    let after = try ModIntelligence.analyze([out], options: fnOpts)
+    check(fx(after, "Graphics memory") == .pass && fx(after, "Decal transparency") == .pass && fx(after, "Data references resolve") == .pass,
+          "repair fit-to-budget: Blood FX re-run on the EXPORT passes memory, transparency and references")
+    let afterEdges = Set(after.edges.filter { $0.kind == .dataTexture && $0.from.hasSuffix("content/bloodfx.dat") }.map(\.name))
+    check(afterEdges == datEdges, "repair fit-to-budget: every decal reference still resolves after optimisation")
+}
+check(try StudioHash.sha256Hex(of: botfDownload) == botfSHA, "repair: the imported original is byte-identical afterwards")
+let paddedURL = file("padded_fxdecal.ytd"); try padded.write(to: paddedURL)
+let paddedIntel = try ModIntelligence.analyze([paddedURL], options: UniversalModEngine.Options())
+check(paddedIntel.diagnostics.contains { $0.code == "declared-oversized" && $0.repair == .losslessRepack }, "diagnostics: 64 MB declared for far less texture data → lossless repack offered")
+let repacked = try ModIntelligence.repair(paddedURL, action: .losslessRepack, outputDirectory: tmp.appendingPathComponent("intel-repack"), base: UniversalModEngine.Options())
+if let out = repacked.outputURL {
+    let a = try YTDDocument.open(url: out, data: Data(contentsOf: out)), b = try YTDDocument.open(url: paddedURL, data: padded)
+    check(a.declaredGraphicsBytes < b.declaredGraphicsBytes && zip(a.textures, b.textures).allSatisfy { $0.data == $1.data && $0.width == $1.width && $0.format == $1.format },
+          "repair lossless repack: declared \(b.declaredGraphicsBytes >> 20) MB → \(a.declaredGraphicsBytes >> 20) MB with every texture byte-identical")
+} else { check(false, "repair lossless repack produced an output: \(repacked.log.suffix(3))") }
+
+print("== Mod intelligence: conflicts between blood mods")
+let both = try ModIntelligence.analyze([botfDownload, bgZip], names: ["Blood Test", "Blood & Gore-like"], options: fnOpts)
+check(both.conflicts.contains { $0.gameFile == "fxdecal.ytd" && $0.bloodChain }, "conflict: both mods replace fxdecal.ytd with different contents (blood chain)")
+check(both.diagnostics.contains { $0.code == "mixed-blood-chain" }, "conflict: partial overlap of blood files across mods reported")
+check(fx(both, "No conflicting blood mods") == .warning, "Blood FX: conflicting blood mods → warning")
+check(!ModIntelligence.markdown(both).isEmpty && ModIntelligence.markdown(both).contains("Nothing was tested in the game"), "report: markdown states that nothing was tested in game")
+
+print("== Mod intelligence: broken decal detection")
+// The good fixture with the pool decal's DXT5 alpha forced to 255 (what a broken export that drops alpha looks like).
+let opaqueDecal = try doctor(fxdecal, { res, t in var o = t.graphicsDataOffset; while o + 16 <= t.graphicsDataOffset + t.data.count { res[o] = 255; res[o + 1] = 255; for k in 2..<8 { res[o + k] = 0 }; o += 16 } }, only: "blood_pool_decal")
+let opaqueURL = file("x64/textures/fxdecal_opaque.ytd")
+try FileManager.default.createDirectory(at: opaqueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+try opaqueDecal.write(to: opaqueURL)
+let opaqueIntel = try ModIntelligence.analyze([opaqueURL], options: UniversalModEngine.Options())
+check(fx(opaqueIntel, "Decal transparency") == .warning, "Blood FX: decals that lost their transparency are flagged (\(opaqueIntel.bloodFX.first { $0.name == "Decal transparency" }?.detail ?? ""))")
+check(opaqueIntel.diagnostics.contains { $0.code == "decal-opaque" && $0.what.contains("blood_pool_decal") }, "diagnostics: the decal that lost its alpha is named")
+check(opaqueIntel.diagnostics.contains { $0.code == "decal-no-mips" && $0.what.contains("fx_blood_spray") }, "diagnostics: 1024 px decal without mipmaps reported (information)")
+
+print("== Relative texture scale (50 % / 25 %)")
+let scaleDoc = try YTDDocument.open(url: bloodURL, data: synthYTD([SynthTex(name: "a", w: 1024, h: 1024, format: 0x35545844, mips: 11),
+                                                                     SynthTex(name: "b", w: 256, h: 128, format: 0x31545844, mips: 9)]))
+for (steps, a, b) in [(1, 512, 128), (2, 256, 64)] {
+    var pol = TextureReductionPolicy(maxEdge: 16384); pol.scaleSteps = steps; pol.minEdge = 16
+    let plan = scaleDoc.planTextureReduction(policy: pol)
+    let dims = plan.map { (t, d) -> Int in if case .reduce(let p) = d { return max(p.newWidth, p.newHeight) }; return max(t.width, t.height) }
+    check(dims.sorted() == [b, a], "scale \(100 >> steps) %: every texture scaled relative to its own size → \(dims)")
+}
+var pol0 = TextureReductionPolicy(maxEdge: 16384); pol0.scaleSteps = 0
+check(scaleDoc.planTextureReduction(policy: pol0).allSatisfy { if case .keep = $0.1 { return true }; return false }, "scale 100 %: nothing reduced")
+
+print("== Live progress: items reported while the mod is processed")
+final class ItemLog: @unchecked Sendable { var items: [UniversalModEngine.ItemResult] = [] }
+let liveLog = ItemLog()
+var liveOpts = bgOpts; liveOpts.onItem = { liveLog.items.append($0) }
+let liveRes = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("live"), options: liveOpts)
+let liveLeaf = liveLog.items.filter { $0.category != .package && $0.category != .archive }
+check(liveLeaf.count >= 2 && liveLeaf.reduce(Int64(0)) { $0 + $1.bytesBefore } > 0, "live progress: \(liveLeaf.count) measured item(s) with real byte sizes (not 0 KB → 0 KB)")
+check(liveLeaf.contains { $0.path.hasSuffix("fxdecal.ytd") && ($0.declaredAfter ?? Int.max) < ($0.declaredBefore ?? 0) } && liveRes.outputURL != nil, "live progress: the decal dictionary's declared memory drop is reported per item")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

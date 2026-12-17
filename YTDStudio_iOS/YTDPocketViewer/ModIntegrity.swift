@@ -61,6 +61,11 @@ struct FileRequirement: Codable {
     /// OIV: operation targets and their content sources.
     var oivTargets: [String]? = nil
     var oivMissingSources: Int? = nil
+    /// Deep profiles only (ModIntelligence): words of a text data file, printable identifiers inside an RSC7
+    /// resource's inflated data, and the resource version. Not used by export verification.
+    var tokens: [String]? = nil
+    var strings: [String]? = nil
+    var rsc7Version: UInt32? = nil
 }
 
 struct ModFunctionalityProfile: Codable {
@@ -108,7 +113,8 @@ enum ModIntegrity {
     /// Profiles `input` (file or folder) using the optimiser's own staging, so paths match its item paths.
     /// `singleFileName`: for a single-file mod (one YTD/RPF…), the name to record it under, so the exported
     /// "<name>_optimized.ytd" is compared with the original "<name>.ytd".
-    static func profile(_ input: URL, options: UniversalModEngine.Options, cancel: CancelFlag = CancelFlag(), singleFileName: String? = nil) throws -> ModFunctionalityProfile {
+    static func profile(_ input: URL, options: UniversalModEngine.Options, cancel: CancelFlag = CancelFlag(), singleFileName: String? = nil,
+                        deep: Bool = false) throws -> ModFunctionalityProfile {
         let work = try StudioFiles.makeWorkDirectory("ModProfile")
         defer { try? FileManager.default.removeItem(at: work) }
         var notes: [String] = []
@@ -117,13 +123,13 @@ enum ModIntegrity {
             files = [UniversalModEngine.StagedFile(path: name, url: files[0].url)]
         }
         var p = ModFunctionalityProfile()
-        for f in files { try add(f.path, f.url, depth: 0, into: &p, work: work, options: options, cancel: cancel) }
+        for f in files { try add(f.path, f.url, depth: 0, into: &p, work: work, options: options, cancel: cancel, deep: deep) }
         classify(&p)
         return p
     }
 
     private static func add(_ path: String, _ url: URL, depth: Int, into p: inout ModFunctionalityProfile, work: URL,
-                            options: UniversalModEngine.Options, cancel: CancelFlag) throws {
+                            options: UniversalModEngine.Options, cancel: CancelFlag, deep: Bool = false) throws {
         if cancel.isSet { throw ZipError.cancelled }
         let cat = ModFileCategory.classify(path)
         let ext = url.pathExtension.lowercased()
@@ -131,7 +137,18 @@ enum ModIntegrity {
         if r.bytes == 0 { r.openError = "empty file" }
         if textExtensions.contains(ext), r.bytes <= 8 << 20, let d = try? Data(contentsOf: url) {
             let text = String(decoding: d, as: UTF8.self).lowercased()
-            for w in text.split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "_") }) where w.count >= 3 && w.count <= 64 { p.textTokens.insert(String(w)) }
+            var words = Set<String>()
+            for w in text.split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "_") }) where w.count >= 3 && w.count <= 64 { words.insert(String(w)) }
+            p.textTokens.formUnion(words)
+            if deep { r.tokens = Array(words.sorted().prefix(50_000)) }
+        }
+        if deep, cat != .package, cat != .archive, let h = RSC7Header.read(url: url) {
+            r.rsc7Version = h.version
+            if h.virtualSize > 0, h.virtualSize <= StudioMemory.maxInMemoryResourceBytes,
+               let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count > 16,
+               let inflated = try? YTDDocument.inflateRaw(data.subdata(in: 16..<data.count)) {
+                r.strings = ModIntelligence.identifiers(in: inflated)
+            }
         }
         switch cat {
         case .textureDictionary, .modelWithTextures:
@@ -162,7 +179,7 @@ enum ModIntegrity {
                 for e in zip.entries where !e.isDirectory && StudioFiles.isSafeRelativePath(e.path) {
                     let u = dir.appendingPathComponent(e.path)
                     try zip.extract(e, to: u, cancel: cancel)
-                    try add(path + "/" + e.path, u, depth: depth + 1, into: &p, work: work, options: options, cancel: cancel)
+                    try add(path + "/" + e.path, u, depth: depth + 1, into: &p, work: work, options: options, cancel: cancel, deep: deep)
                     try? FileManager.default.removeItem(at: u)
                 }
             } catch ZipError.cancelled { throw ZipError.cancelled }
@@ -177,7 +194,7 @@ enum ModIntegrity {
                     guard n.encrypted == 0, depth < UniversalModEngine.maxPackageDepth else { continue }
                     let u = work.appendingPathComponent("m-\(UUID().uuidString)-\(n.name)")
                     try ed.extract(n, to: u)
-                    try add(path + "/" + n.path, u, depth: depth + 1, into: &p, work: work, options: options, cancel: cancel)
+                    try add(path + "/" + n.path, u, depth: depth + 1, into: &p, work: work, options: options, cancel: cancel, deep: deep)
                     try? FileManager.default.removeItem(at: u)
                 }
                 r.rpfMembers = members

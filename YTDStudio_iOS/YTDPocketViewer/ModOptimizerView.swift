@@ -20,6 +20,9 @@ final class ModOptimizerModel: ObservableObject {
     @Published var history: [ProjectRecord] = ModProjectStore.loadAll()
     private var cancel = CancelFlag()
     @Published private(set) var startedAt = Date()
+    /// Files inside the record being processed, measured as they finish (path -> item). Cleared per record.
+    @Published var live: [String: ModOptimizerEngine.LiveItem] = [:]
+    @Published var liveRecord = ""
 
     let importer = ModImportCoordinator()
 
@@ -50,7 +53,7 @@ final class ModOptimizerModel: ObservableObject {
 
     func start() {
         guard phase != .running else { return }
-        phase = .running; results = []; done = 0
+        phase = .running; results = []; done = 0; live = [:]; liveRecord = ""
         let recs = records, settings = settings
         total = recs.filter { !$0.excluded }.count
         cancel = CancelFlag(); startedAt = Date()
@@ -58,17 +61,33 @@ final class ModOptimizerModel: ObservableObject {
         try? FileManager.default.removeItem(at: out)
         let flag = cancel
         Task.detached(priority: .userInitiated) { [weak self] in
-            let final = ModOptimizerEngine.run(records: recs, settings: settings, outputRoot: out, cancel: flag) { idx, tot, line, res in
+            let final = ModOptimizerEngine.run(records: recs, settings: settings, outputRoot: out, cancel: flag, live: { item in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if self.liveRecord != item.record { self.liveRecord = item.record; self.live = [:] }
+                    self.live[item.path] = item
+                }
+            }) { idx, tot, line, res in
                 Task { @MainActor in
                     self?.done = idx; self?.total = tot; self?.statusLine = line
-                    if let res { self?.results.append(res) }
+                    if let res { self?.results.append(res); self?.live = [:]; self?.liveRecord = "" }
                 }
             }
             await MainActor.run { self?.finish(final) }
         }
     }
 
-    func cancelRun() { cancel.set(); statusLine = "Cancelling after the current file…" }
+    func cancelRun() { cancel.set(); statusLine = "Cancelling: stopping at the next safe point, nothing partial is exported…" }
+
+    /// Finished files plus the measured files inside the one in progress.
+    var measuredTotals: (before: Int64, after: Int64, inner: Int, declaredBefore: Int, declaredAfter: Int) {
+        let b = results.reduce(Int64(0)) { $0 + $1.originalSize }, a = results.reduce(Int64(0)) { $0 + $1.outputSize }
+        let items = Array(live.values)
+        let lb = items.reduce(Int64(0)) { $0 + $1.bytesBefore }, la = items.reduce(Int64(0)) { $0 + $1.bytesAfter }
+        let db = results.reduce(0) { $0 + ($1.declaredBefore ?? 0) } + items.reduce(0) { $0 + ($1.declaredBefore ?? 0) }
+        let da = results.reduce(0) { $0 + ($1.declaredAfter ?? $1.declaredBefore ?? 0) } + items.reduce(0) { $0 + ($1.declaredAfter ?? $1.declaredBefore ?? 0) }
+        return (b + lb, a + la, items.count, db, da)
+    }
 
     private func finish(_ final: [FileResult]) {
         results = final
@@ -198,6 +217,18 @@ private func budgetSummary() -> String {
 }
 
 private func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+
+private func measuredLine(_ before: Int64, _ after: Int64, inner: Int) -> String {
+    if before == 0 { return "Measuring: the first file inside the mod is still being processed…" }
+    let saved = before - after
+    let tail = saved >= 0 ? "\(bytes(saved)) saved" : "\(bytes(-saved)) larger"
+    return "Measured so far: \(bytes(before)) → \(bytes(after)) (\(tail))" + (inner > 0 ? " • \(inner) file(s) inside the current mod" : "")
+}
+
+private func declaredProgressLine(_ before: Int, _ after: Int) -> String {
+    let f = { (b: Int) in ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
+    return after < before ? "Graphics memory the game allocates: \(f(before)) → \(f(after))" : "Graphics memory the game allocates: \(f(before)) (not reduced yet)"
+}
 private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
     VStack(alignment: .leading, spacing: 10, content: content).padding(14).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
@@ -380,10 +411,13 @@ private struct RunStep: View {
                 Text("\(model.done) of \(model.total) done • \(max(0, model.total - model.done)) remaining").font(.system(size: 12))
                 Text(model.statusLine).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
                 let r = model.results
-                let before = r.reduce(Int64(0)) { $0 + $1.originalSize }
-                let after = r.reduce(Int64(0)) { $0 + $1.outputSize }
+                let m = model.measuredTotals
+                let before = m.before
                 let elapsed = max(0.001, Date().timeIntervalSince(model.startedAt))
-                Text("Measured so far: \(bytes(before)) → \(bytes(after)) (\(bytes(before - after)) saved)").font(.system(size: 11, weight: .semibold)).foregroundStyle(.cyan)
+                Text(measuredLine(m.before, m.after, inner: m.inner)).font(.system(size: 11, weight: .semibold)).foregroundStyle(.cyan)
+                if m.declaredBefore > 0 {
+                    Text(declaredProgressLine(m.declaredBefore, m.declaredAfter)).font(.system(size: 11)).foregroundStyle(m.declaredAfter < m.declaredBefore ? Color.green : Color.orange)
+                }
                 Text("\(r.filter { $0.outcome == .optimized || $0.outcome == .partial }.count) optimized • \(r.filter { $0.outcome == .unchanged }.count) unchanged • \(r.filter { $0.outcome == .skipped }.count) skipped • \(r.filter { $0.outcome == .failed }.count) failed")
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.75))
                 Text("Speed: \(bytes(Int64(Double(before) / elapsed)))/s • stage: \(model.statusLine.isEmpty ? "starting" : "processing")").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))

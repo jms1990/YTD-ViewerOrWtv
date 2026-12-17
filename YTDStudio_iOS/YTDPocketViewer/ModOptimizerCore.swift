@@ -78,7 +78,8 @@ extension OptimizationSettings {
         o.allowSwappedMagic = shared.allowSwappedMagic
         o.policy.maxEdge = textureMaxEdge ?? 16384
         o.policy.minEdge = textureMinEdge
-        o.policy.resample = textureMaxEdge != nil
+        o.policy.scaleSteps = shared.policy.scaleSteps
+        o.policy.resample = textureMaxEdge != nil || shared.policy.scaleSteps > 0
         o.policy.convertOpaqueDXT5 = true
         o.recompressResources = intensity.recompressResources
         return o
@@ -352,6 +353,7 @@ enum ModOptimizerEngine {
     /// Processes every non-excluded record. One file's failure never stops the batch; on failure the
     /// original bytes are what ends up in the output folder, and the result is marked Failed.
     static func run(records: [AnalysisRecord], settings: OptimizationSettings, outputRoot: URL, cancel: CancelFlag,
+                    live: @escaping @Sendable (LiveItem) -> Void = { _ in },
                     progress: @escaping @Sendable (_ index: Int, _ total: Int, _ line: String, _ result: FileResult?) -> Void) -> [FileResult] {
         var results: [FileResult] = []
         // Duplicates are processed like any other file: nothing is ever dropped automatically.
@@ -361,7 +363,7 @@ enum ModOptimizerEngine {
             progress(i, work.count, "\(rec.action == .none ? "Checking" : "Optimizing") \(rec.relativePath)", nil)
             let start = Date()
             let result = autoreleasepool { () -> FileResult in
-                processOne(rec, settings: settings, outputRoot: outputRoot, start: start)
+                processOne(rec, settings: settings, outputRoot: outputRoot, start: start, cancel: cancel, live: live)
             }
             results.append(result)
             progress(i + 1, work.count, rec.relativePath, result)
@@ -384,7 +386,28 @@ enum ModOptimizerEngine {
         return [line] + textures.prefix(200).map { "    " + $0.line }
     }
 
-    private static func processOne(_ rec: AnalysisRecord, settings: OptimizationSettings, outputRoot: URL, start: Date) -> FileResult {
+    /// One measured file inside the mod being processed (sizes read from the written file).
+    struct LiveItem: Sendable {
+        let record: String
+        let path: String
+        let bytesBefore: Int64, bytesAfter: Int64
+        let declaredBefore: Int?, declaredAfter: Int?
+        let status: String
+    }
+
+    /// The engine's options for one record, wired to cancellation and live per-item measurements.
+    static func engineOptions(_ settings: OptimizationSettings, record: String, live: @escaping @Sendable (LiveItem) -> Void) -> UniversalModEngine.Options {
+        var o = settings.engineOptions
+        o.onItem = { i in
+            guard i.category != .package && i.category != .archive else { return }
+            live(LiveItem(record: record, path: i.path, bytesBefore: i.bytesBefore, bytesAfter: i.bytesAfter,
+                          declaredBefore: i.declaredBefore, declaredAfter: i.declaredAfter, status: i.status.rawValue))
+        }
+        return o
+    }
+
+    private static func processOne(_ rec: AnalysisRecord, settings: OptimizationSettings, outputRoot: URL, start: Date,
+                                   cancel: CancelFlag = CancelFlag(), live: @escaping @Sendable (LiveItem) -> Void = { _ in }) -> FileResult {
         let fm = FileManager.default
         let target = outputRoot.appendingPathComponent(rec.relativePath)
         var finalTarget = target
@@ -447,7 +470,7 @@ enum ModOptimizerEngine {
             case .contents:
                 let tmp = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Opt-\(UUID().uuidString)", isDirectory: true)
                 defer { try? fm.removeItem(at: tmp) }
-                let r = try UniversalModEngine.optimize(rec.url, outputDirectory: tmp, options: settings.engineOptions)
+                let r = try UniversalModEngine.optimize(rec.url, outputDirectory: tmp, options: engineOptions(settings, record: rec.relativePath, live: live), cancel: cancel)
                 let details = r.items.flatMap(Self.detailLines)
                 func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
                 let budgetNote = r.overBudgetBefore > 0 ? "over graphics budget \(r.overBudgetBefore) → \(r.overBudgetAfter) file(s), \(r.alternativesUsed) lower-resolution copy(ies) used; " : ""
@@ -492,7 +515,7 @@ enum ModOptimizerEngine {
                 let folder = tmp.appendingPathComponent(rec.url.deletingPathExtension().lastPathComponent, isDirectory: true)
                 try fm.createDirectory(at: folder, withIntermediateDirectories: true)
                 try ArchiveReader().extract(rec.url, to: folder, options: [.safeWrites, .noOverwrite], permissionMode: .normalized)
-                let r = try UniversalModEngine.optimize(folder, outputDirectory: tmp.appendingPathComponent("out"), options: settings.engineOptions)
+                let r = try UniversalModEngine.optimize(folder, outputDirectory: tmp.appendingPathComponent("out"), options: engineOptions(settings, record: rec.relativePath, live: live), cancel: cancel)
                 let details = r.items.map { "\($0.path): \($0.bytesBefore) → \($0.bytesAfter) bytes • \($0.status.rawValue)" + ($0.notes.isEmpty ? "" : " — " + $0.notes.joined(separator: "; ")) }
                 guard let out = r.outputURL else {
                     try copyOriginal()

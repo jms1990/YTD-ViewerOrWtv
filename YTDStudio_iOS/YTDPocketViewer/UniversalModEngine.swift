@@ -139,6 +139,8 @@ enum UniversalModEngine {
         /// Test-only fault injection: called with (item path, written file) after a texture dictionary is
         /// rewritten, so the regression suite can prove that a broken output is detected and repaired.
         var faultInjection: ((String, URL) -> Void)? = nil
+        /// Called as soon as each file inside the mod has been processed and measured (live progress).
+        var onItem: ((ItemResult) -> Void)? = nil
     }
 
     // MARK: Staging
@@ -666,6 +668,7 @@ enum UniversalModEngine {
             result.items.append(ItemResult(path: f.path, category: cat, status: .restored, bytesBefore: originalBytes, bytesAfter: originalBytes,
                                            method: "original kept", notes: ["the optimised version failed export verification, so the original is used"],
                                            depth: depth, seconds: 0))
+            options.onItem?(result.items[result.items.count - 1])
             return false
         }
         result.filesProcessed += 1
@@ -903,6 +906,7 @@ enum UniversalModEngine {
         item.declaredBefore = itemDeclared?.0; item.declaredAfter = itemDeclared?.1
         item.textures = itemTextures
         result.items.append(item)
+        options.onItem?(item)
         if !notes.isEmpty { result.log.append("\(f.path): " + (status == .optimized || status == .partial ? "" : "\(status.rawValue.lowercased()) — ") + notes.joined(separator: "; ")) }
         return replaced
     }

@@ -37,6 +37,13 @@ struct GraphicsBudget: Equatable {
     /// Replace an over-budget dictionary with a smaller copy of the same file found elsewhere in the import.
     var useLowerResolutionAlternatives = true
 
+    /// Automatic budget: 1/48 of this device's RAM, clamped to 32–256 MB. A heuristic, not the game's own
+    /// limit (which its error message does not state); Settings shows the formula.
+    static var automaticBytes: Int {
+        let ram = Double(ProcessInfo.processInfo.physicalMemory)
+        return Int(min(256.0, max(32.0, ram / 48 / 1_048_576)) * 1_048_576)
+    }
+
     /// What a budget is checked against: the larger of the texture estimate and the graphics memory the
     /// file DECLARES in its page flags (what the game allocates). Embedded dictionaries share their declared
     /// segment with model buffers that are never changed, so only their texture estimate is used.

@@ -18,16 +18,43 @@ enum StudioProcessingSettings {
     /// Graphics-memory budget per texture dictionary in MB: 0 = no limit, -1 = automatic (device RAM based).
     static let budgetKey = "processing.graphicsBudgetMB"
     static let alternativesKey = "processing.useLowerResolutionFiles"
+    /// Relative texture scale: 0 original, 1 = 50 %, 2 = 25 %, 3 = 12.5 % of each texture's own size.
+    static let scaleKey = "processing.textureScaleSteps"
+
+    /// One-tap presets. Each only sets the stored values below, which the engine reads; nothing else.
+    enum Preset: String, CaseIterable, Identifiable {
+        case original = "Original quality", automatic = "Automatic", qualityFirst = "Quality first", maximum = "Maximum compression"
+        var id: String { rawValue }
+        var explanation: String {
+            switch self {
+            case .original: return "No size limit, no scale, no budget: only lossless changes (page layout, opaque DXT5→DXT1, re-deflate)."
+            case .automatic: return "2K limit and the automatic graphics-memory budget: textures are reduced only as far as needed to fit."
+            case .qualityFirst: return "4K limit, 128 MB budget, normal and specular maps kept at full size."
+            case .maximum: return "25 % scale, 512 px limit, 32 MB budget, decals 256 px. Smallest memory, visibly softer."
+            }
+        }
+        func apply(_ d: UserDefaults = .standard) {
+            let values: (edge: Int, scale: Int, budget: Int, decal: Int, keepMaps: Bool) = {
+                switch self {
+                case .original: return (0, 0, 0, 0, false)
+                case .automatic: return (2048, 0, -1, 0, false)
+                case .qualityFirst: return (4096, 0, 128, 0, true)
+                case .maximum: return (512, 2, 32, 256, false)
+                }
+            }()
+            d.set(values.edge, forKey: maxEdgeKey); d.set(0, forKey: customEdgeKey); d.set(values.scale, forKey: scaleKey)
+            d.set(values.budget, forKey: budgetKey); d.set(values.decal, forKey: decalEdgeKey)
+            d.set(values.keepMaps, forKey: preserveNormalsKey); d.set(values.keepMaps, forKey: preserveSpecularKey)
+            d.set(true, forKey: resizeKey); d.set(true, forKey: convertKey)
+        }
+    }
     static func categoryKey(_ c: TextureUseCategory) -> String { "processing.categoryEdge." + String(describing: c) }
     /// 0 in maxEdgeKey means "original resolution" (no general size limit).
     static let originalEdge = 16384
 
     /// Automatic budget: 1/48 of this device's RAM, clamped to 32–256 MB. This is a heuristic, not the
     /// game's own limit (which its error message does not state); it is shown with its formula in Settings.
-    static var automaticBudgetBytes: Int {
-        let ram = Double(ProcessInfo.processInfo.physicalMemory)
-        return Int(min(256.0, max(32.0, ram / 48 / 1_048_576)) * 1_048_576)
-    }
+    static var automaticBudgetBytes: Int { GraphicsBudget.automaticBytes }
     static let edgeChoices = [8192, 4096, 2048, 1024, 512, 256, 128]
     static let budgetChoices = [16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512]
 
@@ -45,6 +72,7 @@ enum StudioProcessingSettings {
         o.policy.preserveSpecularMaps = d.bool(forKey: preserveSpecularKey)
         o.policy.resample = d.object(forKey: resizeKey) as? Bool ?? true
         o.policy.convertOpaqueDXT5 = d.object(forKey: convertKey) as? Bool ?? true
+        o.policy.scaleSteps = max(0, min(3, d.integer(forKey: scaleKey)))
         o.recompressResources = d.object(forKey: recompressKey) as? Bool ?? true
         let budget = d.integer(forKey: budgetKey)
         o.budget.perFileBytes = budget > 0 ? budget * 1_048_576 : (budget < 0 ? automaticBudgetBytes : nil)
@@ -76,9 +104,24 @@ struct ProcessingSettingsSection: View {
     @AppStorage(StudioProcessingSettings.customEdgeKey) private var customEdge = 0
     @AppStorage(StudioProcessingSettings.budgetKey) private var budgetMB = 0
     @AppStorage(StudioProcessingSettings.alternativesKey) private var useAlternatives = true
+    @AppStorage(StudioProcessingSettings.scaleKey) private var scaleSteps = 0
 
     var body: some View {
         Section {
+            ForEach(StudioProcessingSettings.Preset.allCases) { preset in
+                Button { preset.apply() } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Apply preset: " + preset.rawValue)
+                        Text(preset.explanation).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Picker("Texture scale", selection: $scaleSteps) {
+                Text("Original (100 %)").tag(0)
+                Text("50 %").tag(1)
+                Text("25 %").tag(2)
+                Text("12.5 %").tag(3)
+            }
             Picker("Maximum texture size", selection: $maxEdge) {
                 Text("Original resolution").tag(0)
                 ForEach(StudioProcessingSettings.edgeChoices, id: \.self) { Text($0 >= 1024 ? "\($0 / 1024)K (\($0) px)" : "\($0) px").tag($0) }
@@ -114,7 +157,7 @@ struct ProcessingSettingsSection: View {
         } header: {
             Text("Processing and optimisation defaults")
         } footer: {
-            Text("Graphics memory per texture file: any texture dictionary (for example x64/textures/fxdecal.ytd in a blood mod) whose estimated graphics memory is above this budget is fixed before it reaches the game: first by using a smaller copy of the same file shipped in the download (same file name and the same texture names), otherwise by lowering its texture sizes until it fits. Automatic = 1/48 of this device's RAM, clamped to 32–256 MB; the game does not publish its limit, so pick the value that stops its warning. Custom maximum overrides the size picker when 64 px or more. Category limits apply on top of the general limit; categories come from folder and file names. Originals are never modified. ")
+            Text("Graphics memory per texture file: any texture dictionary (for example x64/textures/fxdecal.ytd in a blood mod) whose estimated graphics memory is above this budget is fixed before it reaches the game: first by using a smaller copy of the same file shipped in the download (same file name and the same texture names), otherwise by lowering its texture sizes until it fits. Automatic = 1/48 of this device's RAM, clamped to 32–256 MB; the game does not publish its limit, so pick the value that stops its warning. Custom maximum overrides the size picker when 64 px or more. Texture scale halves every texture relative to its own size (on top of the limits); 75 % is not offered because GTA V mip levels halve, so a 75 % texture would need every level re-encoded, which this app cannot do without quality loss. Category limits apply on top of the general limit; categories come from folder and file names. Originals are never modified. ")
             + Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are halved: DXT1/DXT5/BC4/BC5 blocks are re-fitted and uncompressed formats are box-filtered. BC7 textures without mipmaps need a full encoder and are kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
         }
     }

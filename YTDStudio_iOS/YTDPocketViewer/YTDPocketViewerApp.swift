@@ -251,6 +251,7 @@ struct ContentView: View {
     @State private var showCharacterPack = false
     @State private var showOptimizer = false
     @State private var showModAnalyzer = false
+    @State private var showModLab = false
 
     /// Opens the real iOS Files browser through UIKit (see ModDocumentPicker) for single-file open.
     private func presentFilePicker() {
@@ -334,6 +335,7 @@ struct ContentView: View {
             .sheet(isPresented: $showModProjects) { ModProjectWorkspaceView() }
             .fullScreenCover(isPresented: $showOptimizer) { ModOptimizerView() }
             .fullScreenCover(isPresented: $showModAnalyzer) { ModAnalyzerView() }
+            .fullScreenCover(isPresented: $showModLab) { ModLabView() }
             .sheet(isPresented: $showAppearanceSettings) { AppearanceSettingsView().environmentObject(appearance) }
             .sheet(isPresented: $showCharacterPack) {
                 CharacterSamplePackView { url in routeImportedFile(url) }
@@ -376,6 +378,13 @@ struct ContentView: View {
                 .font(.system(size: 13 * appearance.fontMultiplier)).foregroundStyle(appearance.textColor.opacity(0.65)).multilineTextAlignment(.center)
             Button { showModAnalyzer = true } label: {
                 Label("Analyze & optimize any mod", systemImage: "list.bullet.rectangle.portrait").font(.system(size: 15, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(.vertical, 15)
+                    .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
+                    .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))
+                    .foregroundStyle(appearance.accentColor)
+            }
+            Button { showModLab = true } label: {
+                Label("Mod Lab: Blood FX, repair, conflicts", systemImage: "stethoscope").font(.system(size: 15, weight: .bold))
                     .frame(maxWidth: .infinity).padding(.vertical, 15)
                     .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
                     .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))

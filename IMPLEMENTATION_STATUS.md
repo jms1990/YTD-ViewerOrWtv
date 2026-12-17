@@ -16,7 +16,7 @@ Builds through commit a27264b reached `IOS-BUILD` (GitHub Actions, verified IPA)
 - Engines are Foundation-only Swift files, compiled into the app AND into `Tests/test_engines_runtime.sh`
   (swiftc on Linux/macOS): `StudioPlatform`, `YTDCore`, `BlockResampler`, `YTDMipOptimizer`, `RPF7ArchiveEditor`,
   `RPFTexturePipeline`, `GTAResourceEngine`, `PluginScriptAnalyzer`, `ZipArchive`, `AudioEngine`, `OIVPackage`,
-  `UniversalModEngine`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
+  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
 - The compiler fixes that `ios.yml` used to patch into the extracted archive at build time are now in the
   source; the workflow only verifies they are present.
 
@@ -51,6 +51,36 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Universal import → analyse → optimise → export | folder, ZIP, OIV, RPF (nested), single files | textures only; others byte-identical | SWIFT-LINUX | duplicates by SHA-256, unresolved references listed |
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
+
+## Session 9 — mod intelligence, Blood FX validation, repair center, live progress
+
+**Blood of the Fallen: what is and is not known.** No new root cause was found beyond the five from Session 8:
+the original download was not available, so nothing about its exact files can be claimed. What was added makes
+the remaining candidate causes *visible* instead of guessed:
+- A second blood mod installed over or under it (Blood & Gore, etc.): the Compatibility Center reports a game
+  file shipped by two mods with different contents, plus a *mixed blood chain* warning when one mod replaces
+  only part of what another replaces (e.g. its fxdecal.ytd but not the other's decals.dat).
+- An fxdecal.ytd above the graphics-memory budget: Blood FX ▸ Graphics memory **fails** and offers
+  Repair ▸ Fit to budget (verified export).
+- Decals that lost transparency, decals in an alpha-less format, damaged/unopenable files, missing OIV sources.
+
+| Added | Where | Evidence |
+|---|---|---|
+| `ModIntelligence` (Foundation): 20 mod categories with the rule each applies, format support table (12 formats), dependency graph by literal names (data → texture, data → particle effect, model/particle → external texture, OIV installs), diagnostics with what / why / asset / automatic repair / needs-you, cross-mod conflicts, Blood FX validation (8 checks, "verified in game" always *not applicable*), verified repairs (lossless page repack, fit to budget) | `YTDPocketViewer/ModIntelligence.swift` | SWIFT-LINUX |
+| Deep profiles: words of text data files, printable identifiers of inflated RSC7 resources, resource version (only when requested, so export verification is unchanged) | `ModIntegrity.profile(deep:)` | SWIFT-LINUX |
+| Mod Lab screen: Blood FX, Repair, Compatibility, Dependencies, Formats; multi-mod import; repairs save to Files | `ModLabView.swift`, home screen button | CI-MACOS pending |
+| "Measured so far 0 KB → 0 KB" fixed: the engine reports every inner file as soon as it is measured (`Options.onItem`); the run screen adds the files inside the mod in progress and the declared graphics memory before → after | `UniversalModEngine`, `ModOptimizerCore.LiveItem`, `ModOptimizerView` | SWIFT-LINUX (engine), CI-MACOS pending (UI) |
+| Cancel now reaches the engine (it used to stop only between top-level files) | `ModOptimizerCore.processOne(cancel:)` | code path |
+| Texture scale 100 / 50 / 25 / 12.5 % relative to each texture's own size; presets Original / Automatic / Quality first / Maximum compression (they only set the stored settings) | `TextureReductionPolicy.scaleSteps`, Settings ▸ Processing | SWIFT-LINUX |
+
+Not offered, on purpose: 75 % scale (GTA mip levels halve; a 75 % texture needs every level re-encoded),
+"unused asset" detection (the game refers to assets by name from files that are not in the mod), mip generation
+(no block encoder), pause/resume (cancel + re-run is what is safe), in-game verification.
+
+Tests: engine runtime **294 passed, 0 failed** (29 new: graph edges, Blood FX pass/fail, budget failure is not
+reported as success, repair re-verified on the export, original byte-identical, lossless repack 64 → 32 MB
+declared with identical texture bytes, cross-mod conflict, opaque-decal detection, 50/25 % scale, live items);
+Python 124 OK.
 
 ## Session 8 — Blood of the Fallen: no blood after optimisation (root-cause report)
 The original mods were not provided; everything below uses original synthetic fixtures (blood splats encoded as real
@@ -176,6 +206,8 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
 - No real AWC, real embedded-texture YDR/YFT, or the user's `_ios_car_textures.rpf` were available.
 
 ## Exact next task
+0. Open Mod Lab, import Blood of the Fallen together with any other blood mod you have installed, and read
+   Blood FX + Compatibility. A failed check or a blood-chain conflict is the first thing to fix.
 1. If the latest Actions run fails, read "Show first compiler errors" / `YTDStudio-build-logs`, fix in
    `YTDStudio_iOS/`, `python3 scripts/source_archive.py pack`, commit, push, repeat.
 2. Run Mod Optimizer on the user's Blood of the Fallen OIV with a Blood & decals limit (e.g. 1024 px). Record
