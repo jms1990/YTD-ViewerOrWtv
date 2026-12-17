@@ -56,7 +56,25 @@ enum PlannedAction: String, Codable {
     case rsc7Lossless = "Lossless RSC7 recompression"
     case image = "Re-encode image"
     case archive = "Extract, optimize contents, repack"
+    /// Every GTA format the universal engine handles: YTD and embedded textures (YDR/YDD/YFT/YPT), loose
+    /// DDS, RPF archives (nested), ZIP/OIV packages (nested, assembly preserved) and lossless RSC7.
+    case contents = "Optimize contents (textures, nested archives, lossless resources)"
     case none = "Leave untouched"
+}
+
+extension OptimizationSettings {
+    /// The universal engine's options for these settings. Lossless keeps every texture size; opaque
+    /// DXT5 -> DXT1 decodes to identical pixels and RSC7 recompression is byte-identical after inflate,
+    /// so both are used at every intensity.
+    var engineOptions: UniversalModEngine.Options {
+        var o = UniversalModEngine.Options()
+        o.policy.maxEdge = textureMaxEdge ?? 16384
+        o.policy.minEdge = textureMinEdge
+        o.policy.resample = textureMaxEdge != nil
+        o.policy.convertOpaqueDXT5 = true
+        o.recompressResources = intensity.recompressResources
+        return o
+    }
 }
 
 enum AssetCategory: String, Codable {
@@ -145,6 +163,16 @@ enum ModAnalyzer {
 
         if mismatch { rec.reason = "Extension and file signature disagree; file is left untouched until clarified."; return rec }
 
+        // GTA formats handled by the universal engine are planned from a real dry run of that engine
+        // (it opens nested OIV/ZIP/RPF and every texture; nothing is written).
+        let universal: Set<String> = ["ytd", "ydr", "ydd", "yft", "ypt", "rpf", "zip", "oiv", "dds"]
+        if universal.contains(ext) || (isRSC7 && settings.intensity.recompressResources) {
+            if !(ext == "zip" || ext == "oiv") || settings.recompressArchives {
+                planWithEngine(&rec, item: item, settings: settings)
+                return rec
+            }
+        }
+
         // Concrete, verified capability routing.
         if ext == "ytd" && isRSC7 {
             rec.category = .texture
@@ -198,9 +226,42 @@ enum ModAnalyzer {
     }
 }
 
+extension ModAnalyzer {
+    static func planWithEngine(_ rec: inout AnalysisRecord, item: ImportedItem, settings: OptimizationSettings) {
+        do {
+            let report = try UniversalModEngine.analyze(item.workingURL, options: settings.engineOptions)
+            let inner = report.files.filter { $0.path != item.workingURL.lastPathComponent }
+            let textures = report.files.reduce(0) { $0 + $1.textureCount }
+            let reducible = report.reducibleTextures
+            func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
+            var parts: [String] = []
+            if !inner.isEmpty { parts.append("\(inner.count) inner file(s)") }
+            parts.append("\(textures) texture(s), \(reducible) reducible")
+            if report.gpuBytes > 0 { parts.append("texture memory (est.) \(mb(report.gpuBytes)) → \(mb(report.gpuBytesAfter))") }
+            let encrypted = report.files.filter { $0.warnings.contains { $0.contains("Encrypted") } }.count
+            if encrypted > 0 { parts.append("\(encrypted) encrypted member(s) preserved") }
+            rec.contents = parts.joined(separator: " • ")
+            let rsc7 = report.files.filter { [.textureDictionary, .modelWithTextures, .collisionOrNavigation, .metadata, .otherResource].contains($0.category) }.count
+            if reducible > 0 || (settings.intensity.recompressResources && rsc7 > 0) {
+                rec.action = .contents
+                rec.reason = (reducible > 0 ? "\(reducible) of \(textures) texture(s) will be reduced (mip drop, resize of textures without mipmaps, or opaque DXT5→DXT1); every output is re-parsed and checked. " : "No texture needs reducing at this limit. ")
+                    + (rsc7 > 0 && settings.intensity.recompressResources ? "\(rsc7) GTA resource(s) get lossless recompression (kept only if smaller and byte-identical after inflate). " : "")
+                    + (rec.category == .archive || ["zip", "oiv", "rpf"].contains(item.workingURL.pathExtension.lowercased()) ? "Packages and archives keep their layout; OIV assembly.xml is preserved byte-for-byte." : "")
+            } else {
+                rec.action = .none
+                let reasons = Set(report.files.flatMap { $0.details.filter { $0.contains("kept") || $0.hasPrefix("Kept") } }).prefix(4)
+                rec.reason = "Nothing can be reduced with these settings" + (reasons.isEmpty ? "." : ": " + reasons.joined(separator: "; "))
+            }
+        } catch {
+            rec.action = .none
+            rec.reason = "Could not be opened: \(error.localizedDescription). Left untouched."
+        }
+    }
+}
+
 // MARK: - Results
 
-enum FileOutcome: String, Codable { case optimized = "Optimized", unchanged = "Unchanged", skipped = "Skipped", failed = "Failed" }
+enum FileOutcome: String, Codable { case optimized = "Optimized", partial = "Partially optimized", unchanged = "Unchanged", skipped = "Skipped", failed = "Failed" }
 enum Validation: String, Codable {
     case verified = "Verified", warning = "Warning", unverified = "Unverified", failed = "Failed"
 }
@@ -217,6 +278,8 @@ struct FileResult: Identifiable, Codable {
     let action: String
     let note: String
     let seconds: Double
+    /// Per-inner-file results (packages, archives): "path: before -> after, status, notes". nil for old records.
+    var details: [String]? = nil
     var saved: Int64 { max(0, originalSize - outputSize) }
 }
 
@@ -291,7 +354,9 @@ enum ModOptimizerEngine {
         let target = outputRoot.appendingPathComponent(rec.relativePath)
         var finalTarget = target
         func result(_ outcome: FileOutcome, _ validation: Validation, _ note: String, at url: URL?) -> FileResult {
-            let size = url.flatMap { ((try? fm.attributesOfItem(atPath: $0.path)[.size]) as? NSNumber)?.int64Value } ?? 0
+            // Measured on disk. When nothing was written the original is what remains, so its real size is
+            // reported; a missing measurement is never shown as a 0-byte result.
+            let size = url.flatMap { ((try? fm.attributesOfItem(atPath: $0.path)[.size]) as? NSNumber)?.int64Value } ?? rec.size
             let sha = url.flatMap { try? ModImportWorker.sha256(of: $0) } ?? ""
             return FileResult(relativePath: rec.relativePath, originalSize: rec.size, outputSize: size, originalSHA: rec.sha256,
                               outputSHA: sha, outcome: outcome, validation: validation, action: rec.action.rawValue,
@@ -344,6 +409,31 @@ enum ModOptimizerEngine {
                 }
                 return result(.optimized, validation, note, at: target)
 
+            case .contents:
+                let tmp = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Opt-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: tmp) }
+                let r = try UniversalModEngine.optimize(rec.url, outputDirectory: tmp, options: settings.engineOptions)
+                let details = r.items.map { i -> String in
+                    "\(i.path): \(ByteCountFormatter.string(fromByteCount: i.bytesBefore, countStyle: .file)) → \(ByteCountFormatter.string(fromByteCount: i.bytesAfter, countStyle: .file)) • \(i.status.rawValue)"
+                        + (i.method.isEmpty ? "" : " • \(i.method)") + (i.notes.isEmpty ? "" : " — " + i.notes.joined(separator: "; "))
+                }
+                func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
+                let summary = "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; texture memory (est.) \(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter)); "
+                    + "\(r.count(.optimized) + r.count(.partial)) optimized, \(r.count(.unchanged)) unchanged, \(r.count(.skipped)) skipped, \(r.count(.failed)) failed"
+                guard let out = r.outputURL else {
+                    try copyOriginal()
+                    var res = result(.unchanged, .verified, summary + ". " + (r.log.last ?? "No smaller valid output; original kept."), at: target)
+                    res.details = details
+                    return res
+                }
+                try? fm.removeItem(at: target)
+                try fm.moveItem(at: out, to: target)
+                let anyFailed = r.count(.failed) > 0 || r.count(.partial) > 0
+                var res = result(anyFailed ? .partial : .optimized, .verified,
+                                 summary + ". Every changed file was re-opened and checked; preserved files are SHA-256 identical.", at: target)
+                res.details = details
+                return res
+
             case .image:
                 let outcome = try RasterOptimizer.optimize(source: rec.url, destination: target, settings: settings)
                 if outcome.written { return result(.optimized, .verified, outcome.note, at: target) }
@@ -351,26 +441,33 @@ enum ModOptimizerEngine {
                 return result(.unchanged, .verified, outcome.note, at: target)
 
             case .archive:
+                // 7Z / RAR / TAR / CAB (and ZIP/OIV when engine planning was not used): extract with libarchive,
+                // optimise every file with the universal engine, export as ZIP (no writer exists for 7Z/RAR).
                 let ext = rec.url.pathExtension.lowercased()
-                let report = try ModSlimmerEngine.run(source: rec.url, shrinkTextures: settings.textureMaxEdge != nil,
-                                                      recompressResources: settings.intensity.recompressResources,
-                                                      scalePercent: 100, maxTextureEdge: settings.textureMaxEdge,
-                                                      minTextureEdge: settings.textureMinEdge) { _ in }
-                let outExt = ext == "oiv" ? "oiv" : "zip"
-                finalTarget = target.deletingPathExtension().appendingPathExtension(outExt)
-                try? fm.removeItem(at: finalTarget)
-                try fm.moveItem(at: report.outputURL, to: finalTarget)
-                let changed = report.records.filter(\.changed).count
-                let note = "\(changed) of \(report.records.count) inner files changed" + (ext == outExt ? "" : "; written as .zip (no \(ext.uppercased()) writer)")
-                let outSize = ((try? fm.attributesOfItem(atPath: finalTarget.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                if outSize >= rec.size {
-                    try? fm.removeItem(at: finalTarget)
-                    if ext == outExt { try copyOriginal(); return result(.unchanged, .verified, "Repacked archive was not smaller; original kept.", at: target) }
-                    // Different container: keep the repacked ZIP so the format change is explicit.
-                    try fm.copyItem(at: rec.url, to: target)
-                    return result(.unchanged, .verified, "Repacked ZIP was not smaller than the \(ext.uppercased()); original kept.", at: target)
+                let tmp = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Arc-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: tmp) }
+                let folder = tmp.appendingPathComponent(rec.url.deletingPathExtension().lastPathComponent, isDirectory: true)
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                try ArchiveReader().extract(rec.url, to: folder, options: [.safeWrites, .noOverwrite], permissionMode: .normalized)
+                let r = try UniversalModEngine.optimize(folder, outputDirectory: tmp.appendingPathComponent("out"), options: settings.engineOptions)
+                let details = r.items.map { "\($0.path): \($0.bytesBefore) → \($0.bytesAfter) bytes • \($0.status.rawValue)" + ($0.notes.isEmpty ? "" : " — " + $0.notes.joined(separator: "; ")) }
+                guard let out = r.outputURL else {
+                    try copyOriginal()
+                    var res = result(.unchanged, .verified, "No file inside could be optimised; original kept.", at: target); res.details = details; return res
                 }
-                return result(.optimized, .verified, note + (report.manifestSummary.isEmpty ? "" : "; " + report.manifestSummary), at: finalTarget)
+                finalTarget = target.deletingPathExtension().appendingPathExtension("zip")
+                try? fm.removeItem(at: finalTarget)
+                try fm.moveItem(at: out, to: finalTarget)
+                let outSize = ((try? fm.attributesOfItem(atPath: finalTarget.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                if outSize >= rec.size && r.gpuBytesAfter >= r.gpuBytesBefore {
+                    try? fm.removeItem(at: finalTarget)
+                    try copyOriginal()
+                    var res = result(.unchanged, .verified, "Rebuilt ZIP was not smaller than the \(ext.uppercased()) and saved no texture memory; original kept.", at: target)
+                    res.details = details; return res
+                }
+                var res = result(.optimized, .verified, "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; written as .zip (no \(ext.uppercased()) writer exists)", at: finalTarget)
+                res.details = details
+                return res
             }
         } catch {
             try? fm.removeItem(at: finalTarget)

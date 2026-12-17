@@ -6,7 +6,7 @@ Read this first in every session; update it after meaningful work. Phase 1–3 h
 **Evidence levels.** `PY` = Python reference test. `SWIFT-LINUX` = compiled with swiftc 6.0.3 on Linux and run
 by `Tests/*.sh` against real sample files. `CI-MACOS` = compiled/run on the macOS GitHub runner.
 `IOS-BUILD` = part of a successful Xcode iOS build. `DEVICE` = run on an iPhone. `GAME` = loaded in GTA V.
-Nothing in this file has reached `IOS-BUILD`, `DEVICE` or `GAME` yet (see "Blockers").
+Builds through commit a27264b reached `IOS-BUILD` (GitHub Actions, verified IPA). Nothing has reached `DEVICE` or `GAME`.
 
 ## Architecture
 - `YTDStudio_iOS/` is the editable source tree (Xcode project `YTDPocketViewer.xcodeproj`, app sources in
@@ -52,6 +52,23 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 5 — optimizer engine overhaul (184.7 MB → 184.7 MB report)
+Root cause: the **Mod Optimizer** screen (`ModOptimizerCore.swift`) sent OIV/ZIP to the old `ModSlimmerEngine`,
+which only re-zipped and touched top-level YTDs with mip chains. It never opened nested RPFs, textures without
+mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the same size.
+- Mod Optimizer now plans from a dry run of `UniversalModEngine.analyze` and optimises YTD/YDR/YDD/YFT/YPT/RPF/
+  ZIP/OIV/DDS/all RSC7 with `UniversalModEngine.optimize`. 7Z/RAR/TAR/CAB are extracted with libarchive and their
+  contents optimised (exported as ZIP: no 7Z/RAR writer).
+- New algorithms: opaque DXT5 → DXT1 (alpha checked per texel; colour endpoints re-ordered, not re-encoded, so
+  every texel decodes identically, at half size) for YTD and DDS. Box-filter resize for uncompressed formats.
+  Lossless RSC7 recompression inside packages.
+- Per-file results (`ItemResult`): optimized / partially optimized / unchanged / skipped / failed, with sizes on
+  disk, method and notes. One failed file keeps its original and never stops the rest of the mod. Outputs that
+  are larger are discarded. A missing size measurement is never shown as 0 bytes.
+- Tests: engine runtime **145 passed, 0 failed** (Linux): random-block DXT5→DXT1 equivalence, real-sample
+  conversion, 37-byte/empty/corrupt/misleading files, failure isolation, exact totals on a 100 MiB archive.
+  Python **124 OK** (two contract tests updated to the moved code).
+
 ## Tests (Session 4, Linux)
 - `python3 -m unittest discover -s Tests` → **124 OK** (118 earlier + 5 engine contract + updated M21 contract).
 - `Tests/test_engines_runtime.sh` → **122 passed, 0 failed** (includes ZIP ▸ OIV ▸ content textures, loose DDS, resizing of textures without mipmaps); with `PE_SAMPLES` pointing at three real Windows
@@ -70,16 +87,17 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 4. .NET AnyCPU assemblies were reported as 32-bit-only. OIV rollback could restore a file the install created.
 
 ## Blockers
-- **GitHub write access:** this session had no connected GitHub account (add_repo failed; GitHub MCP could
-  not connect). The repo was cloned read-only; nothing was pushed, no Actions run was started, no IPA exists.
-- **iOS build:** needs macOS/Xcode (the workflow). SwiftUI files changed this session are unverified.
+- **iOS build:** runs on GitHub Actions for every push to `claude/complete-ytd-studio` (PR #1).
+- **Not implemented (needs a full encoder or game keys):** BC1/BC3/BC7 encoding from raw pixels, BC7 resize,
+  mipmap generation for block formats beyond halving, AWC/audio rebuild, NG/AES-encrypted RPF members,
+  YDR/YFT geometry optimisation. These are reported, never claimed.
 - **Device / game:** no iPhone or GTA V available; LiveContainer install/launch and in-game loading unverified.
 - No real AWC, real embedded-texture YDR/YFT, or the user's `_ios_car_textures.rpf` were available.
 
 ## Exact next task
-1. Push `claude/complete-ytd-studio` and open a PR; the push triggers "Build YTD Studio IPA".
-2. If it fails, read the "Show first compiler errors" step and the `YTDStudio-build-logs` artifact; fix the first
-   error in `YTDStudio_iOS/`, run `python3 scripts/source_archive.py pack`, commit, push, repeat.
+1. If the latest Actions run fails, read "Show first compiler errors" / `YTDStudio-build-logs`, fix in
+   `YTDStudio_iOS/`, `python3 scripts/source_archive.py pack`, commit, push, repeat.
+2. Run Mod Optimizer on the user's Blood of the Fallen OIV; record the per-file results it reports.
 3. On success download `YTDStudio-LiveContainer-IPA` (IPA + `.sha256` + build info), install on the iPhone Air,
    run the Mod Analyzer on `SampleFiles/YTD_Studio_Import_Test.zip` and on the real `_ios_car_textures.rpf`
    (enable 7FPR in Settings ▸ Processing), record texture format codes and memory (Xcode/Instruments).

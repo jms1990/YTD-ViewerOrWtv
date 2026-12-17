@@ -30,6 +30,9 @@ struct TextureReductionPolicy: Equatable {
     var preserveSpecularMaps = false
     /// Separate, usually smaller, limit for decal textures (names containing "decal"); nil = maxEdge.
     var decalMaxEdge: Int? = nil
+    /// Convert DXT5 textures whose alpha is fully opaque (every texel decodes to 255) to DXT1. The colour
+    /// blocks are re-ordered, not re-encoded, so every texel decodes to the same RGBA value at half the size.
+    var convertOpaqueDXT5 = false
 }
 
 struct TextureReductionEntry: Identifiable {
@@ -67,6 +70,8 @@ enum TextureReduction {
         let newWidth: Int, newHeight: Int, newStride: Int, newMips: Int
         let skipBytes: Int, oldBytes: Int, newBytes: Int
         var resample = false
+        /// DXT5 -> DXT1 (opaque alpha verified); applied after any mip drop / resize.
+        var convert = false
     }
     enum Decision { case reduce(Plan), keep(String) }
     /// Formats that can be halved without a full encoder: DXT1/DXT5 and BC4/BC5 are re-fitted block by
@@ -98,7 +103,81 @@ enum TextureReduction {
         return sizes
     }
 
+    static let dxt1: UInt32 = 0x31545844, dxt5: UInt32 = 0x35545844
+
+    /// True when every texel of a DXT5 block chain decodes to alpha 255 (checked per block from the
+    /// alpha endpoints and all sixteen 3-bit indices, so the 0/255 special entries are handled).
+    static func dxt5IsOpaque(_ data: Data) -> Bool {
+        guard data.count % 16 == 0, !data.isEmpty else { return false }
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            let b = raw.bindMemory(to: UInt8.self)
+            var o = 0
+            while o < b.count {
+                let a0 = Int(b[o]), a1 = Int(b[o + 1])
+                do {
+                    var bits: UInt64 = 0
+                    for i in 0..<6 { bits |= UInt64(b[o + 2 + i]) << UInt64(8 * i) }
+                    for i in 0..<16 {
+                        let idx = Int((bits >> UInt64(3 * i)) & 7)
+                        let v: Int
+                        switch idx {
+                        case 0: v = a0
+                        case 1: v = a1
+                        default:
+                            if a0 > a1 { v = ((8 - idx) * a0 + (idx - 1) * a1) / 7 }
+                            else if idx == 6 { v = 0 } else if idx == 7 { v = 255 }
+                            else { v = ((6 - idx) * a0 + (idx - 1) * a1) / 5 }
+                        }
+                        if v != 255 { return false }
+                    }
+                }
+                o += 16
+            }
+            return true
+        }
+    }
+
+    /// DXT5 -> DXT1 for opaque data: keeps each block's 8-byte colour part, forcing DXT1's 4-colour mode
+    /// (c0 > c1) by swapping the endpoints and remapping indices (0<->1, 2<->3) when needed. In DXT5 the
+    /// colour block always decodes in 4-colour mode, so the decoded RGB values are identical.
+    static func dxt5ToDXT1(_ data: Data) -> Data {
+        var out = [UInt8](repeating: 0, count: data.count / 2)
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let b = raw.bindMemory(to: UInt8.self)
+            var i = 0, o = 0
+            while i + 16 <= b.count {
+                let c0 = UInt16(b[i + 8]) | UInt16(b[i + 9]) << 8
+                let c1 = UInt16(b[i + 10]) | UInt16(b[i + 11]) << 8
+                var idx = UInt32(b[i + 12]) | UInt32(b[i + 13]) << 8 | UInt32(b[i + 14]) << 16 | UInt32(b[i + 15]) << 24
+                var e0 = c0, e1 = c1
+                if c0 < c1 { e0 = c1; e1 = c0; idx ^= 0x5555_5555 }
+                else if c0 == c1 { idx = 0 }   // every palette entry equals c0; avoid 3-colour mode's transparent index
+                out[o] = UInt8(e0 & 0xFF); out[o + 1] = UInt8(e0 >> 8); out[o + 2] = UInt8(e1 & 0xFF); out[o + 3] = UInt8(e1 >> 8)
+                for k in 0..<4 { out[o + 4 + k] = UInt8((idx >> UInt32(8 * k)) & 0xFF) }
+                i += 16; o += 8
+            }
+        }
+        return Data(out)
+    }
+
     static func decide(_ t: YTDTexture, policy: TextureReductionPolicy) -> Decision {
+        let size = decideSize(t, policy: policy)
+        guard policy.convertOpaqueDXT5, t.format == dxt5, !policy.skip.contains(t.id),
+              !(policy.preserveNormalMaps && t.isLikelyNormalMap), !(policy.preserveSpecularMaps && t.isLikelySpecularMap),
+              t.width > 0, t.height > 0, t.depth <= 1, t.stride % 2 == 0,
+              TextureFormatInfo.chainBytes(format: dxt5, width: t.width, height: t.height, mips: t.mipLevels) == t.data.count,
+              dxt5IsOpaque(t.data) else { return size }
+        switch size {
+        case .reduce(let p):
+            return .reduce(Plan(drop: p.drop, newWidth: p.newWidth, newHeight: p.newHeight, newStride: p.newStride / 2, newMips: p.newMips,
+                                skipBytes: p.skipBytes, oldBytes: p.oldBytes, newBytes: p.newBytes / 2, resample: p.resample, convert: true))
+        case .keep:
+            return .reduce(Plan(drop: 0, newWidth: t.width, newHeight: t.height, newStride: t.stride / 2, newMips: t.mipLevels,
+                                skipBytes: 0, oldBytes: t.data.count, newBytes: t.data.count / 2, resample: false, convert: true))
+        }
+    }
+
+    static func decideSize(_ t: YTDTexture, policy: TextureReductionPolicy) -> Decision {
         guard !policy.skip.contains(t.id) else { return .keep("not selected") }
         if policy.preserveNormalMaps && t.isLikelyNormalMap { return .keep("normal map preserved by setting") }
         if policy.preserveSpecularMaps && t.isLikelySpecularMap { return .keep("specular map preserved by setting") }
@@ -196,6 +275,11 @@ extension YTDDocument {
                         tail = half
                     }
                 }
+                if p.convert {
+                    tail = TextureReduction.dxt5ToDXT1(tail)
+                    patched.writeUInt32LE(TextureReduction.dxt1, at: t.metadataOffset + 0x58)
+                }
+                guard tail.count == p.newBytes else { throw YTDError("Texture \(t.name) produced an unexpected size. Nothing was exported.") }
                 expected[t.id] = tail
                 patched.replaceSubrange(start..<(start + p.newBytes), with: tail)
                 patched.replaceSubrange((start + p.newBytes)..<(start + p.oldBytes), with: Data(count: p.oldBytes - p.newBytes))
@@ -204,7 +288,7 @@ extension YTDDocument {
                 patched.writeUInt16LE(UInt16(p.newStride), at: t.metadataOffset + 0x56)
                 patched[t.metadataOffset + 0x5D] = UInt8(p.newMips)
                 plans[t.id] = p
-                entries.append(TextureReductionEntry(id: t.id, name: t.name, format: t.formatName,
+                entries.append(TextureReductionEntry(id: t.id, name: t.name, format: t.formatName + (p.convert ? " → DXT1 / BC1 (opaque)" : ""),
                                                      oldWidth: t.width, oldHeight: t.height, newWidth: p.newWidth, newHeight: p.newHeight,
                                                      oldBytes: p.oldBytes, newBytes: p.newBytes, reduced: true, reason: ""))
             }
@@ -226,11 +310,13 @@ extension YTDDocument {
         }
         guard reopened.textures.count == textures.count else { throw YTDError("Texture count changed after rebuild.") }
         for (old, new) in zip(textures, reopened.textures) {
-            guard old.name == new.name, old.format == new.format, old.metadataOffset == new.metadataOffset else { throw YTDError("Texture identity changed for \(old.name).") }
+            let convertedFormat = plans[old.id]?.convert == true ? TextureReduction.dxt1 : old.format
+            guard old.name == new.name, new.format == convertedFormat, old.metadataOffset == new.metadataOffset else { throw YTDError("Texture identity changed for \(old.name).") }
             if let p = plans[old.id] {
                 guard new.width == p.newWidth, new.height == p.newHeight, new.mipLevels == p.newMips,
                       new.stride == p.newStride,
-                      new.data == (p.resample ? expected[old.id] : old.data.subdata(in: p.skipBytes..<old.data.count)) else {
+                      new.data == expected[old.id],
+                      p.resample || p.convert || new.data == old.data.subdata(in: p.skipBytes..<old.data.count) else {
                     throw YTDError("Validation failed for \(old.name): reduced texture does not match its plan. Nothing was exported.")
                 }
             } else {

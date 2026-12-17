@@ -250,46 +250,7 @@ enum OIVManifest {
 
 // MARK: - Lossless RSC7 recompression
 
-/// Format-agnostic and lossless: any RSC7 resource (YTD, YDR, YDD, YFT, YBN, YMAP, YTYP, YCD ...)
-/// is a 16-byte header followed by one raw DEFLATE stream. The stream is re-encoded at maximum
-/// level. The result is used only if (1) the old stream consumed the whole payload (no trailing
-/// bytes), (2) the new stream inflates to byte-identical data, and (3) the file got smaller.
-/// Otherwise nil is returned and the original file is kept.
-enum RSC7Recompressor {
-    static func recompress(_ file: Data) -> Data? {
-        guard file.count > 32, file.prefix(4) == Data([0x52, 0x53, 0x43, 0x37]) else { return nil }
-        let header = file.prefix(16)
-        let payload = file.subdata(in: 16..<file.count)
-        guard let (plain, used) = inflate(payload), used == payload.count else { return nil }
-        guard let best = deflateBest(plain), let (check, usedNew) = inflate(best),
-              usedNew == best.count, check == plain else { return nil }
-        var out = Data(header)
-        out.append(best)
-        return out.count < file.count ? out : nil
-    }
-
-    private static func inflate(_ input: Data) -> (Data, Int)? {
-        var outLen = 0, consumed = 0
-        let ptr = input.withUnsafeBytes { raw -> UnsafeMutablePointer<UInt8>? in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return ytd_inflate_raw_ex(base, input.count, &outLen, &consumed)
-        }
-        guard let ptr, outLen > 0 else { return nil }
-        defer { ytd_free(ptr) }
-        return (Data(bytes: ptr, count: outLen), consumed)
-    }
-
-    private static func deflateBest(_ input: Data) -> Data? {
-        var outLen = 0
-        let ptr = input.withUnsafeBytes { raw -> UnsafeMutablePointer<UInt8>? in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return ytd_deflate_raw_best(base, input.count, &outLen)
-        }
-        guard let ptr, outLen > 0 else { return nil }
-        defer { ytd_free(ptr) }
-        return Data(bytes: ptr, count: outLen)
-    }
-}
+// RSC7Recompressor moved to GTAResourceEngine.swift (Foundation-only, shared with UniversalModEngine).
 
 // MARK: - View model
 

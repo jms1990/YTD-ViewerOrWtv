@@ -44,8 +44,12 @@ class Milestone17LosslessTests(unittest.TestCase):
             self.assertIn(name, h); self.assertIn(name, c)
 
     def test_recompressor_has_all_three_gates(self):
+        # RSC7Recompressor moved to the Foundation-only GTAResourceEngine.swift (shared with UniversalModEngine).
+        engine = (ROOT / "YTDPocketViewer" / "GTAResourceEngine.swift").read_text()
+        self.assertIn("enum RSC7Recompressor", engine)
+        self.assertNotIn("enum RSC7Recompressor", SRC)
         for token in ["used == payload.count", "check == plain", "out.count < file.count"]:
-            self.assertIn(token, SRC)
+            self.assertIn(token, engine)
 
     def test_detection_by_signature_not_extension(self):
         self.assertIn("hasRSC7Magic", SRC)

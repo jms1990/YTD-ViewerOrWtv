@@ -81,7 +81,8 @@ enum DDSTextureReducer {
         let data: Data
         let oldWidth: Int, oldHeight: Int, newWidth: Int, newHeight: Int
         let oldBytes: Int, newBytes: Int
-        var summary: String { "\(oldWidth)×\(oldHeight) -> \(newWidth)×\(newHeight)" }
+        var converted = false
+        var summary: String { "\(oldWidth)×\(oldHeight) -> \(newWidth)×\(newHeight)" + (converted ? ", opaque DXT5 -> DXT1" : "") }
     }
     enum Decision { case reduce(drop: Int, resample: Bool, newWidth: Int, newHeight: Int), keep(String) }
 
@@ -114,18 +115,32 @@ enum DDSTextureReducer {
         return .reduce(drop: drop, resample: single, newWidth: w, newHeight: h)
     }
 
+    /// Opaque-DXT5 -> DXT1 eligibility for a whole stored chain (same rules as the YTD path).
+    static func canConvert(_ t: DDSTexture, name: String, chain: Data, policy: TextureReductionPolicy) -> Bool {
+        guard policy.convertOpaqueDXT5, t.preserveReason == nil, t.format == TextureReduction.dxt5 else { return false }
+        let n = ((name as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+        if policy.preserveNormalMaps && ["_n", "_nm", "_nrm", "_normal", "_bump"].contains(where: { n.hasSuffix($0) }) { return false }
+        if policy.preserveSpecularMaps && ["_s", "_spec", "_specular"].contains(where: { n.hasSuffix($0) }) { return false }
+        return TextureReduction.dxt5IsOpaque(chain)
+    }
+
     /// Returns nil when nothing is reduced. The output is re-parsed and checked before it is returned.
     static func reduce(_ data: Data, name: String, policy: TextureReductionPolicy) throws -> Result? {
         guard let t = DDSTexture.parse(data) else { throw YTDError("Not a readable DDS file.") }
         let payload = data.count - t.dataOffset
-        guard case .reduce(let drop, let resample, let nw, let nh) = decide(t, name: name, dataBytes: payload, policy: policy) else { return nil }
-        guard let fmt = TextureFormatInfo.layout(t.format) else { return nil }
+        guard let fmt = TextureFormatInfo.layout(t.format), t.preserveReason == nil else { return nil }
         let sizes = TextureReduction.levelSizes(width: t.width, height: t.height, mips: t.mipCount, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: fmt.blockCompressed)
         let chain = sizes.reduce(0, +)
+        guard chain <= payload else { return nil }
+        var drop = 0, resample = false, nw = t.width, nh = t.height
+        if case .reduce(let d, let r, let w, let h) = decide(t, name: name, dataBytes: payload, policy: policy) { drop = d; resample = r; nw = w; nh = h }
+        let chainData = data.subdata(in: (data.startIndex + t.dataOffset)..<(data.startIndex + t.dataOffset + chain))
+        let convert = canConvert(t, name: name, chain: chainData, policy: policy)
+        guard drop > 0 || convert else { return nil }
         var body: Data
         let newMips: Int
         if resample {
-            body = data.subdata(in: (data.startIndex + t.dataOffset)..<(data.startIndex + t.dataOffset + sizes[0]))
+            body = chainData.prefix(sizes[0])
             for i in 0..<drop {
                 guard let half = TextureReduction.halveLevel(body, format: t.format, width: t.width >> i, height: t.height >> i) else {
                     throw YTDError("\(t.formatName) cannot be resized.")
@@ -134,23 +149,39 @@ enum DDSTextureReducer {
             }
             newMips = 1
         } else {
-            let skip = sizes[..<drop].reduce(0, +)
-            body = data.subdata(in: (data.startIndex + t.dataOffset + skip)..<(data.startIndex + t.dataOffset + chain))
+            body = chainData.subdata(in: sizes[..<drop].reduce(0, +)..<chain)
             newMips = t.mipCount - drop
         }
+        var newFormat = t.format
         var header = data.subdata(in: data.startIndex..<(data.startIndex + t.dataOffset))
+        if convert {
+            body = TextureReduction.dxt5ToDXT1(body)
+            newFormat = TextureReduction.dxt1
+            if t.isDX10 {
+                let dxgi = (try? header.u32(128)) ?? 77
+                header.writeUInt32LE(dxgi == 78 ? 72 : (dxgi == 76 ? 70 : 71), at: 128)
+            } else {
+                header.writeUInt32LE(TextureReduction.dxt1, at: 84)
+            }
+        }
         header.writeUInt32LE(UInt32(nh), at: 12)
         header.writeUInt32LE(UInt32(nw), at: 16)
-        let level0 = TextureFormatInfo.levelBytes(format: t.format, width: nw, height: nh) ?? 0
+        let level0 = TextureFormatInfo.levelBytes(format: newFormat, width: nw, height: nh) ?? 0
+        let newLayout = TextureFormatInfo.layout(newFormat) ?? fmt
         if t.headerFlags & 0x80000 != 0 { header.writeUInt32LE(UInt32(level0), at: 20) }
-        else if t.headerFlags & 0x8 != 0 { header.writeUInt32LE(UInt32(nw * fmt.bytesPerBlock), at: 20) }
+        else if t.headerFlags & 0x8 != 0 { header.writeUInt32LE(UInt32(nw * newLayout.bytesPerBlock), at: 20) }
         header.writeUInt32LE(UInt32(newMips), at: 28)
         let out = header + body
-        // Validate: the new file parses with the planned size and its chain exactly fills the payload.
+        // Validate: the new file parses with the planned size/format and its chain exactly fills the payload.
         guard let check = DDSTexture.parse(out), check.width == nw, check.height == nh, check.mipCount == newMips,
-              check.format == t.format, check.chainBytes == out.count - check.dataOffset else {
+              check.format == newFormat, check.chainBytes == out.count - check.dataOffset else {
             throw YTDError("Reduced DDS failed validation; original kept.")
         }
-        return Result(data: out, oldWidth: t.width, oldHeight: t.height, newWidth: nw, newHeight: nh, oldBytes: chain, newBytes: body.count)
+        if convert {   // every texel must decode identically: compare the DXT5 colour parts with the DXT1 output
+            let source = resample || drop > 0 ? nil : chainData
+            if let source, TextureReduction.dxt5ToDXT1(source) != body { throw YTDError("DXT1 conversion check failed; original kept.") }
+        }
+        return Result(data: out, oldWidth: t.width, oldHeight: t.height, newWidth: nw, newHeight: nh, oldBytes: chain, newBytes: body.count,
+                      converted: convert)
     }
 }

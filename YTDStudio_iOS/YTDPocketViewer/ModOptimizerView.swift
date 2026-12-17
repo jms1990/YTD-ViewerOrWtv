@@ -19,7 +19,7 @@ final class ModOptimizerModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var history: [ProjectRecord] = ModProjectStore.loadAll()
     private var cancel = CancelFlag()
-    private var startedAt = Date()
+    @Published private(set) var startedAt = Date()
 
     let importer = ModImportCoordinator()
 
@@ -196,7 +196,7 @@ private struct ImportStep: View {
             if imp.items.isEmpty && !imp.isImporting {
                 card {
                     Text("No files imported yet").font(.system(size: 14, weight: .bold))
-                    Text("Supported for real optimization: YTD (DXT1 textures), other RSC7 resources (lossless), PNG/JPEG, and ZIP/OIV/7Z/RAR/TAR/CAB contents. Everything else is imported, analyzed and preserved untouched.")
+                    Text("Optimized for real: YTD textures (all known formats), textures inside YDR/YDD/YFT/YPT, loose DDS, RPF archives (nested), OIV and ZIP packages (contents, nested), 7Z/RAR/TAR/CAB contents, lossless RSC7 recompression of every GTA resource, PNG/JPEG. Everything else is analyzed and preserved byte-for-byte.")
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
                 }
             } else if !imp.items.isEmpty {
@@ -316,7 +316,7 @@ private struct PreviewStep: View {
                     Text(r.relativePath).font(.system(size: 12, weight: .bold)).lineLimit(1)
                     Text(r.action == .none ? "Will remain untouched" : "Will: \(r.action.rawValue)").font(.system(size: 11)).foregroundStyle(r.action == .none ? .white.opacity(0.55) : .cyan)
                     Text(r.reason).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
-                    if r.action == .ytdTextures || r.action == .archive || r.action == .image {
+                    if r.action == .ytdTextures || r.action == .archive || r.action == .image || r.action == .contents {
                         Text("Lossy changes apply. The original stays in the project and is not overwritten.").font(.system(size: 10)).foregroundStyle(.orange)
                     }
                 }
@@ -341,10 +341,14 @@ private struct RunStep: View {
                 ProgressView(value: Double(model.done), total: Double(max(1, model.total))).tint(.cyan)
                 Text("\(model.done) of \(model.total) done • \(max(0, model.total - model.done)) remaining").font(.system(size: 12))
                 Text(model.statusLine).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
-                let before = model.results.reduce(Int64(0)) { $0 + $1.originalSize }
-                let after = model.results.reduce(Int64(0)) { $0 + $1.outputSize }
-                Text("Measured so far: \(bytes(before)) → \(bytes(after)) (\(bytes(max(0, before - after))) saved)").font(.system(size: 11, weight: .semibold)).foregroundStyle(.cyan)
-                Text("Failed so far: \(model.results.filter { $0.outcome == .failed }.count)").font(.system(size: 11)).foregroundStyle(.orange)
+                let r = model.results
+                let before = r.reduce(Int64(0)) { $0 + $1.originalSize }
+                let after = r.reduce(Int64(0)) { $0 + $1.outputSize }
+                let elapsed = max(0.001, Date().timeIntervalSince(model.startedAt))
+                Text("Measured so far: \(bytes(before)) → \(bytes(after)) (\(bytes(before - after)) saved)").font(.system(size: 11, weight: .semibold)).foregroundStyle(.cyan)
+                Text("\(r.filter { $0.outcome == .optimized || $0.outcome == .partial }.count) optimized • \(r.filter { $0.outcome == .unchanged }.count) unchanged • \(r.filter { $0.outcome == .skipped }.count) skipped • \(r.filter { $0.outcome == .failed }.count) failed")
+                    .font(.system(size: 11)).foregroundStyle(.white.opacity(0.75))
+                Text("Speed: \(bytes(Int64(Double(before) / elapsed)))/s • stage: \(model.statusLine.isEmpty ? "starting" : "processing")").font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
             }
             Button(role: .destructive) { model.cancelRun() } label: { Text("Cancel safely").frame(maxWidth: .infinity).padding(.vertical, 12) }.buttonStyle(.bordered)
         }
@@ -359,13 +363,14 @@ private struct ResultsStep: View {
         let r = model.results
         let before = r.reduce(Int64(0)) { $0 + $1.originalSize }
         let after = r.reduce(Int64(0)) { $0 + $1.outputSize }
-        let saved = max(0, before - after)
+        let saved = before - after
         VStack(alignment: .leading, spacing: 14) {
             card {
                 Text("Results (measured from files on disk)").font(.system(size: 15, weight: .heavy))
                 Text("\(bytes(before)) → \(bytes(after))").font(.system(size: 22, weight: .heavy, design: .rounded)).foregroundStyle(.cyan)
-                Text("\(bytes(saved)) saved • \(String(format: "%.1f", before > 0 ? Double(saved) / Double(before) * 100 : 0))%").font(.system(size: 12, weight: .semibold))
-                Text("\(r.filter { $0.outcome == .optimized }.count) optimized • \(r.filter { $0.outcome == .unchanged }.count) unchanged • \(r.filter { $0.outcome == .skipped }.count) skipped • \(r.filter { $0.outcome == .failed }.count) failed")
+                Text(saved >= 0 ? "\(bytes(saved)) saved • \(String(format: "%.1f", before > 0 ? Double(saved) / Double(before) * 100 : 0))%"
+                                : "\(bytes(-saved)) larger (only files that converted format)").font(.system(size: 12, weight: .semibold))
+                Text("\(r.filter { $0.outcome == .optimized }.count) optimized • \(r.filter { $0.outcome == .partial }.count) partially • \(r.filter { $0.outcome == .unchanged }.count) unchanged • \(r.filter { $0.outcome == .skipped }.count) skipped • \(r.filter { $0.outcome == .failed }.count) failed")
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
                 Text("\"Verified\" means the output re-opened and passed this app's structural checks. It is not a guarantee the mod works in GTA V — test in a copy of your game.")
                     .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
@@ -376,10 +381,15 @@ private struct ResultsStep: View {
                         Text(f.relativePath).font(.system(size: 12, weight: .bold)).lineLimit(1)
                         Spacer()
                         Text("\(f.outcome.rawValue) • \(f.validation.rawValue)").font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(f.outcome == .failed ? .red : (f.outcome == .optimized ? .green : .white.opacity(0.6)))
+                            .foregroundStyle(f.outcome == .failed ? .red : (f.outcome == .optimized ? .green : (f.outcome == .partial ? .yellow : .white.opacity(0.6))))
                     }
                     Text("\(bytes(f.originalSize)) → \(bytes(f.outputSize))  (\(String(format: "%.2f", f.seconds))s)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
                     Text(f.note).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
+                    if let details = f.details, !details.isEmpty {
+                        DisclosureGroup("\(details.count) inner file(s)") {
+                            ForEach(Array(details.prefix(400).enumerated()), id: \.offset) { Text($0.element).font(.system(size: 9, design: .monospaced)).foregroundStyle(.white.opacity(0.7)).frame(maxWidth: .infinity, alignment: .leading) }
+                        }.font(.system(size: 11, weight: .semibold)).tint(.cyan)
+                    }
                 }
             }
             if let url = model.exportURL {

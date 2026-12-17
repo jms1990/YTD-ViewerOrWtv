@@ -12,6 +12,8 @@ enum StudioProcessingSettings {
     static let swappedMagicKey = "processing.allowSwappedRPFMagic"
     static let hashKey = "processing.hashFiles"
     static let resizeKey = "processing.resizeTexturesWithoutMips"
+    static let convertKey = "processing.convertOpaqueDXT5"
+    static let recompressKey = "processing.losslessRecompress"
     static let edgeChoices = [8192, 4096, 2048, 1024, 512, 256, 128]
 
     static func options(_ d: UserDefaults = .standard) -> UniversalModEngine.Options {
@@ -25,6 +27,8 @@ enum StudioProcessingSettings {
         o.policy.preserveNormalMaps = d.bool(forKey: preserveNormalsKey)
         o.policy.preserveSpecularMaps = d.bool(forKey: preserveSpecularKey)
         o.policy.resample = d.object(forKey: resizeKey) as? Bool ?? true
+        o.policy.convertOpaqueDXT5 = d.object(forKey: convertKey) as? Bool ?? true
+        o.recompressResources = d.object(forKey: recompressKey) as? Bool ?? true
         o.includeEmbeddedTextures = d.object(forKey: embeddedKey) as? Bool ?? true
         o.allowSwappedMagic = d.bool(forKey: swappedMagicKey)
         o.hashFiles = d.object(forKey: hashKey) as? Bool ?? true
@@ -43,6 +47,8 @@ struct ProcessingSettingsSection: View {
     @AppStorage(StudioProcessingSettings.swappedMagicKey) private var swapped = false
     @AppStorage(StudioProcessingSettings.hashKey) private var hashFiles = true
     @AppStorage(StudioProcessingSettings.resizeKey) private var resize = true
+    @AppStorage(StudioProcessingSettings.convertKey) private var convert = true
+    @AppStorage(StudioProcessingSettings.recompressKey) private var recompress = true
 
     var body: some View {
         Section {
@@ -57,6 +63,8 @@ struct ProcessingSettingsSection: View {
                 ForEach([1024, 512, 256, 128], id: \.self) { Text("\($0) px").tag($0) }
             }
             Toggle("Resize textures that have no mipmaps", isOn: $resize)
+            Toggle("Convert fully opaque DXT5 textures to DXT1 (identical pixels, half size)", isOn: $convert)
+            Toggle("Lossless recompression of GTA resources (YDR, YFT, YBN, YMAP…)", isOn: $recompress)
             Toggle("Keep normal maps at full size", isOn: $preserveNormals)
             Toggle("Keep specular maps at full size", isOn: $preserveSpecular)
             Toggle("Include textures embedded in models (YDR/YDD/YFT/YPT)", isOn: $embedded)

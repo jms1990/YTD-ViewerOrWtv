@@ -106,8 +106,10 @@ enum UniversalModEngine {
 
     struct Options {
         var policy: TextureReductionPolicy = {
-            var p = TextureReductionPolicy(maxEdge: 2048); p.resample = true; return p
+            var p = TextureReductionPolicy(maxEdge: 2048); p.resample = true; p.convertOpaqueDXT5 = true; return p
         }()
+        /// Lossless RSC7 re-deflate of every GTA resource (output must inflate to identical bytes).
+        var recompressResources = false
         var allowSwappedMagic = false
         var includeEmbeddedTextures = true
         /// Hard cap for ZIP/OIV expansion (zip-bomb guard).
@@ -306,12 +308,12 @@ enum UniversalModEngine {
         let before = t.chainBytes ?? (data.count - t.dataOffset)
         r.textureCount = 1; r.gpuBytes = before; r.gpuBytesAfter = before
         r.summary = "DDS texture \(t.width)×\(t.height) \(t.formatName), \(t.mipCount) mip(s)"
-        switch DDSTextureReducer.decide(t, name: r.path, dataBytes: data.count - t.dataOffset, policy: options.policy) {
-        case .reduce(let drop, let resample, let w, let h):
-            let after = TextureFormatInfo.chainBytes(format: t.format, width: w, height: h, mips: resample ? 1 : t.mipCount - drop) ?? before
-            r.gpuBytesAfter = after; r.reducibleTextures = 1
-            r.details.append("-> \(w)×\(h)" + (resample ? " (resized, no mipmaps)" : " (largest mips dropped)"))
-        case .keep(let why): r.details.append("Kept: \(why)")
+        // Dry run of the real reducer (nothing is written): exact sizes, including opaque DXT5 -> DXT1.
+        if let red = try? DDSTextureReducer.reduce(data, name: r.path, policy: options.policy) {
+            r.gpuBytesAfter = red.newBytes; r.reducibleTextures = 1
+            r.details.append("-> " + red.summary)
+        } else if case .keep(let why) = DDSTextureReducer.decide(t, name: r.path, dataBytes: data.count - t.dataOffset, policy: options.policy) {
+            r.details.append("Kept: \(why)")
         }
     }
 
@@ -365,6 +367,33 @@ enum UniversalModEngine {
         var inputBytes: Int64 = 0, outputBytes: Int64 = 0
         var gpuBytesBefore = 0, gpuBytesAfter = 0
         var texturesSeen = 0, texturesReduced = 0
+        /// One entry per file examined (packages and their members), with sizes measured on disk.
+        var items: [ItemResult] = []
+        /// Live counters (updated as files are processed).
+        var filesProcessed = 0
+        var bytesMeasured: Int64 = 0, bytesWritten: Int64 = 0
+        /// Top-level totals: sum of the original input file(s) and of the exported file(s), in bytes.
+        var savedBytes: Int64 { inputBytes - outputBytes }
+        var savedPercent: Double { inputBytes > 0 ? Double(savedBytes) / Double(inputBytes) * 100 : 0 }
+        func count(_ s: ItemStatus) -> Int { items.filter { $0.status == s }.count }
+    }
+
+    enum ItemStatus: String, Codable { case optimized = "Optimized", partial = "Partially optimized", unchanged = "Unchanged", skipped = "Skipped", failed = "Failed" }
+
+    struct ItemResult: Identifiable, Codable {
+        var id: String { path }
+        let path: String
+        let category: ModFileCategory
+        var status: ItemStatus
+        let bytesBefore: Int64
+        var bytesAfter: Int64
+        var method: String
+        var notes: [String]
+        let depth: Int
+        let seconds: Double
+        /// Output passed its structural checks (or is byte-identical to the original).
+        var verified: Bool { status != .failed }
+        var saved: Int64 { bytesBefore - bytesAfter }
     }
 
     /// Writes an optimised copy of the mod into `outputDirectory`: a folder becomes a folder, a ZIP/OIV
@@ -400,7 +429,8 @@ enum UniversalModEngine {
             throw YTDError("The original changed during processing; output discarded.")
         }
         if !isDir.boolValue { result.inputBytes = StudioFiles.size(input) }   // compare file to file, not extracted to packed
-        guard !result.changedFiles.isEmpty else {
+        guard !replacedTop.isEmpty else {
+            result.outputBytes = result.inputBytes
             result.log.append("Nothing needed optimising with these settings; no output was written.")
             return result
         }
@@ -424,66 +454,95 @@ enum UniversalModEngine {
             out = StudioFiles.uniqueURL(in: outputDirectory, name: base + (ext.isEmpty ? "" : "." + ext))
             try fm.moveItem(at: staged.appendingPathComponent(files[0].path), to: out)
         }
-        result.outputURL = out
         result.outputBytes = StudioFiles.size(out)
+        if !isDir.boolValue && result.outputBytes >= result.inputBytes && result.gpuBytesAfter >= result.gpuBytesBefore {
+            // Not smaller on disk and no texture memory saved: the original is the better file.
+            try? fm.removeItem(at: out)
+            result.log.append("The rebuilt file was not smaller (\(result.outputBytes) vs \(result.inputBytes) bytes) and saved no texture memory; the original is kept and nothing was exported.")
+            result.outputBytes = result.inputBytes
+            return result
+        }
+        result.outputURL = out
         return result
     }
 
-    /// Optimises one file into `dst`. Returns true when `dst` holds a changed (validated) file, false when
-    /// it holds a byte-identical copy. Packages (ZIP/OIV) are expanded, their members optimised
-    /// recursively and the package rebuilt with the same member paths, so an OIV's assembly.xml still
-    /// refers to the same content/ files.
+    /// Optimises one file into `dst`. Returns true when `dst` holds a changed (validated, not larger) file,
+    /// false when it holds a byte-identical copy of the original. A failure in one file is recorded and the
+    /// original is kept; it never stops the rest of the mod. Packages (ZIP/OIV) are expanded, their members
+    /// optimised recursively and the package rebuilt with the same member paths, so an OIV's assembly.xml
+    /// still refers to the same content/ files.
     static func optimizeFile(_ f: StagedFile, to dst: URL, options: Options, work: URL, depth: Int, cancel: CancelFlag,
                              progress: @escaping Progress, result: inout OptimizeResult) throws -> Bool {
         let fm = FileManager.default
         let cat = ModFileCategory.classify(f.path)
+        let originalBytes = StudioFiles.size(f.url)
         var replaced = false
+        var status = ItemStatus.unchanged
+        var notes: [String] = []
+        var method: [String] = []
+        let started = Date()
+        func fail(_ e: Error) { status = .failed; notes.append(e.localizedDescription) }
+
+        if cancel.isSet { throw ZipError.cancelled }
+        result.filesProcessed += 1
+        result.bytesMeasured += originalBytes
+        progress("Optimising \(f.path)")
         switch cat {
         case .textureDictionary, .modelWithTextures:
-            if cat == .modelWithTextures && !options.includeEmbeddedTextures { break }
-            progress("Optimising \(f.path)")
-            if let data = try? Data(contentsOf: f.url, options: .mappedIfSafe),
-               (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
-               let doc = try? YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) {
-                let plan = doc.planTextureReduction(policy: options.policy)
-                let before = plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
-                result.gpuBytesBefore += before
-                result.texturesSeen += plan.count
-                if plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) {
-                    let red = try studioAutoreleasepool { try doc.reduceTextures(policy: options.policy) }   // re-parses and validates its output
-                    try red.data.write(to: dst, options: .atomic)
-                    let saved = red.entries.filter(\.reduced).reduce(0) { $0 + $1.oldBytes - $1.newBytes }
-                    result.gpuBytesAfter += before - saved
-                    result.texturesReduced += red.entries.filter(\.reduced).count
-                    result.changedFiles.append(f.path); replaced = true
-                    result.log.append("\(f.path): \(red.summary)")
-                    progress("Optimised \(f.path): saved \(ByteCountFormatter.string(fromByteCount: Int64(saved), countStyle: .memory))")
-                } else {
-                    result.gpuBytesAfter += before
-                    if !plan.isEmpty { result.log.append("\(f.path): kept — " + Set(plan.compactMap { if case .keep(let w) = $0.1 { return w }; return nil }).sorted().joined(separator: "; ")) }
-                }
-            } else if cat == .textureDictionary {
-                result.log.append("\(f.path): kept — could not be opened as a PC/Legacy texture dictionary (or too large for this device's memory)")
+            if cat == .modelWithTextures && !options.includeEmbeddedTextures { notes.append("embedded textures disabled in settings"); break }
+            guard let data = try? Data(contentsOf: f.url, options: .mappedIfSafe) else { fail(YTDError("could not be read")); break }
+            if let h = RSC7Header.read(data), h.virtualSize > StudioMemory.maxInMemoryResourceBytes {
+                status = .skipped; notes.append("too large to open safely in this device's memory (\(h.virtualSize) bytes inflated)"); break
+            }
+            let doc: YTDDocument
+            do { doc = try YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) }
+            catch {
+                if cat == .textureDictionary { status = .skipped; notes.append("not a PC/Legacy texture dictionary this app can parse (\(error.localizedDescription))") }
+                else { notes.append("no embedded texture dictionary found") }
+                break
+            }
+            let plan = doc.planTextureReduction(policy: options.policy)
+            let before = plan.reduce(0) { $0 + ($1.0.estimatedGPUBytes ?? $1.0.data.count) }
+            result.gpuBytesBefore += before
+            result.texturesSeen += plan.count
+            let keptReasons = Set(plan.compactMap { if case .keep(let w) = $0.1 { return w }; return nil })
+            guard plan.contains(where: { if case .reduce = $0.1 { return true }; return false }) else {
+                result.gpuBytesAfter += before
+                if !keptReasons.isEmpty { notes.append("all \(plan.count) texture(s) kept: " + keptReasons.sorted().joined(separator: "; ")) }
+                break
+            }
+            do {
+                let red = try studioAutoreleasepool { try doc.reduceTextures(policy: options.policy) }   // re-parses and validates its output
+                let reduced = red.entries.filter(\.reduced)
+                let saved = reduced.reduce(0) { $0 + $1.oldBytes - $1.newBytes }
+                try red.data.write(to: dst, options: .atomic)
+                result.gpuBytesAfter += before - saved
+                result.texturesReduced += reduced.count
+                replaced = true
+                status = reduced.count == plan.count ? .optimized : .partial
+                method.append(reduced.contains { $0.format.contains("→ DXT1") } ? "mip drop / resize / opaque DXT5→DXT1" : "mip drop / resize")
+                notes.append(red.summary)
+                if reduced.count < plan.count { notes.append("\(plan.count - reduced.count) texture(s) preserved byte-for-byte: " + keptReasons.sorted().joined(separator: "; ")) }
+            } catch {
+                result.gpuBytesAfter += before
+                fail(error); notes.append("original kept")
             }
         case .image where f.url.pathExtension.lowercased() == "dds":
-            if StudioFiles.size(f.url) <= Int64(StudioMemory.maxInMemoryResourceBytes),
-               let data = try? Data(contentsOf: f.url, options: .mappedIfSafe), let t = DDSTexture.parse(data) {
-                let before = t.chainBytes ?? (data.count - t.dataOffset)
-                result.gpuBytesBefore += before; result.texturesSeen += 1
-                do {
-                    if let red = try DDSTextureReducer.reduce(data, name: f.path, policy: options.policy) {
-                        try red.data.write(to: dst, options: .atomic)
-                        result.gpuBytesAfter += red.newBytes; result.texturesReduced += 1
-                        result.changedFiles.append(f.path); replaced = true
-                        result.log.append("\(f.path): DDS \(red.summary)")
-                    } else {
-                        result.gpuBytesAfter += before
-                        if case .keep(let why) = DDSTextureReducer.decide(t, name: f.path, dataBytes: data.count - t.dataOffset, policy: options.policy) {
-                            result.log.append("\(f.path): kept — \(why)")
-                        }
-                    }
-                } catch { result.gpuBytesAfter += before; result.log.append("\(f.path): kept — \(error.localizedDescription)") }
-            }
+            guard originalBytes <= Int64(StudioMemory.maxInMemoryResourceBytes),
+                  let data = try? Data(contentsOf: f.url, options: .mappedIfSafe) else { status = .skipped; notes.append("could not be read or too large"); break }
+            guard let t = DDSTexture.parse(data) else { status = .skipped; notes.append("not a valid DDS file (extension does not match contents)"); break }
+            let before = t.chainBytes ?? (data.count - t.dataOffset)
+            result.gpuBytesBefore += before; result.texturesSeen += 1
+            do {
+                if let red = try DDSTextureReducer.reduce(data, name: f.path, policy: options.policy) {
+                    try red.data.write(to: dst, options: .atomic)
+                    result.gpuBytesAfter += red.newBytes; result.texturesReduced += 1
+                    replaced = true; status = .optimized; method.append("DDS"); notes.append(red.summary)
+                } else {
+                    result.gpuBytesAfter += before
+                    if case .keep(let why) = DDSTextureReducer.decide(t, name: f.path, dataBytes: data.count - t.dataOffset, policy: options.policy) { notes.append(why) }
+                }
+            } catch { result.gpuBytesAfter += before; fail(error); notes.append("original kept") }
         case .archive:
             progress("Optimising archive \(f.path)")
             var o = RPFTexturePipeline.Options()
@@ -495,29 +554,81 @@ enum UniversalModEngine {
                 let before = rep.scan.ytds.reduce(0) { $0 + $1.textures.reduce(0) { $0 + $1.bytes } }
                 result.gpuBytesBefore += before
                 result.gpuBytesAfter += before - rep.textureBytesSaved
-                result.texturesSeen += rep.scan.ytds.reduce(0) { $0 + $1.textures.count }
+                let seen = rep.scan.ytds.reduce(0) { $0 + $1.textures.count }
+                result.texturesSeen += seen
                 result.texturesReduced += rep.reducedTextures
                 let kept = Set(rep.scan.ytds.flatMap { $0.textures.compactMap(\.keepReason) })
-                if rep.outputURL == nil && !kept.isEmpty { result.log.append("\(f.path): kept — " + kept.sorted().joined(separator: "; ")) }
-                for y in rep.scan.ytds where y.parseError != nil { result.log.append("\(f.path)/\(y.path): kept — \(y.parseError!)") }
-                for sk in rep.scan.skipped.prefix(20) { result.log.append("\(f.path): \(sk)") }
+                for y in rep.scan.ytds where y.parseError != nil { notes.append("\(y.path): kept — \(y.parseError!)") }
+                for sk in rep.scan.skipped.prefix(20) { notes.append(sk) }
                 if let out = rep.outputURL {
                     try fm.moveItem(at: out, to: dst); replaced = true
-                    result.changedFiles.append(f.path)
-                    result.log.append("\(f.path): \(rep.reducedTextures) texture(s) reduced, rebuilt \(rep.rebuilt.joined(separator: ", "))")
-                }
-            } catch { result.log.append("\(f.path): preserved (\(error.localizedDescription))") }
+                    status = rep.reducedTextures == seen ? .optimized : .partial
+                    method.append("RPF rebuild")
+                    notes.append("\(rep.reducedTextures) of \(seen) texture(s) reduced, rebuilt \(rep.rebuilt.joined(separator: ", "))")
+                } else if !kept.isEmpty { notes.append("all \(seen) texture(s) kept: " + kept.sorted().joined(separator: "; ")) }
+                else if seen == 0 { notes.append("no texture dictionaries inside (or members encrypted)") }
+            } catch ZipError.cancelled { throw ZipError.cancelled }
+            catch { fail(error); notes.append("original kept") }
         case .package where depth < maxPackageDepth:
-            do { replaced = try optimizePackage(f, to: dst, options: options, work: work, depth: depth, cancel: cancel, progress: progress, result: &result) }
+            do {
+                replaced = try optimizePackage(f, to: dst, options: options, work: work, depth: depth, cancel: cancel, progress: progress, result: &result)
+                if replaced { status = .optimized; method.append(f.url.pathExtension.lowercased() == "oiv" ? "OIV rebuild" : "ZIP rebuild") }
+                else { notes.append("no member could be optimised") }
+            }
             catch ZipError.cancelled { throw ZipError.cancelled }
-            catch { result.log.append("\(f.path): preserved (\(error.localizedDescription))") }
-        default: break
+            catch { fail(error); notes.append("original kept") }
+        default:
+            notes.append(cat == .plugin || cat == .script ? "code and configuration are never rewritten" : "no safe optimisation for this type")
+        }
+
+        // Lossless RSC7 recompression: the new stream must inflate to the identical resource bytes.
+        if options.recompressResources, status != .failed, cat != .archive, cat != .package {
+            let source = replaced ? dst : f.url
+            if let data = try? Data(contentsOf: source), RSC7Header.read(data) != nil {
+                if let smaller = RSC7Recompressor.recompress(data) {
+                    do {
+                        try smaller.write(to: dst, options: .atomic)
+                        if !replaced { status = .optimized }
+                        replaced = true; method.append("lossless RSC7 recompression")
+                    } catch { notes.append("recompression not written: \(error.localizedDescription)") }
+                }
+            }
+        }
+
+        // Never keep an output that is larger than the original file.
+        if replaced, StudioFiles.size(dst) >= originalBytes, cat != .textureDictionary, cat != .modelWithTextures, cat != .image {
+            notes.append("rebuilt file was not smaller (\(StudioFiles.size(dst)) vs \(originalBytes) bytes); original kept")
+            replaced = false; status = .unchanged
+        } else if replaced, StudioFiles.size(dst) > originalBytes {
+            // Texture files: the GPU saving is real even if deflate makes the file a few bytes larger; keep
+            // the original only when the file grew, so disk size never increases.
+            notes.append("rebuilt file was larger on disk (\(StudioFiles.size(dst)) vs \(originalBytes) bytes); original kept")
+            replaced = false; status = .unchanged
         }
         if !replaced {
             if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
             try fm.copyItem(at: f.url, to: dst)
             result.preservedFiles += 1
+            if status == .optimized || status == .partial { status = .unchanged }
+            if cat == .package {
+                // Members optimised inside a package that was not rebuilt are not in the output.
+                let prefix = f.path + "/"
+                for i in result.items.indices where result.items[i].path.hasPrefix(prefix) && (result.items[i].status == .optimized || result.items[i].status == .partial) {
+                    result.items[i].status = .unchanged
+                    result.items[i].bytesAfter = result.items[i].bytesBefore
+                    result.items[i].notes.append("package was not rebuilt, so the original member is kept")
+                }
+                result.changedFiles.removeAll { $0.hasPrefix(prefix) }
+            }
+        } else {
+            result.changedFiles.append(f.path)
         }
+        let outBytes = StudioFiles.size(dst)
+        result.bytesWritten += outBytes
+        result.items.append(ItemResult(path: f.path, category: cat, status: status, bytesBefore: originalBytes, bytesAfter: outBytes,
+                                       method: method.joined(separator: " + "), notes: notes, depth: depth,
+                                       seconds: Date().timeIntervalSince(started)))
+        if !notes.isEmpty { result.log.append("\(f.path): " + (status == .optimized || status == .partial ? "" : "\(status.rawValue.lowercased()) — ") + notes.joined(separator: "; ")) }
         return replaced
     }
 
@@ -575,7 +686,6 @@ enum UniversalModEngine {
                 try? fm.removeItem(at: dst); throw YTDError("rebuilt OIV no longer resolves its content files")
             }
         }
-        result.changedFiles.append(f.path)
         result.log.append("\(f.path): rebuilt with \(changed.count) optimised member(s), \(staged.count - changed.count) unchanged")
         return true
     }

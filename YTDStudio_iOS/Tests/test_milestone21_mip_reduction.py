@@ -64,7 +64,9 @@ class SwiftContract(unittest.TestCase):
     def test_engine_and_slimmer_use_the_new_path_and_ui_exposes_it(self):
         core = (SRC / "ModOptimizerCore.swift").read_text()
         self.assertIn("reduceTextures(policy:", core); self.assertIn("planTextureReduction", core)
-        self.assertIn("maxTextureEdge: settings.textureMaxEdge", core)
+        # Archives/packages now go through UniversalModEngine with the same texture limit.
+        self.assertIn("o.policy.maxEdge = textureMaxEdge ?? 16384", core)
+        self.assertIn("UniversalModEngine.optimize(", core)
         self.assertIn("reduceTextures(policy:", (SRC / "ModSlimmerView.swift").read_text())
         self.assertIn("textureMaxEdgeOverride", (SRC / "ModOptimizerView.swift").read_text())
 

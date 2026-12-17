@@ -355,7 +355,8 @@ check(oz.entries.count == 7, "optimise: every file exported")
 check(try oz.data(oz.entry("stream/michael_de_santa.ybn")!) == (try Data(contentsOf: michael.appendingPathComponent("michael_de_santa.ybn"))), "optimise: collision byte-identical")
 let oy = try oz.data(oz.entry("stream/michael_de_santa.ytd")!)
 check(try YTDDocument.open(url: mURL, data: oy).textures[0].width == 256, "optimise: YTD reduced and parses")
-let noop = try UniversalModEngine.optimize(modZip, outputDirectory: tmp.appendingPathComponent("noop"), options: UniversalModEngine.Options())
+var noopOpts = UniversalModEngine.Options(); noopOpts.policy.convertOpaqueDXT5 = false
+let noop = try UniversalModEngine.optimize(modZip, outputDirectory: tmp.appendingPathComponent("noop"), options: noopOpts)
 check(noop.outputURL == nil, "optimise: nothing written when nothing changes")
 
 // Folder input -> ZIP output with the same layout.
@@ -448,8 +449,136 @@ let ddsRep = try UniversalModEngine.analyze(ddsZip, options: ddsOpts)
 check(ddsRep.reducibleTextures == 2 && ddsRep.gpuBytes > ddsRep.gpuBytesAfter, "analysis: loose DDS counted")
 let ddsOpt = try UniversalModEngine.optimize(ddsZip, outputDirectory: tmp.appendingPathComponent("ddsout"), options: ddsOpts)
 check(ddsOpt.texturesReduced == 2 && ddsOpt.texturesSeen == 3 && ddsOpt.gpuBytesAfter < ddsOpt.gpuBytesBefore, "optimise: loose DDS reduced, totals non-zero")
-check(ddsOpt.log.contains { $0.hasPrefix("textures/bc7.dds: kept") }, "optimise: reason logged for kept file")
+check(ddsOpt.items.contains { $0.path == "textures/bc7.dds" && $0.status == .unchanged && !$0.notes.isEmpty }, "optimise: reason recorded for kept file")
 check(ddsOpt.outputBytes < ddsOpt.inputBytes, "optimise: output ZIP smaller than input ZIP")
+
+// MARK: Opaque DXT5 -> DXT1 (identical decode)
+print("== Opaque DXT5 -> DXT1 conversion")
+func decodeColorBlock(_ b: [UInt8], _ o: Int, fourColor: Bool?) -> [[Int]] {
+    let c0 = Int(b[o]) | Int(b[o + 1]) << 8, c1 = Int(b[o + 2]) | Int(b[o + 3]) << 8
+    func rgb(_ c: Int) -> [Int] {
+        let r: Int = ((c >> 11) & 31) * 255 / 31
+        let g: Int = ((c >> 5) & 63) * 255 / 63
+        let b: Int = (c & 31) * 255 / 31
+        return [r, g, b]
+    }
+    let a = rgb(c0), z = rgb(c1)
+    let four = fourColor ?? (c0 > c1)
+    var pal: [[Int]] = [a + [255], z + [255]]
+    if four {
+        var p2: [Int] = [], p3: [Int] = []
+        for k in 0..<3 { p2.append((2 * a[k] + z[k]) / 3); p3.append((a[k] + 2 * z[k]) / 3) }
+        pal.append(p2 + [255]); pal.append(p3 + [255])
+    } else {
+        var p2: [Int] = []
+        for k in 0..<3 { p2.append((a[k] + z[k]) / 2) }
+        pal.append(p2 + [255]); pal.append([0, 0, 0, 0])
+    }
+    let idx = Int(b[o + 4]) | Int(b[o + 5]) << 8 | Int(b[o + 6]) << 16 | Int(b[o + 7]) << 24
+    return (0..<16).map { pal[(idx >> (2 * $0)) & 3] }
+}
+var rng = SystemRandomNumberGenerator()
+var dxt5Blocks = [UInt8]()
+for i in 0..<512 {
+    var blk = [UInt8](repeating: 0, count: 16)
+    blk[0] = 255; blk[1] = 255                                          // a0 == a1 == 255, indices 0 -> opaque
+    for k in 8..<16 { blk[k] = UInt8.random(in: 0...255, using: &rng) }
+    if i % 7 == 0 { blk[10] = blk[8]; blk[11] = blk[9] }                 // c0 == c1 case
+    if i % 5 == 0 { blk[0] = 255; blk[1] = 10; for k in 2..<8 { blk[k] = 0 } } // a0 > a1, all indices 0 -> 255
+    dxt5Blocks += blk
+}
+let d5 = Data(dxt5Blocks)
+check(TextureReduction.dxt5IsOpaque(d5), "opaque DXT5 detected")
+let d1 = [UInt8](TextureReduction.dxt5ToDXT1(d5))
+var identical = d1.count == d5.count / 2
+for i in 0..<512 where identical {
+    let before = decodeColorBlock(dxt5Blocks, i * 16 + 8, fourColor: true)    // DXT5 colour is always 4-colour
+    let after = decodeColorBlock(d1, i * 8, fourColor: nil)
+    identical = before == after
+}
+check(identical, "DXT1 output decodes to identical RGBA for all 512 random blocks (incl. swapped and equal endpoints)")
+var notOpaque = dxt5Blocks; notOpaque[2] = 0b110   // a0 == a1 == 255 -> 6-value mode: index 6 decodes to alpha 0
+check(!TextureReduction.dxt5IsOpaque(Data(notOpaque)), "alpha index 6 in 6-value mode detected as transparent")
+var halfAlpha = dxt5Blocks; halfAlpha[0] = 128; halfAlpha[1] = 128
+check(!TextureReduction.dxt5IsOpaque(Data(halfAlpha)), "alpha 128 detected as transparent")
+// DDS path: opaque DXT5 within the size limit is converted; a transparent one is not.
+func ddsWith(_ body: [UInt8], w: Int, h: Int) -> Data { var d = makeDDS(width: w, height: h, mips: 1, fourCC: 0x35545844); d.replaceSubrange(128..<d.count, with: body); return d }
+var convPolicy = TextureReductionPolicy(maxEdge: 2048); convPolicy.convertOpaqueDXT5 = true
+let opaqueDDS = ddsWith(Array(dxt5Blocks.prefix(256 * 16)), w: 64, h: 64)
+let conv = try DDSTextureReducer.reduce(opaqueDDS, name: "diffuse.dds", policy: convPolicy)
+check(conv?.converted == true && DDSTexture.parse(conv!.data)?.format == 0x31545844 && conv!.data.count == 128 + 256 * 8, "DDS opaque DXT5 -> DXT1, half size")
+check(try DDSTextureReducer.reduce(ddsWith(Array(halfAlpha.prefix(256 * 16)), w: 64, h: 64), name: "glass.dds", policy: convPolicy) == nil, "DDS with real alpha keeps DXT5")
+// YTD path: every DXT5 texture of the real sample is checked for opacity; converted ones must re-parse as DXT1.
+let mDoc = try YTDDocument.open(url: mURL, data: mData)
+let opaqueIDs = mDoc.textures.filter { $0.format == 0x35545844 && TextureReduction.dxt5IsOpaque($0.data) }.map(\.id)
+if opaqueIDs.isEmpty {
+    print("  note: the real sample has no opaque DXT5 texture; YTD conversion exercised only via synthetic data")
+} else {
+    let r = try mDoc.reduceTextures(policy: convPolicy)
+    let re = try YTDDocument.open(url: mURL, data: r.data)
+    check(opaqueIDs.allSatisfy { id in re.textures.first { $0.id == id }?.format == 0x31545844 }, "YTD: opaque DXT5 textures re-parse as DXT1")
+    check(zip(mDoc.textures, re.textures).allSatisfy { opaqueIDs.contains($0.0.id) || $0.0.data == $0.1.data }, "YTD: other textures byte-identical")
+}
+
+// MARK: Size accounting and robustness
+print("== Size accounting, corrupt / empty / misleading files, failure isolation")
+let mixZip = file("mixed.zip")
+let mx = try ZipArchiveWriter(creating: mixZip)
+try mx.add(path: "tiny.txt", data: Data(repeating: 0x41, count: 37))
+try mx.add(path: "empty.ini", data: Data())
+try mx.add(path: "broken.ytd", data: Data([0x52, 0x53, 0x43, 0x37]) + Data(repeating: 0xEE, count: 600))
+try mx.add(path: "really_a_png.ytd", data: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) + Data(repeating: 1, count: 100))
+try mx.add(path: "fake.dds", data: Data("not a dds".utf8))
+try mx.add(path: "good/blood_decal.dds", data: ddsMips)
+try mx.add(path: "good/michael.ytd", data: mData)
+_ = try mx.finish()
+var mixOpts = UniversalModEngine.Options(); mixOpts.policy.maxEdge = 256
+let mix = try UniversalModEngine.optimize(mixZip, outputDirectory: tmp.appendingPathComponent("mixout"), options: mixOpts)
+func item(_ p: String) -> UniversalModEngine.ItemResult? { mix.items.first { $0.path == p } }
+check(item("tiny.txt")?.bytesBefore == 37 && item("tiny.txt")?.bytesAfter == 37 && item("tiny.txt")?.status == .unchanged, "37-byte file measured exactly (never 0)")
+check(item("empty.ini")?.bytesBefore == 0 && item("empty.ini")?.status == .unchanged, "empty file measured as 0 and unchanged")
+check(item("broken.ytd")?.status == .skipped && item("really_a_png.ytd")?.status == .skipped && item("fake.dds")?.status == .skipped, "corrupt / misleading files skipped, not optimised")
+check(item("good/blood_decal.dds")?.status == .optimized && item("good/michael.ytd")?.status != .failed, "valid files still optimised next to broken ones")
+check(mix.inputBytes == StudioFiles.size(mixZip) && mix.outputBytes == StudioFiles.size(mix.outputURL!), "totals are the real input/output file sizes")
+check(mix.savedBytes == mix.inputBytes - mix.outputBytes && abs(mix.savedPercent - Double(mix.savedBytes) / Double(mix.inputBytes) * 100) < 1e-9, "saved bytes and percent computed from measured sizes")
+check(mix.count(.optimized) + mix.count(.partial) == mix.changedFiles.count, "optimised count matches changed files (skipped/failed never counted)")
+let mixOut = try ZipArchiveReader(url: mix.outputURL!)
+check(Set(mixOut.entries.filter { !$0.isDirectory }.map(\.path)) == Set(mix.items.map(\.path)), "no file disappeared from the export")
+check(try mixOut.data(mixOut.entry("broken.ytd")!) == Data([0x52, 0x53, 0x43, 0x37]) + Data(repeating: 0xEE, count: 600), "skipped file exported byte-for-byte")
+
+// Lossless RSC7 recompression: output inflates to identical resource bytes, collision data untouched in meaning.
+var rcOpts = UniversalModEngine.Options(); rcOpts.recompressResources = true; rcOpts.policy.convertOpaqueDXT5 = false
+let rcZip = file("rc.zip"); let rcw = try ZipArchiveWriter(creating: rcZip)
+let ybnData = try Data(contentsOf: michael.appendingPathComponent("michael_de_santa.ybn"))
+try rcw.add(path: "x.ybn", data: ybnData); _ = try rcw.finish()
+let rc = try UniversalModEngine.optimize(rcZip, outputDirectory: tmp.appendingPathComponent("rcout"), options: rcOpts)
+if let out = rc.outputURL {
+    let z = try ZipArchiveReader(url: out); let nb = try z.data(z.entry("x.ybn")!)
+    let inflatedNew = try YTDDocument.inflateRaw(nb.subdata(in: 16..<nb.count))
+    let inflatedOld = try YTDDocument.inflateRaw(ybnData.subdata(in: 16..<ybnData.count))
+    check(nb.count < ybnData.count && inflatedNew == inflatedOld, "RSC7 recompression is lossless and smaller")
+} else {
+    check(rc.items.first?.status == .unchanged, "RSC7 already optimally compressed: kept unchanged")
+}
+
+// 100 MB archive: sizes measured from disk, savings computed exactly.
+print("== 100 MB archive size accounting")
+let big100Zip = file("big100.zip")
+let bw100 = try ZipArchiveWriter(creating: big100Zip)
+var noise = [UInt8](repeating: 0, count: 100 << 20)
+var x: UInt64 = 0x9E3779B97F4A7C15
+for i in stride(from: 0, to: noise.count, by: 8) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; withUnsafeBytes(of: x) { for k in 0..<8 { noise[i + k] = $0[k] } } }
+try bw100.add(path: "audio/stream.awc", data: Data(noise), compress: false)
+try bw100.add(path: "stream/michael.ytd", data: mData)
+_ = try bw100.finish()
+var big100Opts = UniversalModEngine.Options(); big100Opts.policy.maxEdge = 256
+let big100 = try UniversalModEngine.optimize(big100Zip, outputDirectory: tmp.appendingPathComponent("bigout"), options: big100Opts)
+check(big100.inputBytes == StudioFiles.size(big100Zip) && big100.inputBytes > 100 << 20, "100 MB source measured from disk")
+check(big100.items.first { $0.path == "audio/stream.awc" }?.bytesBefore == Int64(100 << 20), "inner 100 MiB member measured exactly")
+check(big100.outputURL != nil && big100.outputBytes == StudioFiles.size(big100.outputURL!) && big100.outputBytes < big100.inputBytes, "output measured after writing and smaller")
+check(big100.savedBytes == big100.inputBytes - big100.outputBytes, "saved bytes exact on a 100 MB archive")
+check(big100.items.first { $0.path == "audio/stream.awc" }?.status == .unchanged, "audio kept unchanged (not counted as optimised)")
+noise = []
 
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)
