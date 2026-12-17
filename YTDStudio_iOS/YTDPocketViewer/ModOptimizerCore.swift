@@ -246,6 +246,10 @@ extension ModAnalyzer {
             if !inner.isEmpty { parts.append("\(inner.count) inner file(s)") }
             parts.append("\(textures) texture(s), \(reducible) reducible")
             if report.gpuBytes > 0 { parts.append("texture memory (est.) \(mb(report.gpuBytes)) → \(mb(report.gpuBytesAfter))") }
+            if report.declaredBytes > 0 {
+                parts.append("graphics memory the game allocates \(mb(report.declaredBytes)) → \(mb(report.declaredBytesAfter))"
+                             + (report.declaredBytesAfter >= report.declaredBytes ? " (NOT reduced with these settings)" : ""))
+            }
             let encrypted = report.files.filter { $0.warnings.contains { $0.contains("Encrypted") } }.count
             if encrypted > 0 { parts.append("\(encrypted) encrypted member(s) preserved") }
             rec.contents = parts.joined(separator: " • ")
@@ -293,6 +297,9 @@ struct FileResult: Identifiable, Codable {
     let seconds: Double
     /// Per-inner-file results (packages, archives): "path: before -> after, status, notes". nil for old records.
     var details: [String]? = nil
+    /// Graphics memory declared by the texture dictionaries' page flags (what the game allocates), before / after.
+    var declaredBefore: Int? = nil
+    var declaredAfter: Int? = nil
     var saved: Int64 { max(0, originalSize - outputSize) }
 }
 
@@ -362,6 +369,21 @@ enum ModOptimizerEngine {
         return results
     }
 
+    /// One line per inner file (sizes on disk, status, method, notes), then one line per texture with its
+    /// before/after properties as re-read from the written file.
+    static func detailLines(_ i: UniversalModEngine.ItemResult) -> [String] {
+        func size(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
+        var line = "\(i.path): \(size(i.bytesBefore)) → \(size(i.bytesAfter)) • \(i.status.rawValue)"
+        if !i.method.isEmpty { line += " • \(i.method)" }
+        if let b = i.declaredBefore, let a = i.declaredAfter {
+            line += " • game graphics memory \(GraphicsBudget.mb(b)) → \(GraphicsBudget.mb(a))" + (a >= b ? " (not reduced)" : "")
+        }
+        if let b = i.gpuBefore, let a = i.gpuAfter { line += " • texture memory (est.) \(GraphicsBudget.mb(b)) → \(GraphicsBudget.mb(a))" }
+        if !i.notes.isEmpty { line += " — " + i.notes.joined(separator: "; ") }
+        let textures = (i.textures ?? []).sorted { $0.bytesBefore > $1.bytesBefore }
+        return [line] + textures.prefix(200).map { "    " + $0.line }
+    }
+
     private static func processOne(_ rec: AnalysisRecord, settings: OptimizationSettings, outputRoot: URL, start: Date) -> FileResult {
         let fm = FileManager.default
         let target = outputRoot.appendingPathComponent(rec.relativePath)
@@ -426,18 +448,19 @@ enum ModOptimizerEngine {
                 let tmp = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Opt-\(UUID().uuidString)", isDirectory: true)
                 defer { try? fm.removeItem(at: tmp) }
                 let r = try UniversalModEngine.optimize(rec.url, outputDirectory: tmp, options: settings.engineOptions)
-                let details = r.items.map { i -> String in
-                    "\(i.path): \(ByteCountFormatter.string(fromByteCount: i.bytesBefore, countStyle: .file)) → \(ByteCountFormatter.string(fromByteCount: i.bytesAfter, countStyle: .file)) • \(i.status.rawValue)"
-                        + (i.method.isEmpty ? "" : " • \(i.method)") + (i.notes.isEmpty ? "" : " — " + i.notes.joined(separator: "; "))
-                }
+                let details = r.items.flatMap(Self.detailLines)
                 func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
                 let budgetNote = r.overBudgetBefore > 0 ? "over graphics budget \(r.overBudgetBefore) → \(r.overBudgetAfter) file(s), \(r.alternativesUsed) lower-resolution copy(ies) used; " : ""
-                let summary = "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; texture memory (est.) \(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter)); " + budgetNote
+                let declaredNote = r.declaredBefore == 0 ? "" : (r.declaredAfter < r.declaredBefore
+                    ? "graphics memory the game allocates \(mb(r.declaredBefore)) → \(mb(r.declaredAfter)); "
+                    : "graphics memory the game allocates NOT reduced (\(mb(r.declaredBefore))) — a smaller file alone does not lower it; ")
+                let summary = "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; " + declaredNote + "texture memory (est.) \(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter)); " + budgetNote
                     + "\(r.count(.optimized) + r.count(.partial)) optimized, \(r.count(.unchanged)) unchanged, \(r.count(.skipped)) skipped, \(r.count(.failed)) failed"
                 guard let out = r.outputURL else {
                     try copyOriginal()
                     var res = result(.unchanged, .verified, summary + ". " + (r.log.last ?? "No smaller valid output; original kept."), at: target)
                     res.details = details
+                    if r.declaredBefore > 0 { res.declaredBefore = r.declaredBefore; res.declaredAfter = r.declaredBefore }
                     return res
                 }
                 try? fm.removeItem(at: target)
@@ -446,6 +469,7 @@ enum ModOptimizerEngine {
                 var res = result(anyFailed ? .partial : .optimized, .verified,
                                  summary + ". Every changed file was re-opened and checked; preserved files are SHA-256 identical.", at: target)
                 res.details = details
+                if r.declaredBefore > 0 { res.declaredBefore = r.declaredBefore; res.declaredAfter = r.declaredAfter }
                 return res
 
             case .image:

@@ -53,6 +53,9 @@ struct ModFileReport: Identifiable {
     var gpuBytes = 0
     /// Estimated GPU bytes after applying the current policy (equal to gpuBytes when nothing changes).
     var gpuBytesAfter = 0
+    /// Graphics memory declared by the RSC7 page flags (what the game allocates), now / after the policy.
+    var declaredBytes = 0
+    var declaredBytesAfter = 0
     var reducibleTextures = 0
     /// Graphics-memory budget checks (texture dictionaries only; nil when no budget is set).
     var overBudget: Bool? = nil
@@ -69,6 +72,8 @@ struct ModAnalysisReport {
     var totalBytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
     var gpuBytes: Int { files.reduce(0) { $0 + $1.gpuBytes } }
     var gpuBytesAfter: Int { files.reduce(0) { $0 + $1.gpuBytesAfter } }
+    var declaredBytes: Int { files.reduce(0) { $0 + $1.declaredBytes } }
+    var declaredBytesAfter: Int { files.reduce(0) { $0 + $1.declaredBytesAfter } }
     var reducibleTextures: Int { files.reduce(0) { $0 + $1.reducibleTextures } }
     var overBudgetFiles: [ModFileReport] { files.filter { $0.overBudget == true } }
     var stillOverBudgetFiles: [ModFileReport] { files.filter { $0.overBudget == true && $0.fitsAfter == false } }
@@ -84,7 +89,8 @@ struct ModAnalysisReport {
         s += "Files: \(files.count), total \(mb(Int(totalBytes)))\n\n"
         s += "Estimated texture GPU memory: \(mb(gpuBytes)) -> \(mb(gpuBytesAfter)) with the selected policy "
         s += "(\(reducibleTextures) texture(s) reducible). Estimates are computed from width, height, format and mip count; "
-        s += "they are not runtime measurements.\n\n"
+        s += "they are not runtime measurements.\n"
+        s += "Declared graphics memory (RSC7 page flags, what the game allocates): \(mb(declaredBytes)) -> \(mb(declaredBytesAfter)).\n\n"
         for (c, n) in counts { s += "- \(c.rawValue): \(n)\n" }
         if !duplicates.isEmpty { s += "\n## Duplicate files (identical SHA-256)\n" + duplicates.map { "- " + $0.joined(separator: ", ") }.joined(separator: "\n") + "\n" }
         if !unresolvedDependencies.isEmpty {
@@ -295,8 +301,12 @@ enum UniversalModEngine {
         let doc: YTDDocument
         let policy: TextureReductionPolicy
         let alternative: TextureAlternativeIndex.Candidate?
+        /// Estimated texture memory before / after.
         let originalBytes: Int
         let afterBytes: Int
+        /// Budget figures (larger of estimate and declared page memory) before / after.
+        let requiredBefore: Int
+        let requiredAfter: Int
         let fits: Bool?
         let category: TextureUseCategory
         let rejected: [String]
@@ -315,10 +325,11 @@ enum UniversalModEngine {
         var alt: TextureAlternativeIndex.Candidate? = nil
         var rejected: [String] = []
         let original = GraphicsBudget.estimatedBytes(doc)
-        if !embedded, options.budget.useLowerResolutionAlternatives, let limit = options.budget.perFileBytes, original > limit,
+        let required = GraphicsBudget.requiredBytes(doc)
+        if !embedded, options.budget.useLowerResolutionAlternatives, let limit = options.budget.perFileBytes, required > limit,
            let index = options.alternatives {
             let names = Set(doc.textures.map { $0.name.lowercased() })
-            if let c = index.alternative(forPath: path, textureNames: names, currentBytes: original, budget: limit),
+            if let c = index.alternative(forPath: path, textureNames: names, currentBytes: required, budget: limit),
                let data = try? Data(contentsOf: c.url, options: .mappedIfSafe), let d = try? YTDDocument.open(url: c.url, data: data) {
                 source = d; alt = c
             }
@@ -326,6 +337,7 @@ enum UniversalModEngine {
         }
         let decision = GraphicsBudget.decide(for: source, path: path, base: options.policy, budget: options.budget)
         return BudgetPlan(doc: source, policy: decision.policy, alternative: alt, originalBytes: original, afterBytes: decision.after,
+                          requiredBefore: required, requiredAfter: decision.requiredAfter,
                           fits: decision.fits, category: decision.category, rejected: rejected)
     }
 
@@ -342,6 +354,11 @@ enum UniversalModEngine {
             r.textureCount = doc.textures.count
             r.gpuBytes = bp.originalBytes
             r.gpuBytesAfter = bp.afterBytes
+            r.declaredBytes = doc.declaredGraphicsBytes
+            r.declaredBytesAfter = bp.alternative == nil ? doc.predictedDeclaredGraphics(after: plan) : bp.doc.predictedDeclaredGraphics(after: plan)
+            if let why = doc.repackBlocker(), !plan.allSatisfy({ if case .keep = $0.1 { return true }; return false }) {
+                r.warnings.append("Declared graphics memory cannot shrink for this file (\(why)); only the texture data gets smaller.")
+            }
             r.reducibleTextures = bp.alternative != nil ? doc.textures.count : plan.filter { if case .reduce = $0.1 { return true }; return false }.count
             if let alt = bp.alternative {
                 r.alternativePath = alt.path
@@ -357,16 +374,17 @@ enum UniversalModEngine {
                     r.details.append("\(t.name): \(t.width)×\(t.height) \(t.formatName), \(t.mipLevels) mips — kept (\(why))")
                 }
             }
-            if let limit = options.budget.perFileBytes, !embedded || bp.originalBytes > limit {
-                r.overBudget = bp.originalBytes > limit
+            if let limit = options.budget.perFileBytes, !embedded || bp.requiredBefore > limit {
+                r.overBudget = bp.requiredBefore > limit
                 r.fitsAfter = bp.fits
-                if bp.originalBytes > limit {
-                    r.warnings.append("\(r.path) needs \(GraphicsBudget.mb(bp.originalBytes)) of graphics memory (est.), above the \(GraphicsBudget.mb(limit)) budget"
-                        + (bp.fits == true ? "; after optimisation \(GraphicsBudget.mb(bp.afterBytes)) — fits." : "; after optimisation still \(GraphicsBudget.mb(bp.afterBytes)) — lower the minimum edge or the size limits."))
+                if bp.requiredBefore > limit {
+                    r.warnings.append("\(r.path) needs \(GraphicsBudget.mb(bp.requiredBefore)) of graphics memory, above the \(GraphicsBudget.mb(limit)) budget"
+                        + (bp.fits == true ? "; after optimisation \(GraphicsBudget.mb(bp.requiredAfter)) — fits." : "; after optimisation still \(GraphicsBudget.mb(bp.requiredAfter)) — lower the minimum edge or the size limits."))
                 }
             }
             r.summary = "\(doc.textures.count) texture(s)" + (embedded ? " in \(doc.dictionaryOffsets.count) embedded dictionar\(doc.dictionaryOffsets.count == 1 ? "y" : "ies")" : "")
-                + ", est. graphics memory \(GraphicsBudget.mb(r.gpuBytes)) → \(GraphicsBudget.mb(r.gpuBytesAfter)) (\(bp.category.rawValue))"
+                + ", est. texture memory \(GraphicsBudget.mb(r.gpuBytes)) → \(GraphicsBudget.mb(r.gpuBytesAfter))"
+                + ", declared graphics memory \(GraphicsBudget.mb(r.declaredBytes)) → \(GraphicsBudget.mb(r.declaredBytesAfter)) (\(bp.category.rawValue))"
         } catch {
             if !embedded { r.warnings.append(error.localizedDescription) }
         }
@@ -437,7 +455,11 @@ enum UniversalModEngine {
         var preservedFiles = 0
         var log: [String] = []
         var inputBytes: Int64 = 0, outputBytes: Int64 = 0
+        /// Estimated texture memory (sum of mip chains) — computed from texture headers.
         var gpuBytesBefore = 0, gpuBytesAfter = 0
+        /// Graphics memory the resources DECLARE in their RSC7 page flags: what the game allocates and what its
+        /// "needs … MB of graphics memory" message is about. Texture dictionaries and RPF members only.
+        var declaredBefore = 0, declaredAfter = 0
         var texturesSeen = 0, texturesReduced = 0
         /// Texture dictionaries above the graphics-memory budget before / still above it after; copies used.
         var overBudgetBefore = 0, overBudgetAfter = 0, alternativesUsed = 0
@@ -465,6 +487,11 @@ enum UniversalModEngine {
         var notes: [String]
         let depth: Int
         let seconds: Double
+        /// Texture dictionaries: estimated texture memory and declared (page-flag) graphics memory, before / after.
+        var gpuBefore: Int? = nil, gpuAfter: Int? = nil
+        var declaredBefore: Int? = nil, declaredAfter: Int? = nil
+        /// Per-texture before/after properties, re-read from the written file.
+        var textures: [TextureChange]? = nil
         /// Output passed its structural checks (or is byte-identical to the original).
         var verified: Bool { status != .failed }
         var saved: Int64 { bytesBefore - bytesAfter }
@@ -534,7 +561,14 @@ enum UniversalModEngine {
             try fm.moveItem(at: staged.appendingPathComponent(files[0].path), to: out)
         }
         result.outputBytes = StudioFiles.size(out)
-        if !isDir.boolValue && result.outputBytes >= result.inputBytes && result.gpuBytesAfter >= result.gpuBytesBefore {
+        if result.declaredBefore > 0 {
+            if result.declaredAfter >= result.declaredBefore {
+                result.log.append("⚠️ Graphics memory the game allocates was NOT reduced (\(GraphicsBudget.mb(result.declaredBefore)) declared by the texture dictionaries' page flags). A smaller file alone does not change this: set a texture size limit, a category limit or a graphics-memory budget in Settings ▸ Processing.")
+            } else {
+                result.log.append("Graphics memory the game allocates (declared by the RSC7 page flags): \(GraphicsBudget.mb(result.declaredBefore)) → \(GraphicsBudget.mb(result.declaredAfter)). Estimated texture memory: \(GraphicsBudget.mb(result.gpuBytesBefore)) → \(GraphicsBudget.mb(result.gpuBytesAfter)). Estimates, not in-game measurements.")
+            }
+        }
+        if !isDir.boolValue && result.outputBytes >= result.inputBytes && result.gpuBytesAfter >= result.gpuBytesBefore && result.declaredAfter >= result.declaredBefore {
             // Not smaller on disk and no texture memory saved: the original is the better file.
             try? fm.removeItem(at: out)
             result.log.append("The rebuilt file was not smaller (\(result.outputBytes) vs \(result.inputBytes) bytes) and saved no texture memory; the original is kept and nothing was exported.")
@@ -561,6 +595,11 @@ enum UniversalModEngine {
         var method: [String] = []
         let started = Date()
         func fail(_ e: Error) { status = .failed; notes.append(e.localizedDescription) }
+        var itemGPU: (Int, Int)? = nil, itemDeclared: (Int, Int)? = nil
+        var itemTextures: [TextureChange]? = nil
+        // Totals at entry: if this file's output is discarded, everything counted inside it is reverted.
+        let mark = (gb: result.gpuBytesBefore, ga: result.gpuBytesAfter, db: result.declaredBefore, da: result.declaredAfter,
+                    tr: result.texturesReduced, ob: result.overBudgetBefore, oa: result.overBudgetAfter, alt: result.alternativesUsed)
 
         if cancel.isSet { throw ZipError.cancelled }
         result.filesProcessed += 1
@@ -583,15 +622,34 @@ enum UniversalModEngine {
             let bp = budgetPlan(doc, path: f.path, options: options, embedded: cat == .modelWithTextures)
             let plan = bp.plan
             let before = bp.originalBytes
+            let declBefore = doc.declaredGraphicsBytes
+            var reasons: [String: String] = [:]
+            for (t, d) in plan { if case .keep(let w) = d { reasons[t.name.lowercased()] = w } }
             result.gpuBytesBefore += before
+            result.declaredBefore += declBefore
+            itemGPU = (before, before); itemDeclared = (declBefore, declBefore)
+            itemTextures = TextureChange.compare(doc, doc, reasons: reasons)
             result.texturesSeen += doc.textures.count
             let limit = options.budget.perFileBytes
-            if let limit, before > limit { result.overBudgetBefore += 1 }
+            let reqBefore = bp.requiredBefore
+            if let limit, reqBefore > limit { result.overBudgetBefore += 1 }
             let keptReasons = Set(plan.compactMap { if case .keep(let w) = $0.1 { return w }; return nil })
             let anyReduce = plan.contains(where: { if case .reduce = $0.1 { return true }; return false })
             guard anyReduce || bp.alternative != nil else {
                 result.gpuBytesAfter += before
-                if let limit, before > limit { result.overBudgetAfter += 1; notes.append("needs \(GraphicsBudget.mb(before)) of graphics memory (est.), above the \(GraphicsBudget.mb(limit)) budget, and nothing could be reduced") }
+                // Nothing to downscale: a lossless page repack can still lower the declared memory when the
+                // original layout wasted pages (pixel data untouched, validated by re-parsing).
+                if cat == .textureDictionary, let repacked = try? doc.repackedWithoutChanges(),
+                   let check = try? YTDDocument.open(url: f.url, data: repacked) {
+                    do {
+                        try repacked.write(to: dst, options: .atomic)
+                        replaced = true; status = .optimized; method.append("page repack (lossless)")
+                        result.declaredAfter += check.declaredGraphicsBytes
+                        itemDeclared = (declBefore, check.declaredGraphicsBytes)
+                        notes.append("declared graphics memory \(GraphicsBudget.mb(declBefore)) → \(GraphicsBudget.mb(check.declaredGraphicsBytes)) by removing unused page space; pixels unchanged")
+                    } catch { result.declaredAfter += declBefore; notes.append("repack not written: \(error.localizedDescription)") }
+                } else { result.declaredAfter += declBefore }
+                if let limit, reqBefore > limit { result.overBudgetAfter += 1; notes.append("needs \(GraphicsBudget.mb(reqBefore)) of graphics memory, above the \(GraphicsBudget.mb(limit)) budget, and nothing could be reduced") }
                 if !keptReasons.isEmpty { notes.append("all \(plan.count) texture(s) kept: " + keptReasons.sorted().joined(separator: "; ")) }
                 break
             }
@@ -619,19 +677,39 @@ enum UniversalModEngine {
                     throw YTDError("rebuilt dictionary lost or renamed textures")
                 }
                 let after = GraphicsBudget.estimatedBytes(check)
+                let declAfter = check.declaredGraphicsBytes
                 try output.write(to: dst, options: .atomic)
                 result.gpuBytesAfter += after
+                result.declaredAfter += declAfter
+                itemGPU = (before, after); itemDeclared = (declBefore, declAfter)
+                itemTextures = TextureChange.compare(doc, check, reasons: reasons)
+                // Verification: every texture planned for reduction must really have changed in the written file,
+                // and the memory the game is told to allocate is reported separately from the file size.
+                let planned = Set(plan.compactMap { item -> String? in if case .reduce = item.1 { return item.0.name.lowercased() }; return nil })
+                let unchangedPlanned = (itemTextures ?? []).filter { planned.contains($0.name.lowercased()) && !$0.changed }
+                if bp.alternative == nil, !unchangedPlanned.isEmpty {
+                    throw YTDError("verification failed: \(unchangedPlanned.count) texture(s) planned for reduction are unchanged in the output (\(unchangedPlanned.prefix(3).map(\.name).joined(separator: ", ")))")
+                }
+                if declAfter < declBefore {
+                    notes.append("declared graphics memory (what the game allocates) \(GraphicsBudget.mb(declBefore)) → \(GraphicsBudget.mb(declAfter))")
+                } else {
+                    notes.append("⚠️ declared graphics memory NOT reduced (\(GraphicsBudget.mb(declBefore))): " + (doc.repackBlocker() ?? "the smaller data still needs the same pages") + "; the game will report the same requirement for this file")
+                }
                 result.texturesReduced += reducedCount
                 replaced = true
                 status = reducedCount >= doc.textures.count ? .optimized : .partial
-                if let limit, before > limit {
-                    if after > limit { result.overBudgetAfter += 1; notes.append("still \(GraphicsBudget.mb(after)) of graphics memory (est.), above the \(GraphicsBudget.mb(limit)) budget") }
-                    else { notes.append("graphics memory (est.) \(GraphicsBudget.mb(before)) → \(GraphicsBudget.mb(after)): fits the \(GraphicsBudget.mb(limit)) budget") }
+                let reqAfter = GraphicsBudget.requiredBytes(check)
+                if let limit, reqBefore > limit {
+                    if reqAfter > limit { result.overBudgetAfter += 1; notes.append("still \(GraphicsBudget.mb(reqAfter)) of graphics memory, above the \(GraphicsBudget.mb(limit)) budget") }
+                    else { notes.append("graphics memory \(GraphicsBudget.mb(reqBefore)) → \(GraphicsBudget.mb(reqAfter)): fits the \(GraphicsBudget.mb(limit)) budget") }
                 }
                 if reducedCount < doc.textures.count, !keptReasons.isEmpty { notes.append("\(doc.textures.count - reducedCount) texture(s) preserved byte-for-byte: " + keptReasons.sorted().joined(separator: "; ")) }
             } catch {
                 result.gpuBytesAfter += before
-                if let limit, before > limit { result.overBudgetAfter += 1 }
+                result.declaredAfter += declBefore
+                itemGPU = (before, before); itemDeclared = (declBefore, declBefore)
+                itemTextures = TextureChange.compare(doc, doc, reasons: reasons)
+                if let limit, reqBefore > limit { result.overBudgetAfter += 1 }
                 fail(error); notes.append("original kept")
             }
         case .image where f.url.pathExtension.lowercased() == "dds":
@@ -663,6 +741,10 @@ enum UniversalModEngine {
                 let before = rep.scan.ytds.reduce(0) { $0 + $1.textures.reduce(0) { $0 + $1.bytes } }
                 result.gpuBytesBefore += before
                 result.gpuBytesAfter += before - rep.textureBytesSaved
+                result.declaredBefore += rep.declaredGraphicsBefore
+                result.declaredAfter += rep.declaredGraphicsBefore - rep.declaredGraphicsSaved
+                itemGPU = (before, before - rep.textureBytesSaved)
+                itemDeclared = (rep.declaredGraphicsBefore, rep.declaredGraphicsBefore - rep.declaredGraphicsSaved)
                 let seen = rep.scan.ytds.reduce(0) { $0 + $1.textures.count }
                 result.texturesSeen += seen
                 result.texturesReduced += rep.reducedTextures
@@ -708,9 +790,10 @@ enum UniversalModEngine {
         if replaced, StudioFiles.size(dst) >= originalBytes, cat != .textureDictionary, cat != .modelWithTextures, cat != .image {
             notes.append("rebuilt file was not smaller (\(StudioFiles.size(dst)) vs \(originalBytes) bytes); original kept")
             replaced = false; status = .unchanged
-        } else if replaced, StudioFiles.size(dst) > originalBytes {
-            // Texture files: the GPU saving is real even if deflate makes the file a few bytes larger; keep
-            // the original only when the file grew, so disk size never increases.
+        } else if replaced, StudioFiles.size(dst) > originalBytes,
+                  (itemDeclared.map { $0.1 >= $0.0 } ?? true) && (itemGPU.map { $0.1 >= $0.0 } ?? true) {
+            // Texture files: a graphics-memory saving is what matters, so a few bytes more on disk are accepted
+            // when the declared or estimated memory went down; with no memory saving, a larger file is discarded.
             notes.append("rebuilt file was larger on disk (\(StudioFiles.size(dst)) vs \(originalBytes) bytes); original kept")
             replaced = false; status = .unchanged
         }
@@ -718,6 +801,18 @@ enum UniversalModEngine {
             if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
             try fm.copyItem(at: f.url, to: dst)
             result.preservedFiles += 1
+            // The original is what is exported, so nothing counted for this file (or its members) was saved.
+            result.gpuBytesAfter = mark.ga + (result.gpuBytesBefore - mark.gb)
+            result.declaredAfter = mark.da + (result.declaredBefore - mark.db)
+            result.texturesReduced = mark.tr
+            result.overBudgetAfter = mark.oa + (result.overBudgetBefore - mark.ob)
+            result.alternativesUsed = mark.alt
+            if let g = itemGPU { itemGPU = (g.0, g.0) }
+            if let d = itemDeclared { itemDeclared = (d.0, d.0) }
+            if itemTextures != nil, cat != .archive, let data = try? Data(contentsOf: f.url, options: .mappedIfSafe),
+               let doc = try? YTDDocument.open(url: f.url, data: data, allowEmbedded: cat == .modelWithTextures) {
+                itemTextures = TextureChange.compare(doc, doc, reasons: Dictionary(doc.textures.map { ($0.name.lowercased(), "original kept") }, uniquingKeysWith: { a, _ in a }))
+            }
             if status == .optimized || status == .partial { status = .unchanged }
             if cat == .package {
                 // Members optimised inside a package that was not rebuilt are not in the output.
@@ -734,9 +829,13 @@ enum UniversalModEngine {
         }
         let outBytes = StudioFiles.size(dst)
         result.bytesWritten += outBytes
-        result.items.append(ItemResult(path: f.path, category: cat, status: status, bytesBefore: originalBytes, bytesAfter: outBytes,
-                                       method: method.joined(separator: " + "), notes: notes, depth: depth,
-                                       seconds: Date().timeIntervalSince(started)))
+        var item = ItemResult(path: f.path, category: cat, status: status, bytesBefore: originalBytes, bytesAfter: outBytes,
+                              method: method.joined(separator: " + "), notes: notes, depth: depth,
+                              seconds: Date().timeIntervalSince(started))
+        item.gpuBefore = itemGPU?.0; item.gpuAfter = itemGPU?.1
+        item.declaredBefore = itemDeclared?.0; item.declaredAfter = itemDeclared?.1
+        item.textures = itemTextures
+        result.items.append(item)
         if !notes.isEmpty { result.log.append("\(f.path): " + (status == .optimized || status == .partial ? "" : "\(status.rawValue.lowercased()) — ") + notes.joined(separator: "; ")) }
         return replaced
     }

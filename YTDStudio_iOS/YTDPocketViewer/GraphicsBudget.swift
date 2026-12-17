@@ -37,6 +37,16 @@ struct GraphicsBudget: Equatable {
     /// Replace an over-budget dictionary with a smaller copy of the same file found elsewhere in the import.
     var useLowerResolutionAlternatives = true
 
+    /// What a budget is checked against: the larger of the texture estimate and the graphics memory the
+    /// file DECLARES in its page flags (what the game allocates). Embedded dictionaries share their declared
+    /// segment with model buffers that are never changed, so only their texture estimate is used.
+    static func requiredBytes(_ doc: YTDDocument) -> Int {
+        doc.isEmbedded ? estimatedBytes(doc) : max(estimatedBytes(doc), doc.declaredGraphicsBytes)
+    }
+    static func requiredBytes(_ doc: YTDDocument, after plan: [(YTDTexture, TextureReduction.Decision)]) -> Int {
+        doc.isEmbedded ? estimatedBytes(after: plan) : max(estimatedBytes(after: plan), doc.predictedDeclaredGraphics(after: plan))
+    }
+
     static func estimatedBytes(_ doc: YTDDocument) -> Int { doc.textures.reduce(0) { $0 + ($1.estimatedGPUBytes ?? $1.data.count) } }
 
     /// Estimated bytes after applying `plan` (kept textures count at their current size).
@@ -54,8 +64,12 @@ struct GraphicsBudget: Equatable {
     struct Decision {
         var policy: TextureReductionPolicy
         let category: TextureUseCategory
+        /// Estimated texture memory before / after.
         let before: Int
         let after: Int
+        /// Budget figure (see requiredBytes) before / after.
+        let requiredBefore: Int
+        let requiredAfter: Int
         /// nil when no budget is set.
         let fits: Bool?
     }
@@ -67,18 +81,21 @@ struct GraphicsBudget: Equatable {
         let category = TextureUseCategory.classify(path)
         if let e = budget.categoryMaxEdge[category] { p.maxEdge = min(p.maxEdge, e) }
         let before = estimatedBytes(doc)
-        var after = estimatedBytes(after: doc.planTextureReduction(policy: p))
-        if let limit = budget.perFileBytes, after > limit {
+        var plan = doc.planTextureReduction(policy: p)
+        var required = requiredBytes(doc, after: plan)
+        if let limit = budget.perFileBytes, required > limit {
             let largest = doc.textures.map { max($0.width, $0.height) }.max() ?? 0
             var edge = min(p.maxEdge, largest)
-            while after > limit && edge > max(64, p.minEdge) {
+            while required > limit && edge > max(64, p.minEdge) {
                 edge = max(64, edge / 2)
                 p.maxEdge = edge
-                after = estimatedBytes(after: doc.planTextureReduction(policy: p))
+                plan = doc.planTextureReduction(policy: p)
+                required = requiredBytes(doc, after: plan)
             }
         }
-        return Decision(policy: p, category: category, before: before, after: after,
-                        fits: budget.perFileBytes.map { after <= $0 })
+        return Decision(policy: p, category: category, before: before, after: estimatedBytes(after: plan),
+                        requiredBefore: requiredBytes(doc), requiredAfter: required,
+                        fits: budget.perFileBytes.map { required <= $0 })
     }
 
     static func mb(_ b: Int) -> String { String(format: "%.1f MB", Double(b) / 1_048_576) }
@@ -90,6 +107,7 @@ struct TextureAlternativeIndex {
     struct Candidate {
         let path: String
         let url: URL
+        /// Budget figure of this copy (GraphicsBudget.requiredBytes).
         let estimatedBytes: Int
         let maxEdge: Int
         let textureNames: Set<String>
@@ -105,7 +123,7 @@ struct TextureAlternativeIndex {
                   let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                   (RSC7Header.read(data)?.virtualSize ?? Int.max) <= StudioMemory.maxInMemoryResourceBytes,
                   let doc = try? YTDDocument.open(url: url, data: data) else { return }
-            let c = Candidate(path: path, url: url, estimatedBytes: GraphicsBudget.estimatedBytes(doc),
+            let c = Candidate(path: path, url: url, estimatedBytes: GraphicsBudget.requiredBytes(doc),
                               maxEdge: doc.textures.map { max($0.width, $0.height) }.max() ?? 0,
                               textureNames: Set(doc.textures.map { $0.name.lowercased() }))
             index.byName[((path as NSString).lastPathComponent).lowercased(), default: []].append(c)

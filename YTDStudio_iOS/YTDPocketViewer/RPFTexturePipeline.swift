@@ -50,6 +50,8 @@ struct PipelineYTD: Identifiable {
     let textures: [PipelineTexture]
     /// Set when the YTD could not be parsed; it is then preserved untouched.
     let parseError: String?
+    /// Graphics memory declared by the RSC7 page flags (what the game allocates).
+    var declaredGraphicsBytes = 0
 }
 
 struct PipelineArchiveInfo: Identifiable {
@@ -69,6 +71,8 @@ struct PipelineYTDResult: Identifiable {
     let entries: [TextureReductionEntry]
     let bytesBefore: Int, bytesAfter: Int
     let changed: Bool
+    /// Graphics memory declared by the RSC7 page flags before / after (equal when unchanged).
+    var declaredBefore = 0, declaredAfter = 0
 }
 
 struct PipelineReport {
@@ -80,6 +84,9 @@ struct PipelineReport {
     var outputMagic: RPF7ArchiveEditor.MagicVariant = .standard
     var reducedTextures: Int { results.reduce(0) { $0 + $1.entries.filter(\.reduced).count } }
     var textureBytesSaved: Int { results.reduce(0) { r, y in r + y.entries.filter(\.reduced).reduce(0) { $0 + $1.oldBytes - $1.newBytes } } }
+    /// Declared graphics memory of every parsed dictionary, and how much the rebuilt ones no longer declare.
+    var declaredGraphicsBefore: Int { scan.ytds.reduce(0) { $0 + $1.declaredGraphicsBytes } }
+    var declaredGraphicsSaved: Int { results.filter(\.changed).reduce(0) { $0 + $1.declaredBefore - $1.declaredAfter } }
 }
 
 enum RPFTexturePipeline {
@@ -209,16 +216,19 @@ enum RPFTexturePipeline {
             var policy = ctx.options.policyFor?(path, doc) ?? ctx.options.policy
             if let sel = ctx.options.selection { policy.skip = Set(doc.textures.map(\.id)).subtracting(sel[path] ?? []) }
             let plan = doc.planTextureReduction(policy: policy)
-            ctx.report.scan.ytds.append(PipelineYTD(path: path, storedBytes: doc.originalFile.count, textures: plan.map { (t, d) -> PipelineTexture in
+            var scanned = PipelineYTD(path: path, storedBytes: doc.originalFile.count, textures: plan.map { (t, d) -> PipelineTexture in
                 var reason: String? = nil
                 if case .keep(let r) = d { reason = r }
                 return PipelineTexture(ytdPath: path, index: t.id, name: t.name, format: t.formatName, width: t.width, height: t.height,
                                        mips: t.mipLevels, bytes: t.data.count, keepReason: reason, likelyNormalMap: t.isLikelyNormalMap)
-            }, parseError: nil))
+            }, parseError: nil)
+            scanned.declaredGraphicsBytes = doc.declaredGraphicsBytes
+            ctx.report.scan.ytds.append(scanned)
             let anyReduce = plan.contains { if case .reduce = $0.1 { return true }; return false }
             guard apply, anyReduce else {
                 if apply {
-                    ctx.report.results.append(PipelineYTDResult(path: path, entries: [], bytesBefore: doc.originalFile.count, bytesAfter: doc.originalFile.count, changed: false))
+                    ctx.report.results.append(PipelineYTDResult(path: path, entries: [], bytesBefore: doc.originalFile.count, bytesAfter: doc.originalFile.count, changed: false,
+                                                                declaredBefore: doc.declaredGraphicsBytes, declaredAfter: doc.declaredGraphicsBytes))
                 }
                 return false
             }
@@ -229,7 +239,8 @@ enum RPFTexturePipeline {
             try result.data.write(to: newFile, options: .atomic)
             try editor.replace(node.path, with: newFile)
             ctx.report.results.append(PipelineYTDResult(path: path, entries: result.entries, bytesBefore: result.originalFileBytes,
-                                                        bytesAfter: result.rebuiltFileBytes, changed: true))
+                                                        bytesAfter: result.rebuiltFileBytes, changed: true,
+                                                        declaredBefore: result.declaredGraphicsBefore, declaredAfter: result.declaredGraphicsAfter))
             return true
         }
     }

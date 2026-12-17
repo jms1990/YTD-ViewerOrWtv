@@ -161,6 +161,26 @@ struct ModOptimizerView: View {
 }
 
 /// One line describing the graphics-memory settings shared with Settings ▸ Processing.
+private func declaredLine(_ before: Int, _ after: Int) -> String {
+    "Graphics memory the game allocates: \(GraphicsBudget.mb(before)) → \(GraphicsBudget.mb(after))" + (after < before ? "" : " — NOT reduced")
+}
+
+private func declaredReduced(_ results: [FileResult]) -> Bool {
+    let pairs = results.compactMap { r -> (Int, Int)? in guard let b = r.declaredBefore, let a = r.declaredAfter else { return nil }; return (b, a) }
+    return !pairs.isEmpty && pairs.reduce(0) { $0 + $1.1 } < pairs.reduce(0) { $0 + $1.0 }
+}
+
+/// Totals of the memory the game is told to allocate (RSC7 page flags), kept apart from file sizes:
+/// a smaller download is not a smaller graphics-memory requirement.
+private func declaredTotals(_ results: [FileResult]) -> String {
+    let pairs = results.compactMap { r -> (Int, Int)? in guard let b = r.declaredBefore, let a = r.declaredAfter else { return nil }; return (b, a) }
+    guard !pairs.isEmpty else { return "No texture dictionaries: graphics memory not affected." }
+    let before = pairs.reduce(0) { $0 + $1.0 }, after = pairs.reduce(0) { $0 + $1.1 }
+    if after >= before { return "Graphics memory the game allocates: \(GraphicsBudget.mb(before)) — NOT reduced. A smaller file does not lower it; set a size limit or budget in Settings ▸ Processing." }
+    let pct = Double(before - after) / Double(before) * 100
+    return "Graphics memory the game allocates: \(GraphicsBudget.mb(before)) → \(GraphicsBudget.mb(after)) (\(String(format: "%.0f", pct))% less, from the files' page flags; not an in-game measurement)"
+}
+
 private func budgetSummary() -> String {
     let budget = StudioProcessingSettings.options().budget
     var text = "Graphics-memory budget per texture file: "
@@ -388,6 +408,7 @@ private struct ResultsStep: View {
                 Text("\(bytes(before)) → \(bytes(after))").font(.system(size: 22, weight: .heavy, design: .rounded)).foregroundStyle(.cyan)
                 Text(saved >= 0 ? "\(bytes(saved)) saved • \(String(format: "%.1f", before > 0 ? Double(saved) / Double(before) * 100 : 0))%"
                                 : "\(bytes(-saved)) larger (only files that converted format)").font(.system(size: 12, weight: .semibold))
+                Text(declaredTotals(r)).font(.system(size: 12, weight: .semibold)).foregroundStyle(declaredReduced(r) ? Color.green : Color.orange)
                 Text("\(r.filter { $0.outcome == .optimized }.count) optimized • \(r.filter { $0.outcome == .partial }.count) partially • \(r.filter { $0.outcome == .unchanged }.count) unchanged • \(r.filter { $0.outcome == .skipped }.count) skipped • \(r.filter { $0.outcome == .failed }.count) failed")
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.7))
                 Text("\"Verified\" means the output re-opened and passed this app's structural checks. It is not a guarantee the mod works in GTA V — test in a copy of your game.")
@@ -402,6 +423,9 @@ private struct ResultsStep: View {
                             .foregroundStyle(f.outcome == .failed ? .red : (f.outcome == .optimized ? .green : (f.outcome == .partial ? .yellow : .white.opacity(0.6))))
                     }
                     Text("\(bytes(f.originalSize)) → \(bytes(f.outputSize))  (\(String(format: "%.2f", f.seconds))s)").font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
+                    if let b = f.declaredBefore, let a = f.declaredAfter {
+                        Text(declaredLine(b, a)).font(.system(size: 10, weight: .semibold)).foregroundStyle(a < b ? Color.green : Color.orange)
+                    }
                     Text(f.note).font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
                     if let details = f.details, !details.isEmpty {
                         DisclosureGroup("\(details.count) inner file(s)") {

@@ -9,8 +9,9 @@ import FoundationXML
 
 setvbuf(stdout, nil, _IONBF, 0)
 var failures = 0, passes = 0
+let verbose = ProcessInfo.processInfo.environment["VERBOSE"] != nil
 func check(_ ok: @autoclosure () throws -> Bool, _ what: String, file: String = #file, line: Int = #line) {
-    do { if try ok() { passes += 1; return } } catch { print("  error: \(error)") }
+    do { if try ok() { passes += 1; if verbose { print("  ok: \(what)") }; return } } catch { print("  error: \(error)") }
     failures += 1; print("FAIL [\(line)]: \(what)")
 }
 func expectThrows(_ what: String, line: Int = #line, _ body: () throws -> Void) {
@@ -658,6 +659,196 @@ check(mmA?.alternativePath == nil && mmA?.details.contains { $0.contains("differ
 var catOpts = UniversalModEngine.Options(); catOpts.policy = noConvert; catOpts.budget.categoryMaxEdge[.vehicle] = 64
 let catOpt = try UniversalModEngine.optimize(modZip, outputDirectory: tmp.appendingPathComponent("catout"), options: catOpts)
 check(catOpt.changedFiles.contains("dlc.rpf") && !catOpt.changedFiles.contains("stream/michael_de_santa.ytd"), "vehicle limit reduces vehshare.ytd inside the RPF and leaves the character YTD alone")
+
+
+// MARK: Declared graphics memory (RSC7 page flags) — the number the game checks
+print("== Declared graphics memory: page layout packer")
+do {
+    for sizes in [[349_520], [21_840], [5_592_400, 1_398_128, 699_064, 87_440], Array(repeating: 70_000, count: 300), [1], [32 << 20, 8 << 20, 3]] {
+        guard let l = RSC7PageLayout.pack(sizes) else { check(false, "pack \(sizes.count) blocks"); continue }
+        check(YTDDocument.resourceSizeFromFlags(l.flags) == l.totalBytes, "flags decode to the packed size (\(sizes.count) blocks)")
+        let spans = zip(l.offsets, sizes).map { ($0, $0 + $1) }.sorted { $0.0 < $1.0 }
+        check(zip(spans, spans.dropFirst()).allSatisfy { $0.1 <= $1.0 } && spans.last!.1 <= l.totalBytes && l.offsets.allSatisfy { $0 % 256 == 0 },
+              "blocks do not overlap, are aligned and fit (\(sizes.count) blocks)")
+        // Every block stays inside one page: rebuild the page boundaries from the flags.
+        let shift = Int(l.flags & 0xF), base = 0x200 << shift
+        var bounds: [Int] = [0]
+        for (i, m) in RSC7PageLayout.multipliers.enumerated() {
+            let c = Int((l.flags >> RSC7PageLayout.countShifts[i]) & UInt32([1, 3, 15, 63, 127, 1, 1, 1, 1][i]))
+            for _ in 0..<c { bounds.append(bounds.last! + base * m) }
+        }
+        check(spans.allSatisfy { sp in bounds.contains { $0 <= sp.0 && sp.1 <= (bounds.first { $0 > sp.0 } ?? Int.max) } }, "no block crosses a page boundary (\(sizes.count) blocks)")
+        let need = sizes.reduce(0, +)
+        check(l.totalBytes >= need && l.totalBytes <= max(need * 2, 0x2000) + (sizes.max()! ), "packed size is close to the data size (\(need) → \(l.totalBytes))")
+    }
+}
+
+// Synthetic "Blood of the Fallen"-style fxdecal.ytd: several big alpha decals, a normal map, a single-mip FX
+// texture and an unknown-format texture, laid out with minimal pages (so any saving below is real).
+struct SynthTex { let name: String; let w: Int; let h: Int; let format: UInt32; let mips: Int }
+func synthYTD(_ texs: [SynthTex], padGraphicsTo: Int? = nil) throws -> Data {
+    let tmpl = m.resourceData.subdata(in: m.textures[0].metadataOffset ..< m.textures[0].metadataOffset + 0x90)
+    let n = texs.count
+    let hashAt = 0x40, listAt = 0x40 + ((n * 4 + 15) / 16) * 16
+    let structAt = listAt + ((n * 8 + 15) / 16) * 16
+    var namesAt = structAt + n * 0x90
+    var sys = Data(count: namesAt + n * 64)
+    sys.replaceSubrange(0..<0x40, with: m.resourceData.subdata(in: 0..<0x40))
+    func put64(_ v: UInt64, _ o: Int) { var x = v.littleEndian; withUnsafeBytes(of: &x) { sys.replaceSubrange(o..<(o + 8), with: $0) } }
+    func put32(_ v: UInt32, _ o: Int) { var x = v.littleEndian; withUnsafeBytes(of: &x) { sys.replaceSubrange(o..<(o + 4), with: $0) } }
+    func put16(_ v: UInt16, _ o: Int) { var x = v.littleEndian; withUnsafeBytes(of: &x) { sys.replaceSubrange(o..<(o + 2), with: $0) } }
+    put64(0x5000_0000 + UInt64(hashAt), 0x20); put16(UInt16(n), 0x28); put16(UInt16(n), 0x2A)
+    put64(0x5000_0000 + UInt64(listAt), 0x30); put16(UInt16(n), 0x38); put16(UInt16(n), 0x3A)
+    // Dictionary entries are sorted by hash in real files; keep that order.
+    let order = texs.indices.sorted { YTDDocument.joaat(texs[$0].name) < YTDDocument.joaat(texs[$1].name) }
+    var blocks: [Data] = []
+    for t in order.map({ texs[$0] }) {
+        let size = TextureFormatInfo.chainBytes(format: t.format, width: t.w, height: t.h, mips: t.mips) ?? (t.w * t.h)
+        var rng = UInt64(YTDDocument.joaat(t.name)) | 1
+        var bytes = [UInt8](repeating: 0, count: size)
+        for i in 0..<size { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; bytes[i] = UInt8(truncatingIfNeeded: rng) }
+        blocks.append(Data(bytes))
+    }
+    let layout = RSC7PageLayout.pack(blocks.map(\.count), alignment: 4096)!
+    for (k, t) in order.map({ texs[$0] }).enumerated() {
+        let so = structAt + k * 0x90
+        sys.replaceSubrange(so..<(so + 0x90), with: tmpl)
+        put32(YTDDocument.joaat(t.name), hashAt + k * 4)
+        put64(0x5000_0000 + UInt64(so), listAt + k * 8)
+        let nameBytes = Array(t.name.utf8) + [0]
+        sys.replaceSubrange(namesAt..<(namesAt + nameBytes.count), with: nameBytes)
+        put64(0x5000_0000 + UInt64(namesAt), so + 0x28); namesAt += 64
+        put16(UInt16(t.w), so + 0x50); put16(UInt16(t.h), so + 0x52); put16(1, so + 0x54)
+        let fl = TextureFormatInfo.layout(t.format)
+        let stride = fl.map { $0.blockCompressed ? (t.w + 3) / 4 * $0.bytesPerBlock : t.w * $0.bytesPerBlock } ?? t.w
+        put16(UInt16(stride), so + 0x56); put32(t.format, so + 0x58); sys[so + 0x5D] = UInt8(t.mips)
+        put64(0x6000_0000 + UInt64(layout.offsets[k]), so + 0x70)
+    }
+    let sysLayout = RSC7PageLayout.pack([sys.count])!
+    sys.append(Data(count: sysLayout.totalBytes - sys.count))
+    var gfxFlags = layout.flags, gfxSize = layout.totalBytes
+    if let pad = padGraphicsTo, let l = RSC7PageLayout.pack([pad]) { gfxFlags = l.flags; gfxSize = l.totalBytes }
+    var gfx = Data(count: gfxSize)
+    for (k, b) in blocks.enumerated() { gfx.replaceSubrange(layout.offsets[k]..<(layout.offsets[k] + b.count), with: b) }
+    var out = Data("RSC7".utf8)
+    for v in [UInt32(13), sysLayout.flags, gfxFlags | 0xD000_0000] { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+    out.append(try YTDDocument.deflateRaw(sys + gfx))
+    return out
+}
+print("== Declared graphics memory: Blood-of-the-Fallen-style fxdecal.ytd")
+let bloodTex = [SynthTex(name: "blood_splatter_atlas", w: 4096, h: 2048, format: 0x35545844, mips: 12),
+                SynthTex(name: "blood_pool_decal", w: 2048, h: 2048, format: 0x35545844, mips: 12),
+                SynthTex(name: "blood_splat_n", w: 2048, h: 2048, format: 0x32495441, mips: 12),
+                SynthTex(name: "fx_blood_spray", w: 1024, h: 1024, format: 0x35545844, mips: 1),
+                SynthTex(name: "bullet_hole_decal", w: 512, h: 512, format: 0x31545844, mips: 10),
+                SynthTex(name: "mystery_fx", w: 256, h: 256, format: 0x3F3F3F3F, mips: 1)]
+let bloodYTD = try synthYTD(bloodTex)
+let bloodURL = file("fxdecal.ytd"); try bloodYTD.write(to: bloodURL)
+let bDoc = try YTDDocument.open(url: bloodURL, data: bloodYTD)
+check(bDoc.textures.count == 6 && bDoc.repackBlocker() == nil, "synthetic fxdecal.ytd parses (6 textures) and can be repacked")
+let declared0 = bDoc.declaredGraphicsBytes
+check(declared0 >= GraphicsBudget.estimatedBytes(bDoc), "declared \(GraphicsBudget.mb(declared0)) ≥ estimated texture memory \(GraphicsBudget.mb(GraphicsBudget.estimatedBytes(bDoc)))")
+check(try bDoc.repackedWithoutChanges() == nil, "a minimal layout is not 'optimised' by a no-op repack")
+
+// The old bug: reducing pixels in place left the page flags (the game's memory requirement) untouched.
+var p1k = TextureReductionPolicy(maxEdge: 1024); p1k.resample = true
+let red1k = try bDoc.reduceTextures(policy: p1k)
+let r1k = try YTDDocument.open(url: bloodURL, data: red1k.data)
+check(r1k.declaredGraphicsBytes < declared0 && red1k.declaredGraphicsAfter == r1k.declaredGraphicsBytes && red1k.declaredGraphicsBefore == declared0,
+      "1024 px limit: declared graphics memory \(GraphicsBudget.mb(declared0)) → \(GraphicsBudget.mb(r1k.declaredGraphicsBytes))")
+check(r1k.declaredGraphicsBytes * 4 < declared0, "declared memory dropped by more than 75% (the big decals dominate)")
+check(r1k.graphicsSegmentBytes == r1k.declaredGraphicsBytes && r1k.resourceData.count == r1k.systemSize + r1k.declaredGraphicsBytes, "inflated size matches the new page flags")
+check((r1k.graphicsFlags & 0xF000_0000) == (bDoc.graphicsFlags & 0xF000_0000) && r1k.systemFlags == bDoc.systemFlags && r1k.version == 13, "version bits and system flags preserved")
+for (o, n) in zip(bDoc.textures, r1k.textures) {
+    let fmtOK = n.format == o.format
+    if max(o.width, o.height) > 1024 && o.format != 0x3F3F3F3F {
+        check(max(n.width, n.height) == 1024 && n.width * o.height == n.height * o.width && fmtOK, "\(o.name): \(o.width)×\(o.height) → \(n.width)×\(n.height), aspect ratio and format kept")
+        if o.mipLevels > 1 {
+            check(n.mipLevels == o.mipLevels - (o.width / n.width).trailingZeroBitCount && n.data == o.data.suffix(n.data.count),
+                  "\(o.name): surviving mips byte-identical (alpha preserved exactly), \(n.mipLevels) mips")
+        }
+    } else {
+        check(n.width == o.width && n.height == o.height && n.data.starts(with: o.data) && fmtOK, "\(o.name): within limit or unknown format, kept byte-for-byte")
+    }
+}
+let spray = r1k.textures.first { $0.name == "fx_blood_spray" }!
+check(spray.width == 1024 && spray.mipLevels == 1, "single-mip FX texture within limit kept")
+var p512 = p1k; p512.maxEdge = 512
+let r512 = try YTDDocument.open(url: bloodURL, data: try bDoc.reduceTextures(policy: p512).data)
+let spray512 = r512.textures.first { $0.name == "fx_blood_spray" }!
+check(spray512.width == 512 && spray512.data.count == 512 * 512 && r512.declaredGraphicsBytes < r1k.declaredGraphicsBytes, "single-mip DXT5 FX texture resampled 1024 → 512, declared memory lower again")
+check(r512.predictedDeclaredGraphics(after: r512.planTextureReduction(policy: p512)) == r512.declaredGraphicsBytes, "prediction of an already-fitting file equals its declaration")
+check(bDoc.predictedDeclaredGraphics(after: bDoc.planTextureReduction(policy: p512)) == r512.declaredGraphicsBytes, "analyzer prediction equals the rebuilt file's declared memory")
+// Single-mip DXT5 alpha survives resampling: a fully transparent block stays transparent.
+var preserve = p1k; preserve.preserveNormalMaps = true
+let rN = try YTDDocument.open(url: bloodURL, data: try bDoc.reduceTextures(policy: preserve).data)
+check(rN.textures.first { $0.name == "blood_splat_n" }!.width == 2048 && rN.declaredGraphicsBytes < declared0, "normal map preserved by setting; others still reduced and declared memory still lower")
+
+// Wasteful original layout (graphics padded to 64 MB): a lossless repack lowers the requirement, pixels untouched.
+let padded = try synthYTD(bloodTex, padGraphicsTo: 64 << 20)
+let pDoc = try YTDDocument.open(url: bloodURL, data: padded)
+if let lossless = try pDoc.repackedWithoutChanges() {
+    let l = try YTDDocument.open(url: bloodURL, data: lossless)
+    check(l.declaredGraphicsBytes == declared0 && zip(l.textures, pDoc.textures).allSatisfy { $0.0.width == $0.1.width && $0.0.data.starts(with: $0.1.data) },
+          "lossless repack: 64 MB → \(GraphicsBudget.mb(l.declaredGraphicsBytes)), every texture identical")
+} else { check(false, "lossless repack of a padded layout") }
+
+// Embedded dictionaries: graphics segment shared with model buffers -> declared size honestly unchanged.
+check(e.repackBlocker() != nil && er2.declaredGraphicsBytes == e.declaredGraphicsBytes, "embedded (YDR) textures reduced, declared memory reported unchanged (not faked)")
+
+print("== Declared graphics memory: OIV and RPF end to end")
+let bloodAssembly = bfxAssembly
+let botfOIV = file("blood_of_the_fallen.oiv")
+do { let w = try ZipArchiveWriter(creating: botfOIV); try w.add(path: "assembly.xml", data: Data(bloodAssembly.utf8)); try w.add(path: "content/fxdecal.ytd", data: bloodYTD); _ = try w.finish() }
+// Original resolution, no budget: nothing may claim a memory saving.
+var origOpts = UniversalModEngine.Options(); origOpts.policy = TextureReductionPolicy(maxEdge: 16384); origOpts.policy.resample = true; origOpts.policy.convertOpaqueDXT5 = false
+let none = try UniversalModEngine.optimize(botfOIV, outputDirectory: tmp.appendingPathComponent("botf-none"), options: origOpts)
+check(none.declaredBefore == declared0 && none.declaredAfter == declared0 && none.gpuBytesAfter == none.gpuBytesBefore, "original resolution: declared memory reported unchanged (\(GraphicsBudget.mb(declared0)))")
+check(none.outputURL == nil || none.log.contains { $0.contains("NOT reduced") }, "original resolution: user told the game's requirement did not change")
+// Blood & decal category limit 1024 px.
+var bloodOpts = origOpts; bloodOpts.budget.categoryMaxEdge[.bloodDecal] = 1024
+let botf = try UniversalModEngine.optimize(botfOIV, outputDirectory: tmp.appendingPathComponent("botf-1k"), options: bloodOpts)
+check(botf.declaredBefore == declared0 && botf.declaredAfter == r1k.declaredGraphicsBytes, "OIV: declared graphics memory \(GraphicsBudget.mb(botf.declaredBefore)) → \(GraphicsBudget.mb(botf.declaredAfter))")
+let botfItem = botf.items.first { $0.path.hasSuffix("content/fxdecal.ytd") }
+check(botfItem?.declaredBefore == declared0 && botfItem?.declaredAfter == r1k.declaredGraphicsBytes && botfItem?.textures?.count == 6, "per-file declared memory and per-texture rows reported")
+check(botfItem?.textures?.filter(\.changed).count == 3 && botfItem?.textures?.first { $0.name == "mystery_fx" }?.changed == false, "3 textures changed, unknown-format texture listed as kept")
+check(botfItem?.notes.contains { $0.contains("what the game allocates") } == true, "note says what the game will allocate")
+let botfZip = try ZipArchiveReader(url: botf.outputURL!)
+let botfOut = try YTDDocument.open(url: bloodURL, data: botfZip.data(botfZip.entry("content/fxdecal.ytd")!))
+let botfAsm = try botfZip.data(botfZip.entry("assembly.xml")!)
+check(botfOut.declaredGraphicsBytes == r1k.declaredGraphicsBytes && botfAsm == Data(bloodAssembly.utf8), "exported OIV: re-opened YTD declares the lower memory, assembly unchanged")
+// Inside an RPF: the game reads the flags from the RPF table of contents, so check them there.
+let botfRPF = file("update_blood.rpf")
+do { let ed = try RPF7ArchiveEditor(url: fixture); try ed.insert("x64/textures/fxdecal.ytd", from: bloodURL); try ed.rebuild(to: botfRPF); ed.cleanup() }
+let rpfRes = try UniversalModEngine.optimize(botfRPF, outputDirectory: tmp.appendingPathComponent("botf-rpf"), options: bloodOpts)
+check(rpfRes.declaredBefore == declared0 && rpfRes.declaredAfter == r1k.declaredGraphicsBytes, "RPF: declared memory \(GraphicsBudget.mb(rpfRes.declaredBefore)) → \(GraphicsBudget.mb(rpfRes.declaredAfter))")
+if let outRPF = rpfRes.outputURL {
+    let rd = try RPF7ArchiveEditor(url: outRPF)
+    let node = rd.find("x64/textures/fxdecal.ytd")
+    check(node.map { YTDDocument.resourceSizeFromFlags($0.graphicsFlags) } == rpfRes.declaredAfter, "RPF table of contents carries the new graphics flags (what the game reads)")
+    let memberURL = file("rpf_member.ytd"); try rd.extract(node!, to: memberURL); rd.cleanup()
+    let member = try YTDDocument.open(url: memberURL, data: Data(contentsOf: memberURL))
+    check(member.declaredGraphicsBytes == rpfRes.declaredAfter && member.textures.count == 6, "RPF member re-opens with 6 textures and the lower declaration")
+    check(RPF7ArchiveValidator.validate(outRPF).isEmpty, "rebuilt RPF validates")
+} else { check(false, "RPF output written") }
+// A general solution, not a blood-only path: a vehicle dictionary with the same textures and a vehicle limit.
+let vehURL = file("adder.ytd"); try bloodYTD.write(to: vehURL)
+let vehZip = file("vehicle_mod.zip"); do { let w = try ZipArchiveWriter(creating: vehZip); try w.add(path: "x64/vehicles.rpf/adder.ytd", file: vehURL); _ = try w.finish() }
+var vehOpts = origOpts; vehOpts.budget.categoryMaxEdge[.vehicle] = 2048
+let veh = try UniversalModEngine.optimize(vehZip, outputDirectory: tmp.appendingPathComponent("veh"), options: vehOpts)
+check(veh.declaredAfter < veh.declaredBefore && veh.declaredBefore == declared0, "vehicle mod with a 2048 px limit: declared \(GraphicsBudget.mb(veh.declaredBefore)) → \(GraphicsBudget.mb(veh.declaredAfter))")
+// Budget-driven: a per-file budget below the declared size is met on the declared figure too.
+var budOpts = origOpts; budOpts.budget.perFileBytes = 8 << 20
+let bud = try UniversalModEngine.analyze(botfOIV, options: budOpts)
+let budFile = bud.files.first { $0.path.hasSuffix("fxdecal.ytd") }
+check(budFile.map { $0.declaredBytes == declared0 && $0.declaredBytesAfter < declared0 && $0.gpuBytesAfter <= 8 << 20 } == true, "analyzer: declared \(GraphicsBudget.mb(declared0)) → \(GraphicsBudget.mb(budFile?.declaredBytesAfter ?? 0)) predicted for an 8 MB budget")
+
+check(budFile?.declaredBytesAfter ?? Int.max <= 8 << 20 && budFile?.fitsAfter == true, "8 MB budget is met on the declared figure, not only on the estimate")
+// Budget between the estimate (24 MB) and the declared size (32 MB): the game would still refuse the file, so it must be reduced.
+var midOpts = origOpts; midOpts.budget.perFileBytes = 28 << 20
+let mid = try UniversalModEngine.optimize(botfOIV, outputDirectory: tmp.appendingPathComponent("botf-mid"), options: midOpts)
+check(mid.overBudgetBefore == 1 && mid.overBudgetAfter == 0 && mid.declaredAfter <= 28 << 20 && mid.declaredAfter < declared0,
+      "28 MB budget (estimate 24 MB, declared 32 MB): reduced to \(GraphicsBudget.mb(mid.declaredAfter)) declared")
 
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

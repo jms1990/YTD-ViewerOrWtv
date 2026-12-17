@@ -8,12 +8,12 @@ import Foundation
 // any pixel data, so it works for every format whose layout is known, adds no new compression
 // artifacts, and cannot produce a malformed block. Only the metadata (width, height, stride,
 // mip count) is rewritten, and the texture's pixel data is moved to the front of its original
-// allocation. The freed tail is zero-filled so DEFLATE removes it from the file; texture pointers
-// and the resource page flags are untouched.
+// allocation. The freed tail is zero-filled; for plain texture dictionaries the segment is then repacked.
 //
-// What this does NOT do: it does not shrink the resource's declared (streaming) size, because the
-// page flags in the RSC7 header describe the allocation. GPU memory use does drop, since the game
-// uploads the dimensions stored in the texture header.
+// The declared (streaming) size: the RSC7 page flags describe the allocation the game makes, so after
+// the pixel data shrinks, the graphics segment is re-laid-out into smaller pages and new flags are
+// written (RSC7PageLayout below). Embedded dictionaries (YDR/YFT) share their graphics segment with
+// vertex/index buffers, so for those the declared size is left unchanged and the report says so.
 
 struct TextureReductionPolicy: Equatable {
     /// Longest edge allowed after reduction.
@@ -52,6 +52,10 @@ struct TextureReductionResult {
     let entries: [TextureReductionEntry]
     let originalFileBytes: Int
     let rebuiltFileBytes: Int
+    /// RSC7 graphics page flags before/after: the memory the game allocates for this resource.
+    var declaredGraphicsBefore: Int = 0
+    var declaredGraphicsAfter: Int = 0
+    var repackNote: String = ""
     var reducedCount: Int { entries.filter(\.reduced).count }
     var preservedCount: Int { entries.count - reducedCount }
     var textureBytesBefore: Int { entries.filter(\.reduced).reduce(0) { $0 + $1.oldBytes } }
@@ -61,6 +65,7 @@ struct TextureReductionResult {
             .map { "\($0.value.count)× \($0.key)" }.sorted().joined(separator: ", ")
         return "\(reducedCount) texture(s) reduced (data \(textureBytesBefore)→\(textureBytesAfter) bytes)"
             + (preservedCount > 0 ? "; \(preservedCount) preserved" + (kept.isEmpty ? "" : " (\(kept))") : "")
+            + (repackNote.isEmpty ? "" : "; " + repackNote)
     }
 }
 
@@ -298,17 +303,46 @@ extension YTDDocument {
             throw YTDError("No texture could be reduced (\(why)).")
         }
 
-        var rebuilt = Data(originalFile.prefix(16))
-        rebuilt.append(try Self.deflateRaw(patched))
+        // Re-lay-out the graphics segment so the DECLARED graphics memory (RSC7 page flags, copied into the
+        // RPF table of contents) shrinks with the textures. Without this the game still allocates the
+        // original pages and reports the original memory requirement.
+        var finalResource = patched
+        var header = Data(originalFile.prefix(16))
+        let repackNote: String
+        if let blocker = repackBlocker() {
+            repackNote = "declared graphics memory unchanged (\(blocker))"
+        } else {
+            var blocks: [Int: Data] = [:]
+            for t in textures { blocks[t.id] = expected[t.id] ?? t.data }
+            if let r = try repackGraphics(patched, blocks: blocks) {
+                finalResource = r.resource
+                header.replaceSubrange(12..<16, with: withUnsafeBytes(of: r.graphicsFlags.littleEndian) { Data($0) })
+                repackNote = "declared graphics memory \(declaredGraphicsBytes) → \(Self.resourceSizeFromFlags(r.graphicsFlags)) bytes"
+            } else {
+                repackNote = "declared graphics memory unchanged (no smaller page layout exists)"
+            }
+        }
+        var rebuilt = header
+        rebuilt.append(try Self.deflateRaw(finalResource))
 
-        // Full re-parse validation: the rebuilt file is inflated once, must reproduce the patched resource
+        // Full re-parse validation: the rebuilt file is inflated once, must reproduce the final resource
         // byte-for-byte, must parse again, and every texture must be exactly what the plan says
         // (reduced textures keep byte-identical surviving mip levels). One inflate serves both checks.
         let reopened = try YTDDocument.open(url: sourceURL, data: rebuilt, allowEmbedded: isEmbedded)
-        guard reopened.resourceData == patched else {
+        guard reopened.resourceData == finalResource else {
             throw YTDError("Rebuilt YTD failed its decompression round-trip check.")
         }
         guard reopened.textures.count == textures.count else { throw YTDError("Texture count changed after rebuild.") }
+        if finalResource.count != patched.count {
+            // Only the texture data pointers may differ in the system segment.
+            var a = patched.prefix(systemSize), b = finalResource.prefix(systemSize)
+            for t in textures {
+                a.replaceSubrange((t.metadataOffset + 0x70)..<(t.metadataOffset + 0x78), with: Data(count: 8))
+                b.replaceSubrange((t.metadataOffset + 0x70)..<(t.metadataOffset + 0x78), with: Data(count: 8))
+            }
+            guard a == b else { throw YTDError("Repacking changed system data other than texture pointers. Nothing was exported.") }
+            guard reopened.declaredGraphicsBytes < declaredGraphicsBytes else { throw YTDError("Repacked layout is not smaller. Nothing was exported.") }
+        }
         for (old, new) in zip(textures, reopened.textures) {
             let convertedFormat = plans[old.id]?.convert == true ? TextureReduction.dxt1 : old.format
             guard old.name == new.name, new.format == convertedFormat, old.metadataOffset == new.metadataOffset else { throw YTDError("Texture identity changed for \(old.name).") }
@@ -320,12 +354,16 @@ extension YTDDocument {
                     throw YTDError("Validation failed for \(old.name): reduced texture does not match its plan. Nothing was exported.")
                 }
             } else {
-                guard new.width == old.width, new.height == old.height, new.mipLevels == old.mipLevels, new.data == old.data else {
+                // Textures of unknown layout are sized "up to the next block", which can include padding after a repack.
+                let same = old.estimatedGPUBytes == nil ? new.data.starts(with: old.data) : new.data == old.data
+                guard new.width == old.width, new.height == old.height, new.mipLevels == old.mipLevels, same else {
                     throw YTDError("Validation failed for \(old.name): an untouched texture changed. Nothing was exported.")
                 }
             }
         }
-        return TextureReductionResult(data: rebuilt, entries: entries, originalFileBytes: originalFile.count, rebuiltFileBytes: rebuilt.count)
+        return TextureReductionResult(data: rebuilt, entries: entries, originalFileBytes: originalFile.count, rebuiltFileBytes: rebuilt.count,
+                                      declaredGraphicsBefore: declaredGraphicsBytes, declaredGraphicsAfter: reopened.declaredGraphicsBytes,
+                                      repackNote: repackNote)
     }
 }
 
@@ -359,5 +397,216 @@ enum DDSExporter {
         for v in h { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
         out.append(data)
         return out
+    }
+}
+
+// MARK: - RSC7 graphics-segment repacking (the DECLARED graphics memory)
+//
+// The game does not size a resource from its texture headers: it allocates the pages that the RSC7 page
+// flags declare (the same flags are copied into the RPF table of contents). Reducing pixel data in place
+// and zero-filling the freed bytes therefore makes the FILE smaller (zeros compress) while the declared
+// graphics memory stays exactly the same. To make the requirement itself smaller, the texture data blocks
+// are re-laid-out into the fewest/smallest pages and new graphics flags are written.
+//
+// Page flag layout (as read by resourceSizeFromFlags): bits 0-3 base shift (base = 0x200 << shift),
+// then page counts per size multiple: ×256 bit 4 (max 1), ×128 bits 5-6 (3), ×64 bits 7-10 (15),
+// ×32 bits 11-16 (63), ×16 bits 17-23 (127), ×8 bit 24, ×4 bit 25, ×2 bit 26, ×1 bit 27 (1 each).
+// bits 28-31 carry resource-version bits and are preserved. Pages are laid out largest first; a block
+// never crosses a page boundary.
+enum RSC7PageLayout {
+    static let multipliers = [256, 128, 64, 32, 16, 8, 4, 2, 1]
+    static let maxCounts = [1, 3, 15, 63, 127, 1, 1, 1, 1]
+    static let countShifts: [UInt32] = [4, 5, 7, 11, 17, 24, 25, 26, 27]
+
+    struct Layout: Equatable {
+        /// Page flags without the version nibble (bits 28-31 are 0).
+        let flags: UInt32
+        let totalBytes: Int
+        /// Offset of each input block (same order as the input sizes).
+        let offsets: [Int]
+    }
+
+    static func flags(baseShift: Int, counts: [Int]) -> UInt32 {
+        var f = UInt32(baseShift)
+        for (i, c) in counts.enumerated() { f |= UInt32(c) << countShifts[i] }
+        return f
+    }
+
+    static func align(_ v: Int, _ a: Int) -> Int { (v + a - 1) / a * a }
+
+    /// Packs blocks (first-fit decreasing, best fit) for every base page size and returns the layout with
+    /// the smallest total. nil when no valid layout exists (more pages than the flags can describe).
+    static func pack(_ sizes: [Int], alignment: Int = 256) -> Layout? {
+        guard !sizes.isEmpty, sizes.allSatisfy({ $0 > 0 }), alignment > 0 else { return nil }
+        let order = sizes.indices.sorted { sizes[$0] != sizes[$1] ? sizes[$0] > sizes[$1] : $0 < $1 }
+        var best: Layout?
+        for shift in 0..<16 {
+            let base = 0x200 << shift
+            guard sizes[order[0]] <= base * 256 else { continue }
+            struct Page { var tier: Int; var used: Int }
+            var pages: [Page] = [], counts = [Int](repeating: 0, count: 9)
+            var place = [Int](repeating: 0, count: sizes.count), inPage = [Int](repeating: 0, count: sizes.count)
+            var ok = true
+            for b in order {
+                let s = sizes[b]
+                var chosen = -1, slack = Int.max
+                for (i, p) in pages.enumerated() {
+                    let at = align(p.used, alignment), cap = base * multipliers[p.tier]
+                    if at + s <= cap, cap - (at + s) < slack { chosen = i; slack = cap - (at + s) }
+                }
+                if chosen < 0 {
+                    guard let tier = (0..<9).reversed().first(where: { base * multipliers[$0] >= s && counts[$0] < maxCounts[$0] }) else { ok = false; break }
+                    counts[tier] += 1; pages.append(Page(tier: tier, used: 0)); chosen = pages.count - 1
+                }
+                let at = align(pages[chosen].used, alignment)
+                place[b] = chosen; inPage[b] = at; pages[chosen].used = at + s
+            }
+            guard ok else { continue }
+            // Shrink each page to the smallest free tier that still holds what was placed in it.
+            for i in pages.indices.sorted(by: { pages[$0].used > pages[$1].used }) {
+                counts[pages[i].tier] -= 1
+                let tier = (0..<9).reversed().first { base * multipliers[$0] >= pages[i].used && counts[$0] < maxCounts[$0] } ?? pages[i].tier
+                pages[i].tier = tier; counts[tier] += 1
+            }
+            let total = pages.reduce(0) { $0 + base * multipliers[$1.tier] }
+            guard total < best?.totalBytes ?? Int.max else { continue }
+            // Largest pages first (stable for equal tiers).
+            let pageOrder = pages.indices.sorted { pages[$0].tier != pages[$1].tier ? pages[$0].tier < pages[$1].tier : $0 < $1 }
+            var start = [Int](repeating: 0, count: pages.count), cursor = 0
+            for i in pageOrder { start[i] = cursor; cursor += base * multipliers[pages[i].tier] }
+            let f = flags(baseShift: shift, counts: counts)
+            guard YTDDocument.resourceSizeFromFlags(f) == total else { continue }
+            best = Layout(flags: f, totalBytes: total, offsets: sizes.indices.map { start[place[$0]] + inPage[$0] })
+        }
+        return best
+    }
+}
+
+extension YTDDocument {
+    /// Graphics memory the resource DECLARES (RSC7 graphics page flags). This is what the game allocates.
+    var declaredGraphicsBytes: Int { Self.resourceSizeFromFlags(graphicsFlags) }
+    /// Main (system) memory the resource declares.
+    var declaredSystemBytes: Int { systemSize }
+    var graphicsSegmentBytes: Int { resourceData.count - systemSize }
+
+    /// Why the graphics segment of this document cannot be re-laid-out, or nil when it can: it must be a
+    /// plain texture dictionary (no vertex/index buffers), textures must not share storage, and the only
+    /// graphics pointers in the system segment must be the texture data pointers.
+    func repackBlocker() -> String? {
+        guard !isEmbedded else { return "embedded textures share the graphics segment with model buffers" }
+        guard !textures.isEmpty else { return "no textures" }
+        guard Set(textures.map(\.graphicsDataOffset)).count == textures.count, sharedStorageIDsPublic().isEmpty else { return "textures share storage" }
+        let gsize = graphicsSegmentBytes
+        let known = Set(textures.map { $0.metadataOffset + 0x70 })
+        var o = 0
+        let foreign: Bool = resourceData.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            while o + 8 <= systemSize {
+                let v = raw.loadUnaligned(fromByteOffset: o, as: UInt64.self).littleEndian
+                if v >= 0x6000_0000 && v < 0x6000_0000 + UInt64(gsize) && !known.contains(o) { return true }
+                o += 8
+            }
+            return false
+        }
+        return foreign ? "the system segment holds graphics pointers other than texture data" : nil
+    }
+
+    func sharedStorageIDsPublic() -> Set<Int> {
+        let sorted = textures.sorted { $0.graphicsDataOffset < $1.graphicsDataOffset }
+        var shared = Set<Int>()
+        for i in sorted.indices.dropFirst() where sorted[i].graphicsDataOffset < sorted[i - 1].graphicsDataOffset + sorted[i - 1].data.count {
+            shared.insert(sorted[i - 1].id); shared.insert(sorted[i].id)
+        }
+        return shared
+    }
+
+    /// Alignment used by the source file for texture data (the largest power of two, 16…4096, dividing every
+    /// texture's offset), so the repacked layout never aligns blocks more loosely than the original did.
+    func textureDataAlignment() -> Int {
+        var a = 4096
+        for t in textures {
+            let off = t.graphicsDataOffset - systemSize
+            while a > 16 && off % a != 0 { a /= 2 }
+        }
+        return max(16, a)
+    }
+
+    /// Re-lays-out the graphics segment of `resource` (system bytes + graphics bytes, same layout as
+    /// resourceData) with each texture's block taken from `blocks` (its final pixel data), and returns the
+    /// new resource bytes and the new graphics flags (version nibble preserved). nil when the layout would
+    /// not be smaller than the current declaration.
+    func repackGraphics(_ resource: Data, blocks: [Int: Data]) throws -> (resource: Data, graphicsFlags: UInt32)? {
+        let sizes = textures.map { blocks[$0.id]?.count ?? $0.data.count }
+        guard let layout = RSC7PageLayout.pack(sizes, alignment: textureDataAlignment()) else { return nil }
+        guard layout.totalBytes < declaredGraphicsBytes else { return nil }
+        var out = Data(resource.prefix(systemSize))
+        out.append(Data(count: layout.totalBytes))
+        for (i, t) in textures.enumerated() {
+            let block = blocks[t.id] ?? t.data
+            let at = systemSize + layout.offsets[i]
+            out.replaceSubrange(at..<(at + block.count), with: block)
+            var p = (UInt64(0x6000_0000) + UInt64(layout.offsets[i])).littleEndian
+            withUnsafeBytes(of: &p) { out.replaceSubrange((t.metadataOffset + 0x70)..<(t.metadataOffset + 0x78), with: $0) }
+        }
+        return (out, layout.flags | (graphicsFlags & 0xF000_0000))
+    }
+
+    /// Lossless repack of an unmodified dictionary (no pixel changes): only the declared graphics memory
+    /// shrinks, when the original layout wasted pages. nil when it cannot be made smaller.
+    func repackedWithoutChanges() throws -> Data? {
+        guard repackBlocker() == nil, let r = try repackGraphics(resourceData, blocks: [:]) else { return nil }
+        var file = Data(originalFile.prefix(12))
+        withUnsafeBytes(of: r.graphicsFlags.littleEndian) { file.append(contentsOf: $0) }
+        file.append(try Self.deflateRaw(r.resource))
+        let check = try YTDDocument.open(url: sourceURL, data: file)
+        guard check.textures.count == textures.count else { throw YTDError("Repack validation failed: texture count changed.") }
+        for (a, b) in zip(textures, check.textures) {
+            guard a.name == b.name, a.width == b.width, a.height == b.height, a.format == b.format, a.mipLevels == b.mipLevels,
+                  a.estimatedGPUBytes == nil ? b.data.starts(with: a.data) : b.data == a.data else {
+                throw YTDError("Repack validation failed for \(a.name).")
+            }
+        }
+        guard check.declaredGraphicsBytes < declaredGraphicsBytes else { return nil }
+        return file
+    }
+}
+
+extension YTDDocument {
+    /// Declared graphics memory this dictionary would have after `plan` is applied (the same packer the
+    /// rebuild uses). Equal to the current declaration when the segment cannot be repacked.
+    func predictedDeclaredGraphics(after plan: [(YTDTexture, TextureReduction.Decision)]) -> Int {
+        guard repackBlocker() == nil else { return declaredGraphicsBytes }
+        let sizes = plan.map { item -> Int in if case .reduce(let p) = item.1 { return p.newBytes }; return item.0.data.count }
+        guard let l = RSC7PageLayout.pack(sizes, alignment: textureDataAlignment()) else { return declaredGraphicsBytes }
+        return min(l.totalBytes, declaredGraphicsBytes)
+    }
+}
+
+/// One texture's properties before and after optimisation, as re-read from the written file.
+struct TextureChange: Codable, Equatable {
+    let name: String
+    let formatBefore: String, formatAfter: String
+    let widthBefore: Int, heightBefore: Int, widthAfter: Int, heightAfter: Int
+    let mipsBefore: Int, mipsAfter: Int
+    let bytesBefore: Int, bytesAfter: Int
+    /// Empty when changed; otherwise why it was kept.
+    let keptReason: String
+    var changed: Bool { widthAfter != widthBefore || heightAfter != heightBefore || formatAfter != formatBefore || mipsAfter != mipsBefore }
+    var line: String {
+        "\(name): \(widthBefore)×\(heightBefore) \(formatBefore) \(mipsBefore) mip(s) \(GraphicsBudget.mb(bytesBefore))"
+            + (changed ? " → \(widthAfter)×\(heightAfter) \(formatAfter) \(mipsAfter) mip(s) \(GraphicsBudget.mb(bytesAfter))" : " — kept (\(keptReason.isEmpty ? "unchanged" : keptReason))")
+    }
+
+    /// Compares two parsed copies of the same dictionary texture by texture (matched by name).
+    static func compare(_ before: YTDDocument, _ after: YTDDocument, reasons: [String: String] = [:]) -> [TextureChange] {
+        var byName: [String: YTDTexture] = [:]
+        for t in after.textures where byName[t.name.lowercased()] == nil { byName[t.name.lowercased()] = t }
+        return before.textures.map { o in
+            let n = byName[o.name.lowercased()] ?? o
+            return TextureChange(name: o.name, formatBefore: o.formatName, formatAfter: n.formatName,
+                                 widthBefore: o.width, heightBefore: o.height, widthAfter: n.width, heightAfter: n.height,
+                                 mipsBefore: o.mipLevels, mipsAfter: n.mipLevels,
+                                 bytesBefore: o.estimatedGPUBytes ?? o.data.count, bytesAfter: n.estimatedGPUBytes ?? n.data.count,
+                                 keptReason: reasons[o.name.lowercased()] ?? "")
+        }
     }
 }

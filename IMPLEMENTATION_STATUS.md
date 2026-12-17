@@ -52,6 +52,49 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 7 — graphics memory the game allocates (Blood of the Fallen: 118 MB → 118 MB)
+**Reported:** after optimisation the files were smaller, but GTA V still said the mod needs 118 MB of graphics memory.
+**Root cause (in code):** `YTDDocument.reduceTextures` (`YTDMipOptimizer.swift`) shrank pixel data *in place* and
+zero-filled the freed bytes, leaving the RSC7 graphics page flags unchanged. Its own header comment said so ("does not
+shrink the resource's declared (streaming) size"). Those flags declare the pages the game allocates, and
+`RPF7ArchiveWriter`/`RPF7ArchiveEditor` copy them into the RPF table of contents. So the file compressed smaller (zeros)
+while the declared requirement stayed identical. A repacker existed only in the untested `GraphicsMemory.swift`
+`compacted()` (used by one secondary screen). Budgets were also compared with the header estimate (e.g. 24 MB) instead
+of the declared size (32 MB), so a file could be called "fits" while the game would still refuse it.
+**Fix:**
+- `RSC7PageLayout.pack` (packs blocks into pages, best fit, page-boundary safe, flag limits respected) and
+  `YTDDocument.repackGraphics`. `reduceTextures` now re-lays-out the graphics segment and writes new graphics flags
+  (version bits preserved), then validates: the system segment may differ only in texture data pointers, the declared
+  size must drop, every texture must re-parse as planned.
+- Plain YTDs only. Embedded YDR/YFT dictionaries share the segment with vertex/index buffers: there the declared size
+  is reported unchanged, with a warning, never faked (`repackBlocker`).
+- Lossless page repack for unmodified dictionaries with wasted pages (`repackedWithoutChanges`). `compacted()` now
+  delegates to it.
+- Every report separates **file size**, **estimated texture memory** and **declared graphics memory**: the Analyzer
+  predicts the after-figure with the same packer, the RPF pipeline sums its members, `OptimizeResult.declaredBefore/After`
+  and `ItemResult` store per-file declared and per-texture before/after (`TextureChange`, re-read from the written file).
+  When the declared memory did not drop, the result says "NOT reduced" in the log, Mod Optimizer and Analyzer.
+- Budgets use `GraphicsBudget.requiredBytes` = max(estimate, declared) for plain YTDs.
+- Accounting fix: when a file's output is discarded, its GPU/declared savings are reverted (previously still counted).
+- Verification: a texture planned for reduction that is unchanged in the written file fails the file (original kept).
+**Tests (SWIFT-LINUX):** engine runtime **224 passed, 0 failed**.
+- Packer: flags decode to the size, no overlap, no block crosses a page.
+- Synthetic Blood-of-the-Fallen-style `fxdecal.ytd` (4096×2048 + 2048² DXT5 alpha decals, BC5 normal map, single-mip
+  FX texture, DXT1 bullet hole, unknown format), declared **32 MB**:
+  - 1024 px blood/decal limit gives **7 MB**, inside an OIV and inside an RPF (checked in the RPF TOC flags).
+    Surviving mips are byte-identical, so alpha is preserved; aspect ratio and format are kept; the unknown format is kept.
+  - 512 px resamples the single-mip FX texture.
+  - "Original resolution" reports NOT reduced.
+  - A 28 MB budget (estimate 24, declared 32) is now reduced (to 20 MB).
+  - A vehicle mod with a 2048 px limit goes from 32 to 20 MB.
+  - A padded 64 MB layout repacks losslessly to 32 MB.
+- Python 124 OK.
+**Not verified:**
+- The real Blood of the Fallen files (not available here).
+- Whether the game's message uses exactly the page-flag size: this is inferred from the format, as it is the only size
+  the game is given before loading.
+- In-game loading and the iOS port's texture-format support.
+
 ## Session 6 — graphics-memory budget and lower-resolution files (fxdecal.ytd warning)
 The game warns "x64/textures/fxdecal.ytd needs ??? MB of graphics memory … A smaller version can be made on a
 computer from the download's lower-resolution files (make_mod_rpf.py import-oiv --use)". The PC script's source
@@ -115,7 +158,9 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
 ## Exact next task
 1. If the latest Actions run fails, read "Show first compiler errors" / `YTDStudio-build-logs`, fix in
    `YTDStudio_iOS/`, `python3 scripts/source_archive.py pack`, commit, push, repeat.
-2. Run Mod Optimizer on the user's Blood of the Fallen OIV; record the per-file results it reports.
+2. Run Mod Optimizer on the user's Blood of the Fallen OIV with a Blood & decals limit (e.g. 1024 px). Record
+   "Graphics memory the game allocates" before → after and the number the game reports after installing; if the
+   game's number does not follow the page-flag figure, capture the installed fxdecal.ytd for analysis.
 3. On success download `YTDStudio-LiveContainer-IPA` (IPA + `.sha256` + build info), install on the iPhone Air,
    run the Mod Analyzer on `SampleFiles/YTD_Studio_Import_Test.zip` and on the real `_ios_car_textures.rpf`
    (enable 7FPR in Settings ▸ Processing), record texture format codes and memory (Xcode/Instruments).

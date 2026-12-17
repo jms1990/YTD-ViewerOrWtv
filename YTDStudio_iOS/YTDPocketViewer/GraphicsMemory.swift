@@ -3,58 +3,8 @@ import Metal
 
 extension YTDDocument {
     /// Repacks texture data and rewrites the RSC7 graphics flags, so the DECLARED size shrinks too.
-    func compacted() throws -> Data {
-        let order = textures.sorted { $0.data.count > $1.data.count }
-        guard let first = order.first else { return originalFile }
-        guard Set(textures.map(\.graphicsDataOffset)).count == textures.count else { throw YTDError("Shared texture storage; not repacked.") }
-        var smallest = 0x2000
-        while smallest < first.data.count { smallest <<= 1 }
-        var best: (total: Int, flags: UInt32, offsets: [Int: Int])?
-        for page in [smallest, smallest * 2, smallest * 4, smallest * 8] {
-            var used: [Int] = [], spot: [Int: (page: Int, at: Int)] = [:]
-            for t in order {
-                let i = used.indices.first { ((used[$0] + 255) & ~255) + t.data.count <= page } ?? used.count
-                if i == used.count { used.append(0) }
-                let at = (used[i] + 255) & ~255
-                spot[t.id] = (i, at); used[i] = at + t.data.count
-            }
-            let last = used.indices.min { used[$0] < used[$1] }!
-            let base = page / 16, rem = used[last]
-            var k = 0
-            while base << k < rem { k += 1 }
-            let full = k >= 4 ? used.count : used.count - 1
-            guard full <= 127 else { continue }
-            let total = full * page + (k < 4 ? base << k : 0)
-            guard total < best?.total ?? Int.max else { continue }
-            var flags = UInt32(base.trailingZeroBitCount - 9) | UInt32(full) << 17
-            if k < 4 { flags |= 1 << UInt32(27 - k) }
-            var offsets: [Int: Int] = [:]
-            for (id, s) in spot {
-                let slot = s.page == last ? used.count - 1 : (s.page > last ? s.page - 1 : s.page)
-                offsets[id] = slot * page + s.at
-            }
-            best = (total, flags, offsets)
-        }
-        guard let pack = best else { throw YTDError("Too many pages to repack.") }
-        let total = pack.total, offsets = pack.offsets
-        let flags = pack.flags | (originalFile.prefix(16).suffix(4).reversed().reduce(UInt32(0)) { $0 << 8 | UInt32($1) } & 0xF000_0000)
-
-        var out = Data(resourceData.prefix(systemSize))
-        out.append(Data(count: total))
-        for t in textures {
-            let o = offsets[t.id]!
-            out.replaceSubrange(systemSize + o ..< systemSize + o + t.data.count, with: t.data)
-            var p = UInt64(0x6000_0000 + o).littleEndian
-            withUnsafeBytes(of: &p) { out.replaceSubrange(t.metadataOffset + 0x70 ..< t.metadataOffset + 0x78, with: $0) }
-        }
-        var file = Data(originalFile.prefix(12))
-        var f = flags.littleEndian
-        withUnsafeBytes(of: &f) { file.append(contentsOf: $0) }
-        file.append(try Self.deflateRaw(out))
-        let check = try YTDDocument.open(url: sourceURL, data: file)
-        guard check.textures.count == textures.count, zip(check.textures, textures).allSatisfy({ $0.data.starts(with: $1.data) }) else { throw YTDError("Repack validation failed.") }
-        return file
-    }
+    /// reduceTextures already does this; this keeps the old entry point, using the tested packer.
+    func compacted() throws -> Data { try repackedWithoutChanges() ?? originalFile }
 }
 
 enum MemoryFit {

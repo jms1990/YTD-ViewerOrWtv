@@ -187,6 +187,11 @@ struct ModAnalyzerView: View {
         }
     }
 
+    private func declaredPair(_ before: Int, _ after: Int) -> String {
+        guard before > 0 else { return "—" }
+        return after < before ? "\(mb(before)) → \(mb(after))" : "\(mb(before)) (not reduced)"
+    }
+
     private func budgetLine(_ f: ModFileReport) -> String {
         var line = "\(f.path): \(mb(f.gpuBytes)) → \(mb(f.gpuBytesAfter))"
         if let alt = f.alternativePath { line += " using \(alt)" }
@@ -202,6 +207,7 @@ struct ModAnalyzerView: View {
             LabeledContent("Total size", value: ByteCountFormatter.string(fromByteCount: r.totalBytes, countStyle: .file))
             LabeledContent("Texture GPU memory (est.)", value: mb(r.gpuBytes))
             LabeledContent("After optimisation (est.)", value: mb(r.gpuBytesAfter))
+            LabeledContent("Graphics memory the game allocates", value: declaredPair(r.declaredBytes, r.declaredBytesAfter))
             LabeledContent("Reducible textures", value: "\(r.reducibleTextures)")
             if !r.overBudgetFiles.isEmpty {
                 LabeledContent("Over graphics-memory budget", value: "\(r.overBudgetFiles.count) file(s)")
@@ -226,7 +232,7 @@ struct ModAnalyzerView: View {
                 .disabled(busy || (r.reducibleTextures == 0 && r.overBudgetFiles.isEmpty))
             if let reportFile { ShareLink(item: reportFile) { Label("Share analysis report", systemImage: "doc.text") } }
         } header: { Text("Analysis") } footer: {
-            Text("Change the size limit and texture rules in Settings ▸ Processing. Estimates come from texture dimensions, format and mip count; actual in-game memory also depends on the game build and other loaded assets.")
+            Text("Change the size limit and texture rules in Settings ▸ Processing. \"Graphics memory the game allocates\" is read from each texture dictionary's RSC7 page flags (also copied into RPF archives) — the figure the game's \"needs … MB of graphics memory\" check is based on; a smaller file alone does not change it. Texture estimates come from dimensions, format and mip count. Neither is an in-game measurement.")
         }
     }
 
@@ -235,6 +241,7 @@ struct ModAnalyzerView: View {
             if r.outputURL == nil {
                 LabeledContent("Textures found", value: "\(r.texturesSeen)")
                 LabeledContent("Texture GPU memory (est.)", value: mb(r.gpuBytesBefore))
+                LabeledContent("Graphics memory the game allocates", value: declaredPair(r.declaredBefore, r.declaredBefore))
                 Text("Nothing was reduced with the current settings. Each file's reason is listed below; lower the maximum texture size in Settings ▸ Processing to reduce more.").font(.footnote).foregroundStyle(.secondary)
             }
             if let out = r.outputURL {
@@ -247,6 +254,7 @@ struct ModAnalyzerView: View {
                 LabeledContent("Changed files", value: "\(r.changedFiles.count)")
                 LabeledContent("Preserved files", value: "\(r.preservedFiles)")
                 LabeledContent("Texture GPU memory (est.)", value: "\(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter))")
+                LabeledContent("Graphics memory the game allocates", value: declaredPair(r.declaredBefore, r.declaredAfter))
                 LabeledContent("Mod size", value: "\(ByteCountFormatter.string(fromByteCount: r.inputBytes, countStyle: .file)) → \(ByteCountFormatter.string(fromByteCount: r.outputBytes, countStyle: .file))")
                 Text(out.lastPathComponent).font(.footnote.monospaced())
                 SaveToFilesButton(title: "Save optimised mod to Files", filename: out.lastPathComponent, source: .file(out))
