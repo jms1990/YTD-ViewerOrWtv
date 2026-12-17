@@ -52,6 +52,26 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 8 — Blood of the Fallen: no blood after optimisation (root-cause report)
+The original mods were not provided; everything below uses original synthetic fixtures (blood splats encoded as real
+DXT5/DXT1 alpha, a decal data file, a particle dictionary, an Uninstall folder). The format facts come from
+CodeWalker (MIT) `ResourceBuilder.cs` / `RpfFile.cs` / `Texture.cs` and ragekit (MIT) `docs/resources.md`,
+read from GitHub.
+
+| # | Identified problem | Evidence | Stage / files | Repair | Regression test |
+|---|---|---|---|---|---|
+| 1 | The iOS port switches the mod off when fxdecal.ytd declares too much graphics memory ("Realistic Blood FX is switched off: … needs … MB") → no blood at all. Builds before 081ea4f never lowered the declared size. | The user's in-game message; `reduceTextures` left the page flags unchanged (Session 7). | `YTDMipOptimizer.reduceTextures`, RPF writer/editor copying the flags | Session 7 repack; budgets judged on the declared size | "1024 px limit: 32 → 8 MB", "OIV …", "RPF table of contents …" |
+| 2 | The 081ea4f repack rewrote the page flags but not the resource's **page map** (root + 8: 16 + 8 per page; counts at bytes 8/9, or 0/1 in tool-written files). Flags and map disagreed: a resource the game may refuse to load. | ragekit: "its counts (bytes 8 and 9) equal the flags'"; checked on 4 of the 5 sample resources (bytes 8/9) and michael_de_santa.ytd (bytes 0/1). | `repackGraphics` | The count is updated; never more graphics pages than the original (the map has no more slots); no repack when the map is not recognised | "page map counts match", "real … page map still consistent", "no recognisable page map … unchanged" |
+| 3 | The repack could write the single-page ×8…×1 page classes and ignored the 128-page limit. | CodeWalker's writer (AssignPositions2) uses only ×16…×256; ragekit: ≤128 pages, no page under 8 KB | `RSC7PageLayout.pack` | Only ×16…×256 written; page limit enforced; ragekit's three page-opening strategies, fewest bytes then pages | packer tests, "page limit respected" |
+| 4 | The "lower-resolution copy" rule accepted ANY smaller fxdecal.ytd with the same texture names, including an Uninstall/vanilla backup shipped in the download, which silently removes the mod's look. | `TextureAlternativeIndex.alternative` only compared names and size. | `GraphicsBudget.swift` | Refused: uninstall/original/vanilla/backup/default folders; must be labelled low/lite/1K/2K…, same transparency per texture, not larger, same aspect | "uninstall/vanilla copy is refused …" |
+| 5 | Nothing checked that an exported mod still did what it did before: only structure was re-parsed. | — | whole pipeline | `ModIntegrity.swift`: functionality profile before, profile of the export reopened from scratch, levels 1–4; failing files restored and the mod rebuilt (≤2 passes), else nothing exported | "broken exports are detected", "automatic repair" |
+Ruled out with evidence: the DXT1/DXT5 block resampler (a 1024 → 512 resample keeps the transparent area 70% → 70% and the red
+90 → 92); the texture header fields (CodeWalker's DDS import sets exactly the fields we change); OIV assembly.xml and
+data files (byte-identical).
+Not verified: the real Blood of the Fallen / Blood & Gore files; in-game rendering (level 5); BC7/BC5 decoded checks.
+
+Tests (SWIFT-LINUX): engine runtime **265 passed, 0 failed**; Python 124 OK.
+
 ## Session 7 — graphics memory the game allocates (Blood of the Fallen: 118 MB → 118 MB)
 **Reported:** after optimisation the files were smaller, but GTA V still said the mod needs 118 MB of graphics memory.
 **Root cause (in code):** `YTDDocument.reduceTextures` (`YTDMipOptimizer.swift`) shrank pixel data *in place* and

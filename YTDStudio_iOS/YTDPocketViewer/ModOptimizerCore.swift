@@ -456,18 +456,23 @@ enum ModOptimizerEngine {
                     : "graphics memory the game allocates NOT reduced (\(mb(r.declaredBefore))) — a smaller file alone does not lower it; ")
                 let summary = "\(r.texturesReduced) of \(r.texturesSeen) texture(s) reduced; " + declaredNote + "texture memory (est.) \(mb(r.gpuBytesBefore)) → \(mb(r.gpuBytesAfter)); " + budgetNote
                     + "\(r.count(.optimized) + r.count(.partial)) optimized, \(r.count(.unchanged)) unchanged, \(r.count(.skipped)) skipped, \(r.count(.failed)) failed"
+                let integrityNote = r.integrity.map { " " + $0.summary + ($0.passed ? "" : " " + $0.errors.prefix(5).map { "[L\($0.level)] \($0.path): \($0.message)" }.joined(separator: "; ")) } ?? " Export verification not run."
+                let repairNote = r.repairAttempts > 0 ? " Repair: \(r.count(.restored)) file(s) restored to their original after failing verification." : ""
                 guard let out = r.outputURL else {
                     try copyOriginal()
-                    var res = result(.unchanged, .verified, summary + ". " + (r.log.last ?? "No smaller valid output; original kept."), at: target)
+                    let brokenAndRefused = r.integrity.map { !$0.passed } ?? false
+                    var res = result(brokenAndRefused ? .failed : .unchanged, brokenAndRefused ? .failed : .verified,
+                                     summary + ". " + (r.log.last ?? "No smaller valid output; original kept.") + integrityNote, at: target)
                     res.details = details
                     if r.declaredBefore > 0 { res.declaredBefore = r.declaredBefore; res.declaredAfter = r.declaredBefore }
                     return res
                 }
                 try? fm.removeItem(at: target)
                 try fm.moveItem(at: out, to: target)
-                let anyFailed = r.count(.failed) > 0 || r.count(.partial) > 0
-                var res = result(anyFailed ? .partial : .optimized, .verified,
-                                 summary + ". Every changed file was re-opened and checked; preserved files are SHA-256 identical.", at: target)
+                let anyFailed = r.count(.failed) > 0 || r.count(.partial) > 0 || r.count(.restored) > 0
+                let validation: Validation = r.integrity == nil ? .unverified : (r.integrity!.passed ? (r.integrity!.warnings.isEmpty ? .verified : .warning) : .failed)
+                var res = result(anyFailed ? .partial : .optimized, validation,
+                                 summary + ". The exported mod was reopened and compared with the original's requirements." + integrityNote + repairNote, at: target)
                 res.details = details
                 if r.declaredBefore > 0 { res.declaredBefore = r.declaredBefore; res.declaredAfter = r.declaredAfter }
                 return res

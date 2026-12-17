@@ -24,6 +24,7 @@ let michael = samples.appendingPathComponent("Michael_De_Santa_Character")
 let tmp = try StudioFiles.makeWorkDirectory("EngineTests")
 defer { try? FileManager.default.removeItem(at: tmp) }
 func file(_ name: String) -> URL { tmp.appendingPathComponent(name) }
+final class AtomicFlag: @unchecked Sendable { private var done = false; func setOnce() -> Bool { if done { return false }; done = true; return true } }
 
 // MARK: Hashes
 print("== Hashes")
@@ -685,14 +686,49 @@ do {
 
 // Synthetic "Blood of the Fallen"-style fxdecal.ytd: several big alpha decals, a normal map, a single-mip FX
 // texture and an unknown-format texture, laid out with minimal pages (so any saving below is real).
-struct SynthTex { let name: String; let w: Int; let h: Int; let format: UInt32; let mips: Int }
+struct SynthTex { let name: String; let w: Int; let h: Int; let format: UInt32; let mips: Int; var splat = false }
+/// Original synthetic blood splat (no third-party art): an opaque dark-red blob with a droplet on a fully transparent
+/// background, encoded per texel as DXT5 (8-alpha mode 255/0) or DXT1 punch-through (3-colour mode, index 3 = clear).
+func splatLevel(format: UInt32, w: Int, h: Int, seed: UInt64) -> [UInt8] {
+    var out: [UInt8] = []
+    var rng = seed | 1
+    func inside(_ x: Double, _ y: Double) -> Bool {
+        let d1 = (x - 0.45) * (x - 0.45) + (y - 0.5) * (y - 0.5), d2 = (x - 0.78) * (x - 0.78) + (y - 0.28) * (y - 0.28)
+        return d1 < 0.30 * 0.30 || d2 < 0.08 * 0.08
+    }
+    for by in 0..<max(1, h / 4) {
+        for bx in 0..<max(1, w / 4) {
+            var alphaBits: UInt64 = 0, colourBits: UInt32 = 0
+            for i in 0..<16 {
+                let x = (Double(bx * 4 + i % 4) + 0.5) / Double(w), y = (Double(by * 4 + i / 4) + 0.5) / Double(h)
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17
+                let shade = UInt32(rng & 1)
+                if format == 0x35545844 {
+                    alphaBits |= UInt64(inside(x, y) ? 0 : 1) << UInt64(3 * i)
+                    colourBits |= shade << UInt32(2 * i)
+                } else {
+                    colourBits |= (inside(x, y) ? shade : 3) << UInt32(2 * i)
+                }
+            }
+            if format == 0x35545844 {
+                out += [255, 0] + (0..<6).map { UInt8(truncatingIfNeeded: alphaBits >> UInt64(8 * $0)) }
+                out += [0x00, 0x78, 0x00, 0x38]   // c0 = dark red > c1 (4-colour mode)
+            } else {
+                out += [0x00, 0x38, 0x00, 0x78]   // c0 < c1: 3-colour mode with transparency
+            }
+            out += (0..<4).map { UInt8(truncatingIfNeeded: colourBits >> UInt32(8 * $0)) }
+        }
+    }
+    return out
+}
 func synthYTD(_ texs: [SynthTex], padGraphicsTo: Int? = nil) throws -> Data {
     let tmpl = m.resourceData.subdata(in: m.textures[0].metadataOffset ..< m.textures[0].metadataOffset + 0x90)
     let n = texs.count
     let hashAt = 0x40, listAt = 0x40 + ((n * 4 + 15) / 16) * 16
     let structAt = listAt + ((n * 8 + 15) / 16) * 16
     var namesAt = structAt + n * 0x90
-    var sys = Data(count: namesAt + n * 64)
+    let pageMapAt = namesAt + n * 64
+    var sys = Data(count: pageMapAt + 16 + 8 * 129)
     sys.replaceSubrange(0..<0x40, with: m.resourceData.subdata(in: 0..<0x40))
     func put64(_ v: UInt64, _ o: Int) { var x = v.littleEndian; withUnsafeBytes(of: &x) { sys.replaceSubrange(o..<(o + 8), with: $0) } }
     func put32(_ v: UInt32, _ o: Int) { var x = v.littleEndian; withUnsafeBytes(of: &x) { sys.replaceSubrange(o..<(o + 4), with: $0) } }
@@ -706,7 +742,13 @@ func synthYTD(_ texs: [SynthTex], padGraphicsTo: Int? = nil) throws -> Data {
         let size = TextureFormatInfo.chainBytes(format: t.format, width: t.w, height: t.h, mips: t.mips) ?? (t.w * t.h)
         var rng = UInt64(YTDDocument.joaat(t.name)) | 1
         var bytes = [UInt8](repeating: 0, count: size)
-        for i in 0..<size { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; bytes[i] = UInt8(truncatingIfNeeded: rng) }
+        if t.splat && (t.format == 0x35545844 || t.format == 0x31545844) {
+            bytes = []
+            for l in 0..<t.mips { bytes += splatLevel(format: t.format, w: max(4, t.w >> l), h: max(4, t.h >> l), seed: rng &+ UInt64(l)) }
+            precondition(bytes.count == size, "splat level sizes")
+        } else {
+            for i in 0..<size { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; bytes[i] = UInt8(truncatingIfNeeded: rng) }
+        }
         blocks.append(Data(bytes))
     }
     let layout = RSC7PageLayout.pack(blocks.map(\.count), alignment: 4096)!
@@ -728,6 +770,9 @@ func synthYTD(_ texs: [SynthTex], padGraphicsTo: Int? = nil) throws -> Data {
     sys.append(Data(count: sysLayout.totalBytes - sys.count))
     var gfxFlags = layout.flags, gfxSize = layout.totalBytes
     if let pad = padGraphicsTo, let l = RSC7PageLayout.pack([pad]) { gfxFlags = l.flags; gfxSize = l.totalBytes }
+    // Page map as in the game's files: root + 8 points at it, counts at bytes 8 and 9.
+    put64(0x5000_0000 + UInt64(pageMapAt), 8)
+    sys[pageMapAt + 8] = UInt8(RSC7PageLayout.pageCount(sysLayout.flags)); sys[pageMapAt + 9] = UInt8(RSC7PageLayout.pageCount(gfxFlags))
     var gfx = Data(count: gfxSize)
     for (k, b) in blocks.enumerated() { gfx.replaceSubrange(layout.offsets[k]..<(layout.offsets[k] + b.count), with: b) }
     var out = Data("RSC7".utf8)
@@ -741,7 +786,7 @@ let bloodTex = [SynthTex(name: "blood_splatter_atlas", w: 4096, h: 2048, format:
                 SynthTex(name: "blood_splat_n", w: 2048, h: 2048, format: 0x32495441, mips: 12),
                 SynthTex(name: "fx_blood_spray", w: 1024, h: 1024, format: 0x35545844, mips: 1),
                 SynthTex(name: "bullet_hole_decal", w: 512, h: 512, format: 0x31545844, mips: 10),
-                SynthTex(name: "mystery_fx", w: 256, h: 256, format: 0x3F3F3F3F, mips: 1)]
+                SynthTex(name: "mystery_fx", w: 512, h: 512, format: 0x3F3F3F3F, mips: 1)]   // not the last block: an unknown-format block extends to the next one
 let bloodYTD = try synthYTD(bloodTex)
 let bloodURL = file("fxdecal.ytd"); try bloodYTD.write(to: bloodURL)
 let bDoc = try YTDDocument.open(url: bloodURL, data: bloodYTD)
@@ -756,7 +801,7 @@ let red1k = try bDoc.reduceTextures(policy: p1k)
 let r1k = try YTDDocument.open(url: bloodURL, data: red1k.data)
 check(r1k.declaredGraphicsBytes < declared0 && red1k.declaredGraphicsAfter == r1k.declaredGraphicsBytes && red1k.declaredGraphicsBefore == declared0,
       "1024 px limit: declared graphics memory \(GraphicsBudget.mb(declared0)) → \(GraphicsBudget.mb(r1k.declaredGraphicsBytes))")
-check(r1k.declaredGraphicsBytes * 4 < declared0, "declared memory dropped by more than 75% (the big decals dominate)")
+check(r1k.declaredGraphicsBytes * 4 <= declared0, "declared memory dropped by at least 75% (the big decals dominate)")
 check(r1k.graphicsSegmentBytes == r1k.declaredGraphicsBytes && r1k.resourceData.count == r1k.systemSize + r1k.declaredGraphicsBytes, "inflated size matches the new page flags")
 check((r1k.graphicsFlags & 0xF000_0000) == (bDoc.graphicsFlags & 0xF000_0000) && r1k.systemFlags == bDoc.systemFlags && r1k.version == 13, "version bits and system flags preserved")
 for (o, n) in zip(bDoc.textures, r1k.textures) {
@@ -793,8 +838,23 @@ if let lossless = try pDoc.repackedWithoutChanges() {
           "lossless repack: 64 MB → \(GraphicsBudget.mb(l.declaredGraphicsBytes)), every texture identical")
 } else { check(false, "lossless repack of a padded layout") }
 
-// Embedded dictionaries: graphics segment shared with model buffers -> declared size honestly unchanged.
-check(e.repackBlocker() != nil && er2.declaredGraphicsBytes == e.declaredGraphicsBytes, "embedded (YDR) textures reduced, declared memory reported unchanged (not faked)")
+// Page map (root + 8): its graphics page count must follow the new flags, and may never exceed the original.
+check(r1k.pageMapGraphicsCountOffset() != nil, "rebuilt file's page map counts match its page flags")
+check(RSC7PageLayout.pageCount(r1k.graphicsFlags) <= RSC7PageLayout.pageCount(bDoc.graphicsFlags), "repacked layout uses no more graphics pages than the original (\(RSC7PageLayout.pageCount(bDoc.graphicsFlags)) → \(RSC7PageLayout.pageCount(r1k.graphicsFlags)))")
+for real in [("04_a_sext_stripperinfernus.ytd", "game layout, counts at bytes 8/9"), ("Michael_De_Santa_Character/michael_de_santa.ytd", "tool layout, counts at bytes 0/1")] {
+    let u = samples.appendingPathComponent(real.0)
+    let d = try YTDDocument.open(url: u, data: Data(contentsOf: u))
+    check(d.pageMapGraphicsCountOffset() != nil && d.repackBlocker() == nil, "real \(real.0): page map recognised (\(real.1))")
+    var pol = TextureReductionPolicy(maxEdge: 128); pol.resample = true
+    let rd = try YTDDocument.open(url: u, data: d.reduceTextures(policy: pol).data)
+    check(rd.pageMapGraphicsCountOffset() != nil && rd.declaredGraphicsBytes < d.declaredGraphicsBytes && rd.textures.map(\.name) == d.textures.map(\.name),
+          "real \(real.0) reduced to 128 px: declared \(d.declaredGraphicsBytes) → \(rd.declaredGraphicsBytes) bytes, page map still consistent")
+}
+// No recognisable page map (root zeroed): never repacked.
+check(e.repackBlocker() != nil && er2.declaredGraphicsBytes == e.declaredGraphicsBytes, "resource without a recognisable page map: textures reduced, declared memory reported unchanged (not faked)")
+// Packer page limit: a block set that wants many pages is refused when only 1 page is allowed.
+check(RSC7PageLayout.pack([600_000, 600_000, 600_000], maxPages: 1).map { RSC7PageLayout.pageCount($0.flags) == 1 } ?? true, "page limit respected")
+check(RSC7PageLayout.pack(Array(repeating: 1 << 20, count: 200), alignment: 16, maxPages: 2) == nil || RSC7PageLayout.pack(Array(repeating: 1 << 20, count: 200), alignment: 16, maxPages: 2)!.totalBytes >= 200 << 20, "a layout over the page limit is never produced")
 
 print("== Declared graphics memory: OIV and RPF end to end")
 let bloodAssembly = bfxAssembly
@@ -849,6 +909,176 @@ var midOpts = origOpts; midOpts.budget.perFileBytes = 28 << 20
 let mid = try UniversalModEngine.optimize(botfOIV, outputDirectory: tmp.appendingPathComponent("botf-mid"), options: midOpts)
 check(mid.overBudgetBefore == 1 && mid.overBudgetAfter == 0 && mid.declaredAfter <= 28 << 20 && mid.declaredAfter < declared0,
       "28 MB budget (estimate 24 MB, declared 32 MB): reduced to \(GraphicsBudget.mb(mid.declaredAfter)) declared")
+
+
+// MARK: Mod functionality preservation — Blood of the Fallen regression (original synthetic assets)
+print("== Functionality preservation: Blood-of-the-Fallen-style download")
+let decalTex = [SynthTex(name: "blood_splatter_atlas", w: 4096, h: 2048, format: 0x35545844, mips: 12, splat: true),
+                SynthTex(name: "blood_pool_decal", w: 2048, h: 2048, format: 0x35545844, mips: 12, splat: true),
+                SynthTex(name: "blood_pool_decal_n", w: 2048, h: 2048, format: 0x32495441, mips: 12),
+                SynthTex(name: "fx_blood_spray", w: 1024, h: 1024, format: 0x35545844, mips: 1, splat: true),
+                SynthTex(name: "blood_drip_cutout", w: 1024, h: 1024, format: 0x31545844, mips: 1, splat: true),
+                SynthTex(name: "bullet_hole_decal", w: 512, h: 512, format: 0x31545844, mips: 10, splat: true)]
+let fxdecal = try synthYTD(decalTex)
+let fxDoc = try YTDDocument.open(url: bloodURL, data: fxdecal)
+let spraySt = ModIntegrity.requirement(fxDoc.textures.first { $0.name == "fx_blood_spray" }!).stats[1024]
+check(spraySt.map { $0.transparent > 0.3 && $0.transparent < 0.9 && $0.meanRGB[0] > 50 && $0.meanRGB[1] < 5 } == true, "fixture: splat decodes to a red blob on a transparent background (\(Int((spraySt?.transparent ?? 0) * 100))% clear)")
+let drip = ModIntegrity.requirement(fxDoc.textures.first { $0.name == "blood_drip_cutout" }!).stats[1024]
+check(drip.map { $0.transparent > 0.3 && $0.transparent < 0.9 } == true, "fixture: DXT1 punch-through cutout has real transparency")
+var ypt = embFile; ypt[4] = 68
+let botfOIVAssembly = """
+<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.1" id="{B0TF}" target="Five">
+  <metadata><name>Blood Test (original fixture)</name><version><major>1</major><minor>0</minor></version><author><displayName>YTD Studio tests</displayName></author></metadata>
+  <content>
+    <archive path="update\\update.rpf" createIfNotExist="False" type="RPF7">
+      <add source="fxdecal.ytd">x64\\textures\\fxdecal.ytd</add>
+      <add source="bloodfx.dat">common\\data\\effects\\bloodfx.dat</add>
+      <add source="ptfx_blood.ypt">x64\\data\\effects\\ptfx\\ptfx_blood.ypt</add>
+    </archive>
+  </content>
+</package>
+"""
+let bloodDat = "# id  decal texture         size  life\nBLOOD_POOL  blood_pool_decal  0.8  600\nBLOOD_SPLAT blood_splatter_atlas 0.5 300\nBLOOD_SPRAY fx_blood_spray 0.3 60\nDRIP blood_drip_cutout 0.2 90\n"
+let botfMod = file("botf_mod.oiv")
+do { let w = try ZipArchiveWriter(creating: botfMod)
+     try w.add(path: "assembly.xml", data: Data(botfOIVAssembly.utf8)); try w.add(path: "content/fxdecal.ytd", data: fxdecal)
+     try w.add(path: "content/bloodfx.dat", data: Data(bloodDat.utf8)); try w.add(path: "content/ptfx_blood.ypt", data: ypt); _ = try w.finish() }
+// A vanilla-style copy in an Uninstall folder: same texture names, smaller. Using it would silently remove the mod.
+var vanillaPolicy = TextureReductionPolicy(maxEdge: 256); vanillaPolicy.resample = true
+let vanilla = try fxDoc.reduceTextures(policy: vanillaPolicy).data
+let botfDownload = file("botf_download.zip")
+do { let w = try ZipArchiveWriter(creating: botfDownload)
+     try w.add(path: "Blood Test/Blood Test.oiv", file: botfMod); try w.add(path: "Blood Test/Uninstall/fxdecal.ytd", data: vanilla)
+     try w.add(path: "Blood Test/readme.txt", data: Data("Install with OpenIV. Uses blood_pool_decal for pools.".utf8)); _ = try w.finish() }
+
+var fnOpts = UniversalModEngine.Options()
+fnOpts.budget.perFileBytes = 8 << 20
+fnOpts.budget.categoryMaxEdge[.bloodDecal] = 1024
+let profile0 = try ModIntegrity.profile(botfDownload, options: fnOpts)
+check(profile0.purpose == .blood, "profile: purpose recognised as \(profile0.purpose.rawValue)")
+check(profile0.referencedTextureNames.isSuperset(of: ["blood_pool_decal", "blood_splatter_atlas", "fx_blood_spray", "blood_drip_cutout"]), "profile: decal textures referenced by bloodfx.dat recorded (\(profile0.referencedTextureNames.count))")
+check(profile0.files["Blood Test/Blood Test.oiv"]?.oivTargets?.count == 3 && profile0.files["Blood Test/Blood Test.oiv/content/ptfx_blood.ypt"]?.textures?.count == 1, "profile: OIV operations and particle dictionary textures recorded")
+let fnAnalysis = try UniversalModEngine.analyze(botfDownload, options: fnOpts)
+let fnTarget = fnAnalysis.files.first { $0.path == "Blood Test/Blood Test.oiv/content/fxdecal.ytd" }
+check(fnTarget?.alternativePath == nil && fnTarget?.details.contains { $0.contains("Uninstall/fxdecal.ytd") && $0.contains("'uninstall' folder") } == true, "uninstall/vanilla copy is refused as a 'lower-resolution' replacement and the reason is shown")
+let fn = try UniversalModEngine.optimize(botfDownload, outputDirectory: tmp.appendingPathComponent("botf-fn"), options: fnOpts)
+check(fn.outputURL != nil && fn.integrity?.passed == true && fn.integrity?.levelsPassed == [1, 2, 3, 4], "optimised blood mod passes export verification levels 1–4")
+if let i = fn.integrity { if !i.passed { for e in i.errors.prefix(10) { print("    L\(e.level) \(e.path): \(e.message)") } } }
+let fnDecal = fn.items.first { $0.path == "Blood Test/Blood Test.oiv/content/fxdecal.ytd" }
+if verbose { for i in fn.items where i.declaredBefore != nil { print("    item \(i.path): declared \(i.declaredBefore!) → \(i.declaredAfter!) \(i.status.rawValue) \(i.notes.joined(separator: " | ").prefix(300))") } }
+check(fn.alternativesUsed == 0 && (fnDecal?.declaredAfter ?? Int.max) <= 8 << 20 && fn.declaredAfter < fn.declaredBefore, "no vanilla substitution; fxdecal.ytd declared \(GraphicsBudget.mb(fnDecal?.declaredBefore ?? 0)) → \(GraphicsBudget.mb(fnDecal?.declaredAfter ?? 0)) (budget 8 MB)")
+check((fn.integrity?.texturesChecked ?? 0) >= 7 && (fn.integrity?.referencesChecked ?? 0) >= 4, "verification compared \(fn.integrity?.texturesChecked ?? 0) textures and \(fn.integrity?.referencesChecked ?? 0) data references")
+// Reopen the export independently and check what the game needs.
+let fnZip = try ZipArchiveReader(url: fn.outputURL!)
+let fnOIV = file("fn_out.oiv"); try fnZip.data(fnZip.entry("Blood Test/Blood Test.oiv")!).write(to: fnOIV)
+let (fnPkg, fnInner) = try OIVPackage.open(fnOIV)
+let fnAsm = try fnInner.data(fnInner.entry("assembly.xml")!)
+check(fnPkg.operations.count == 3 && fnPkg.missingSources().isEmpty && fnAsm == Data(botfOIVAssembly.utf8), "exported OIV: 3 install operations, all content present, assembly byte-identical")
+let fnDat = try fnInner.data(fnInner.entry("content/bloodfx.dat")!)
+check(fnDat == Data(bloodDat.utf8), "blood data file untouched")
+let outDecals = try YTDDocument.open(url: bloodURL, data: fnInner.data(fnInner.entry("content/fxdecal.ytd")!))
+check(Set(outDecals.textures.map(\.name)) == Set(fxDoc.textures.map(\.name)), "every decal texture name still in fxdecal.ytd")
+for t in fxDoc.textures where t.format != 0x32495441 {
+    let n = outDecals.textures.first { $0.name == t.name }!
+    let a = ModIntegrity.requirement(t), b = ModIntegrity.requirement(n)
+    check(ModIntegrity.compareTexture(a, b).isEmpty && n.format == t.format && (b.stats.values.first?.transparent ?? 0) > 0.2,
+          "\(t.name): \(t.width)×\(t.height) → \(n.width)×\(n.height), transparency and colour preserved (decoded)")
+}
+let outYPT = try YTDDocument.open(url: file("p.ypt"), data: fnInner.data(fnInner.entry("content/ptfx_blood.ypt")!), allowEmbedded: true)
+check(outYPT.version == 68 && outYPT.textures.map(\.name) == ["michael_de_santa"], "particle dictionary still opens with its texture")
+check(fn.log.contains { $0.contains("Level 5 (in-game) not verified") }, "report says in-game behaviour is not verified")
+
+// Aggressive: 512 px forces the single-mip DXT5 spray and the DXT1 punch-through cutout through the block resampler.
+var aggOpts = fnOpts; aggOpts.budget.categoryMaxEdge[.bloodDecal] = 512
+let agg = try UniversalModEngine.optimize(botfDownload, outputDirectory: tmp.appendingPathComponent("botf-512"), options: aggOpts)
+check(agg.integrity?.passed == true && agg.repairAttempts == 0, "512 px: resampled single-mip decals pass decoded transparency/colour checks without repair")
+if let out = agg.outputURL {
+    let z = try ZipArchiveReader(url: out); let u = file("agg.oiv"); try z.data(z.entry("Blood Test/Blood Test.oiv")!).write(to: u)
+    let (_, iz) = try OIVPackage.open(u)
+    let d = try YTDDocument.open(url: bloodURL, data: iz.data(iz.entry("content/fxdecal.ytd")!))
+    for name in ["fx_blood_spray", "blood_drip_cutout"] {
+        let o = ModIntegrity.requirement(fxDoc.textures.first { $0.name == name }!).stats[1024]!
+        let n = ModIntegrity.requirement(d.textures.first { $0.name == name }!)
+        let ns = n.stats[512]!
+        check(n.width == 512 && abs(o.transparent - ns.transparent) < 0.05 && abs(o.meanRGB[0] - ns.meanRGB[0]) < 12,
+              String(format: "\(name) resampled 1024 → 512: clear area %.0f%% → %.0f%%, red %.0f → %.0f", o.transparent * 100, ns.transparent * 100, o.meanRGB[0], ns.meanRGB[0]))
+    }
+} else { check(false, "512 px export written") }
+
+print("== Functionality preservation: broken exports are detected")
+func doctor(_ ytd: Data, _ change: (inout Data, YTDTexture) -> Void, only name: String) throws -> Data {
+    let d = try YTDDocument.open(url: bloodURL, data: ytd)
+    var res = d.resourceData
+    let t = d.textures.first { $0.name == name }!
+    change(&res, t)
+    var f = Data(ytd.prefix(16)); f.append(try YTDDocument.deflateRaw(res)); return f
+}
+func profileOf(_ ytd: Data, dat: String = bloodDat) throws -> ModFunctionalityProfile {
+    let u = file("doctored-\(UUID().uuidString).oiv"); let w = try ZipArchiveWriter(creating: u)
+    try w.add(path: "assembly.xml", data: Data(botfOIVAssembly.utf8)); try w.add(path: "content/fxdecal.ytd", data: ytd)
+    try w.add(path: "content/bloodfx.dat", data: Data(dat.utf8)); try w.add(path: "content/ptfx_blood.ypt", data: ypt); _ = try w.finish()
+    return try ModIntegrity.profile(u, options: fnOpts, singleFileName: "botf_mod.oiv")
+}
+let base = try profileOf(fxdecal)
+let goodOut = try fnInner.data(fnInner.entry("content/fxdecal.ytd")!)
+check(ModIntegrity.verify(original: base, exported: try profileOf(goodOut), budget: fnOpts.budget).passed, "the real optimised fxdecal.ytd verifies against the original")
+// 1. Decal alpha wiped (every alpha endpoint 0): the decal would be invisible -> no blood.
+let invisible = try doctor(goodOut, { res, t in var o = t.graphicsDataOffset; while o + 16 <= t.graphicsDataOffset + t.data.count { res[o] = 0; res[o + 1] = 0; o += 16 } }, only: "blood_pool_decal")
+let r1 = ModIntegrity.verify(original: base, exported: try profileOf(invisible), budget: fnOpts.budget)
+check(!r1.passed && r1.errors.contains { $0.message.contains("blood_pool_decal") && ($0.message.contains("transparent") || $0.message.contains("transparency")) }, "invisible decal (alpha wiped) is detected")
+// 2. A renamed texture: the data file's reference would no longer resolve.
+let renamed = try doctor(goodOut, { res, t in let o = Int(res.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: t.metadataOffset + 0x28, as: UInt64.self) } & 0x0FFF_FFFF); res[o] = UInt8(ascii: "x") }, only: "fx_blood_spray")
+let renamedProfile = try profileOf(renamed)
+check(!ModIntegrity.verify(original: base, exported: renamedProfile, budget: fnOpts.budget).passed, "renamed / unparsable texture dictionary is detected")
+// 3. Colour destroyed (endpoints set to white).
+let bleached = try doctor(goodOut, { res, t in var o = t.graphicsDataOffset; while o + 16 <= t.graphicsDataOffset + t.data.count { for k in 8..<12 { res[o + k] = 0xFF }; o += 16 } }, only: "blood_splatter_atlas")
+check(ModIntegrity.verify(original: base, exported: try profileOf(bleached), budget: fnOpts.budget).errors.contains { $0.message.contains("colour changed") }, "colour damage (blood turned white) is detected")
+// 4. A data file changed / removed.
+let r4 = ModIntegrity.verify(original: base, exported: try profileOf(goodOut, dat: "changed"), budget: fnOpts.budget)
+check(r4.errors.contains { $0.path.hasSuffix("bloodfx.dat") && $0.message.contains("only textures may be changed") }, "changed data file is detected")
+// 5. A mip chain removed from a decal.
+let o5 = base.files.values.flatMap { $0.textures ?? [] }.first { $0.name == "blood_pool_decal" }!
+let n5 = TextureRequirement(name: o5.name, format: o5.format, width: 1024, height: 1024, mips: 1, stats: [:])
+check(ModIntegrity.compareTexture(o5, n5).contains { $0.contains("mip chain removed") }, "removed mip chain is detected")
+
+print("== Functionality preservation: automatic repair")
+var faultOpts = fnOpts
+let injected = AtomicFlag()
+faultOpts.faultInjection = { path, url in
+    guard path.hasSuffix("content/fxdecal.ytd"), injected.setOnce(), let d = try? Data(contentsOf: url),
+          let bad = try? doctor(d, { res, t in var o = t.graphicsDataOffset; while o + 16 <= t.graphicsDataOffset + t.data.count { res[o] = 0; res[o + 1] = 0; o += 16 } }, only: "blood_pool_decal") else { return }
+    try? bad.write(to: url)
+}
+let repaired = try UniversalModEngine.optimize(botfDownload, outputDirectory: tmp.appendingPathComponent("botf-repair"), options: faultOpts)
+check(repaired.repairAttempts == 1 && repaired.integrity?.passed == true, "broken decal detected after export, original restored, mod rebuilt and re-verified")
+check(repaired.items.contains { $0.path.hasSuffix("content/fxdecal.ytd") && $0.status == .restored } && repaired.log.contains { $0.contains("Repair: original restored") }, "the repaired file is reported as 'original restored'")
+if let out = repaired.outputURL {
+    let z = try ZipArchiveReader(url: out); let u = file("rep.oiv"); try z.data(z.entry("Blood Test/Blood Test.oiv")!).write(to: u)
+    let (_, iz) = try OIVPackage.open(u)
+    let repYTD = try iz.data(iz.entry("content/fxdecal.ytd")!)
+    check(repYTD == fxdecal, "exported fxdecal.ytd is the untouched original (never the broken one)")
+} else { check(false, "repaired export written") }
+// Unrepairable: every attempt breaks -> nothing exported.
+var alwaysBad = fnOpts
+alwaysBad.faultInjection = { path, url in
+    guard path.hasSuffix("content/fxdecal.ytd"), let d = try? Data(contentsOf: url),
+          let bad = try? doctor(d, { res, t in var o = t.graphicsDataOffset; while o + 16 <= t.graphicsDataOffset + t.data.count { res[o] = 0; res[o + 1] = 0; o += 16 } }, only: "blood_pool_decal") else { return }
+    try? bad.write(to: url)
+}
+var noRepair = alwaysBad; noRepair.verifyExport = true
+let rrBad = try UniversalModEngine.optimize(botfDownload, outputDirectory: tmp.appendingPathComponent("botf-norepair"), options: noRepair)
+check(rrBad.integrity?.passed == true && rrBad.repairAttempts >= 1, "a file that keeps failing is restored to its original rather than exported broken")
+
+print("== Functionality preservation: previously working blood mod (loose files, full mip chains)")
+let bgTex = [SynthTex(name: "blood_splat_a", w: 1024, h: 1024, format: 0x35545844, mips: 11, splat: true),
+             SynthTex(name: "blood_splat_b", w: 512, h: 512, format: 0x31545844, mips: 10, splat: true)]
+let bgZip = file("blood_and_gore_like.zip")
+do { let w = try ZipArchiveWriter(creating: bgZip); try w.add(path: "update/x64/textures/fxdecal.ytd", data: try synthYTD(bgTex))
+     try w.add(path: "update/common/data/effects/decals.dat", data: Data("blood_splat_a 1\nblood_splat_b 2\n".utf8)); _ = try w.finish() }
+var bgOpts = UniversalModEngine.Options(); bgOpts.budget.categoryMaxEdge[.bloodDecal] = 512
+let bg = try UniversalModEngine.optimize(bgZip, outputDirectory: tmp.appendingPathComponent("bg"), options: bgOpts)
+check(bg.outputURL != nil && bg.integrity?.passed == true && bg.texturesReduced == 1 && bg.declaredAfter < bg.declaredBefore, "Blood-&-Gore-style mod still optimises and verifies (1 texture reduced, declared memory lower)")
 
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

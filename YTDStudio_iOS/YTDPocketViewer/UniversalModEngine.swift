@@ -132,6 +132,13 @@ enum UniversalModEngine {
         /// Hard cap for ZIP/OIV expansion (zip-bomb guard).
         var maxExpandedBytes: UInt64 = 8 << 30
         var hashFiles = true
+        /// Item paths whose optimised version failed export verification: their originals are kept.
+        var preservePaths: Set<String> = []
+        /// Reopen the exported mod and verify it against the original's functionality profile (ModIntegrity).
+        var verifyExport = true
+        /// Test-only fault injection: called with (item path, written file) after a texture dictionary is
+        /// rewritten, so the regression suite can prove that a broken output is detected and repaired.
+        var faultInjection: ((String, URL) -> Void)? = nil
     }
 
     // MARK: Staging
@@ -328,12 +335,11 @@ enum UniversalModEngine {
         let required = GraphicsBudget.requiredBytes(doc)
         if !embedded, options.budget.useLowerResolutionAlternatives, let limit = options.budget.perFileBytes, required > limit,
            let index = options.alternatives {
-            let names = Set(doc.textures.map { $0.name.lowercased() })
-            if let c = index.alternative(forPath: path, textureNames: names, currentBytes: required, budget: limit),
+            if let c = index.alternative(forPath: path, original: doc, currentBytes: required, budget: limit),
                let data = try? Data(contentsOf: c.url, options: .mappedIfSafe), let d = try? YTDDocument.open(url: c.url, data: data) {
                 source = d; alt = c
             }
-            rejected = index.mismatched(forPath: path, textureNames: names).map { "\($0.path) (different texture names, not used)" }
+            rejected = index.rejected(forPath: path, original: doc)
         }
         let decision = GraphicsBudget.decide(for: source, path: path, base: options.policy, budget: options.budget)
         return BudgetPlan(doc: source, policy: decision.policy, alternative: alt, originalBytes: original, afterBytes: decision.after,
@@ -468,13 +474,18 @@ enum UniversalModEngine {
         /// Live counters (updated as files are processed).
         var filesProcessed = 0
         var bytesMeasured: Int64 = 0, bytesWritten: Int64 = 0
+        /// Export verification against the original mod's functionality profile (nil when not run).
+        var integrity: IntegrityReport? = nil
+        /// Number of repair passes (originals restored for failing files, then rebuilt and re-verified).
+        var repairAttempts = 0
         /// Top-level totals: sum of the original input file(s) and of the exported file(s), in bytes.
         var savedBytes: Int64 { inputBytes - outputBytes }
         var savedPercent: Double { inputBytes > 0 ? Double(savedBytes) / Double(inputBytes) * 100 : 0 }
         func count(_ s: ItemStatus) -> Int { items.filter { $0.status == s }.count }
     }
 
-    enum ItemStatus: String, Codable { case optimized = "Optimized", partial = "Partially optimized", unchanged = "Unchanged", skipped = "Skipped", failed = "Failed" }
+    enum ItemStatus: String, Codable { case optimized = "Optimized", partial = "Partially optimized", unchanged = "Unchanged", skipped = "Skipped", failed = "Failed",
+                                       restored = "Original restored (optimised version failed verification)" }
 
     struct ItemResult: Identifiable, Codable {
         var id: String { path }
@@ -500,7 +511,53 @@ enum UniversalModEngine {
     /// Writes an optimised copy of the mod into `outputDirectory`: a folder becomes a folder, a ZIP/OIV
     /// becomes a ZIP/OIV with the same layout, a single RPF/YTD becomes a single file. The input is
     /// never modified (its SHA-256 is checked before and after). Nothing is written when nothing changes.
+    /// Optimises, then verifies the EXPORTED file against what the original mod needs (ModIntegrity, levels 1–4).
+    /// Files whose optimised version breaks a requirement get their original restored and the mod is rebuilt and
+    /// verified again (up to two repair passes). If it still fails, nothing is exported.
     static func optimize(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
+        guard options.verifyExport else { return try optimizeOnce(input, outputDirectory: outputDirectory, options: options, cancel: cancel, progress: progress) }
+        progress("Recording what the mod contains and needs")
+        let original: ModFunctionalityProfile
+        do { original = try ModIntegrity.profile(input, options: options, cancel: cancel) }
+        catch ZipError.cancelled { throw ZipError.cancelled }
+        catch {
+            var r = try optimizeOnce(input, outputDirectory: outputDirectory, options: options, cancel: cancel, progress: progress)
+            r.log.append("⚠️ The original mod could not be profiled (\(error.localizedDescription)); export verification was not possible.")
+            return r
+        }
+        var opts = options
+        var result = try optimizeOnce(input, outputDirectory: outputDirectory, options: opts, cancel: cancel, progress: progress)
+        var history: [String] = []
+        for attempt in 0...2 {
+            guard let out = result.outputURL else { break }
+            progress("Verifying the exported mod (reopened from scratch)")
+            let exported = try ModIntegrity.profile(out, options: options, cancel: cancel, singleFileName: input.lastPathComponent)
+            let report = ModIntegrity.verify(original: original, exported: exported, budget: options.budget)
+            result.integrity = report
+            result.repairAttempts = attempt
+            if report.passed { break }
+            let failing = report.failingPaths.subtracting(opts.preservePaths)
+            history.append("Verification pass \(attempt + 1) failed: " + report.errors.prefix(8).map { "\($0.path.isEmpty ? "mod" : $0.path): \($0.message)" }.joined(separator: "; "))
+            try? FileManager.default.removeItem(at: out)
+            if failing.isEmpty || attempt == 2 {
+                result.outputURL = nil
+                result.outputBytes = result.inputBytes
+                result.log += history
+                result.log.append("❌ The optimised mod failed verification and could not be repaired safely; nothing was exported. Your original is unchanged.")
+                return result
+            }
+            opts.preservePaths.formUnion(failing)
+            progress("Restoring \(failing.count) original file(s) and rebuilding")
+            let restored = opts.preservePaths
+            result = try optimizeOnce(input, outputDirectory: outputDirectory, options: opts, cancel: cancel, progress: progress)
+            result.log.insert("Repair: original restored for \(restored.sorted().joined(separator: ", ")) because the optimised version broke a requirement.", at: 0)
+        }
+        result.log = history + result.log
+        if let r = result.integrity { result.log.append((r.passed ? "✅ " : "❌ ") + r.summary + " Purpose: \(r.purpose.rawValue).") }
+        return result
+    }
+
+    static func optimizeOnce(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
         let scoped = input.startAccessingSecurityScopedResource()
         defer { if scoped { input.stopAccessingSecurityScopedResource() } }
         let fm = FileManager.default
@@ -602,6 +659,15 @@ enum UniversalModEngine {
                     tr: result.texturesReduced, ob: result.overBudgetBefore, oa: result.overBudgetAfter, alt: result.alternativesUsed)
 
         if cancel.isSet { throw ZipError.cancelled }
+        if options.preservePaths.contains(f.path) || (cat == .archive && options.preservePaths.contains { $0.hasPrefix(f.path + "/") }) {
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.copyItem(at: f.url, to: dst)
+            result.filesProcessed += 1; result.bytesMeasured += originalBytes; result.bytesWritten += originalBytes; result.preservedFiles += 1
+            result.items.append(ItemResult(path: f.path, category: cat, status: .restored, bytesBefore: originalBytes, bytesAfter: originalBytes,
+                                           method: "original kept", notes: ["the optimised version failed export verification, so the original is used"],
+                                           depth: depth, seconds: 0))
+            return false
+        }
         result.filesProcessed += 1
         result.bytesMeasured += originalBytes
         progress("Optimising \(f.path)")
@@ -679,6 +745,7 @@ enum UniversalModEngine {
                 let after = GraphicsBudget.estimatedBytes(check)
                 let declAfter = check.declaredGraphicsBytes
                 try output.write(to: dst, options: .atomic)
+                options.faultInjection?(f.path, dst)
                 result.gpuBytesAfter += after
                 result.declaredAfter += declAfter
                 itemGPU = (before, after); itemDeclared = (declBefore, declAfter)

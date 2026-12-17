@@ -260,7 +260,17 @@ struct ModAnalyzerView: View {
                 SaveToFilesButton(title: "Save optimised mod to Files", filename: out.lastPathComponent, source: .file(out))
                 ShareLink(item: out) { Label("Share", systemImage: "square.and.arrow.up") }
             }
+            if let i = r.integrity { integrityView(i) }
             ForEach(Array(r.log.enumerated()), id: \.offset) { Text($0.element).font(.caption) }
+        }
+    }
+
+    @ViewBuilder
+    private func integrityView(_ i: IntegrityReport) -> some View {
+        Text("Export check (\(i.purpose.rawValue)): " + i.summary).font(.caption.weight(.semibold)).foregroundStyle(i.passed ? Color.green : Color.red)
+        ForEach(i.issues.prefix(40)) { issue in
+            Text("L\(issue.level) \(issue.error ? "✗" : "⚠︎") \(issue.path.isEmpty ? "mod" : issue.path): \(issue.message)")
+                .font(.caption2).foregroundStyle(issue.error ? Color.red : Color.orange)
         }
     }
 

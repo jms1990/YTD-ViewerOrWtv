@@ -336,6 +336,10 @@ extension YTDDocument {
         if finalResource.count != patched.count {
             // Only the texture data pointers may differ in the system segment.
             var a = patched.prefix(systemSize), b = finalResource.prefix(systemSize)
+            if let c = pageMapGraphicsCountOffset() {
+                guard Int(finalResource[c]) == RSC7PageLayout.pageCount(Self.resourceFlags(rebuilt)) else { throw YTDError("Page map count does not match the new page flags. Nothing was exported.") }
+                a[c] = 0; b[c] = 0
+            }
             for t in textures {
                 a.replaceSubrange((t.metadataOffset + 0x70)..<(t.metadataOffset + 0x78), with: Data(count: 8))
                 b.replaceSubrange((t.metadataOffset + 0x70)..<(t.metadataOffset + 0x78), with: Data(count: 8))
@@ -434,51 +438,78 @@ enum RSC7PageLayout {
 
     static func align(_ v: Int, _ a: Int) -> Int { (v + a - 1) / a * a }
 
-    /// Packs blocks (first-fit decreasing, best fit) for every base page size and returns the layout with
-    /// the smallest total. nil when no valid layout exists (more pages than the flags can describe).
-    static func pack(_ sizes: [Int], alignment: Int = 256) -> Layout? {
-        guard !sizes.isEmpty, sizes.allSatisfy({ $0 > 0 }), alignment > 0 else { return nil }
+    /// Tiers used when writing: ×256…×16 only, like CodeWalker's resource builder (AssignPositions2), whose
+    /// output is known to load in the game. The single-page ×8/×4/×2/×1 tiers are read but never written.
+    static let writableTiers = 0..<5
+    /// The game's limit on pages per resource (system + graphics), as enforced by CodeWalker.
+    static let maxTotalPages = 128
+
+    static func pageCount(_ flags: UInt32) -> Int {
+        (0..<9).reduce(0) { $0 + Int((flags >> countShifts[$1]) & UInt32(maxCounts[$1])) }   // max count == bit mask
+    }
+
+    /// Packs blocks best fit, largest first, for every base page size and three ways of opening a new page
+    /// (the tightest class that holds the block, the class the largest block needs, the largest class with a page
+    /// left), shrinks every page to the smallest class that still holds it, and keeps the layout with the fewest
+    /// bytes, then the fewest pages (the method ragekit documents, measured against the game's own files).
+    /// nil when no valid layout has at most `maxPages` pages.
+    static func pack(_ sizes: [Int], alignment: Int = 256, maxPages: Int = maxTotalPages) -> Layout? {
+        guard !sizes.isEmpty, sizes.allSatisfy({ $0 > 0 }), alignment > 0, maxPages > 0 else { return nil }
         let order = sizes.indices.sorted { sizes[$0] != sizes[$1] ? sizes[$0] > sizes[$1] : $0 < $1 }
-        var best: Layout?
+        var best: (layout: Layout, pages: Int)?
         for shift in 0..<16 {
             let base = 0x200 << shift
             guard sizes[order[0]] <= base * 256 else { continue }
-            struct Page { var tier: Int; var used: Int }
-            var pages: [Page] = [], counts = [Int](repeating: 0, count: 9)
-            var place = [Int](repeating: 0, count: sizes.count), inPage = [Int](repeating: 0, count: sizes.count)
-            var ok = true
-            for b in order {
-                let s = sizes[b]
-                var chosen = -1, slack = Int.max
-                for (i, p) in pages.enumerated() {
-                    let at = align(p.used, alignment), cap = base * multipliers[p.tier]
-                    if at + s <= cap, cap - (at + s) < slack { chosen = i; slack = cap - (at + s) }
+            for strategy in 0..<3 {
+                guard let (layout, pages) = pack(sizes, order: order, base: base, shift: shift, alignment: alignment, strategy: strategy),
+                      pages <= maxPages else { continue }
+                if best == nil || layout.totalBytes < best!.layout.totalBytes || (layout.totalBytes == best!.layout.totalBytes && pages < best!.pages) {
+                    best = (layout, pages)
                 }
-                if chosen < 0 {
-                    guard let tier = (0..<9).reversed().first(where: { base * multipliers[$0] >= s && counts[$0] < maxCounts[$0] }) else { ok = false; break }
-                    counts[tier] += 1; pages.append(Page(tier: tier, used: 0)); chosen = pages.count - 1
-                }
-                let at = align(pages[chosen].used, alignment)
-                place[b] = chosen; inPage[b] = at; pages[chosen].used = at + s
             }
-            guard ok else { continue }
-            // Shrink each page to the smallest free tier that still holds what was placed in it.
-            for i in pages.indices.sorted(by: { pages[$0].used > pages[$1].used }) {
-                counts[pages[i].tier] -= 1
-                let tier = (0..<9).reversed().first { base * multipliers[$0] >= pages[i].used && counts[$0] < maxCounts[$0] } ?? pages[i].tier
-                pages[i].tier = tier; counts[tier] += 1
-            }
-            let total = pages.reduce(0) { $0 + base * multipliers[$1.tier] }
-            guard total < best?.totalBytes ?? Int.max else { continue }
-            // Largest pages first (stable for equal tiers).
-            let pageOrder = pages.indices.sorted { pages[$0].tier != pages[$1].tier ? pages[$0].tier < pages[$1].tier : $0 < $1 }
-            var start = [Int](repeating: 0, count: pages.count), cursor = 0
-            for i in pageOrder { start[i] = cursor; cursor += base * multipliers[pages[i].tier] }
-            let f = flags(baseShift: shift, counts: counts)
-            guard YTDDocument.resourceSizeFromFlags(f) == total else { continue }
-            best = Layout(flags: f, totalBytes: total, offsets: sizes.indices.map { start[place[$0]] + inPage[$0] })
         }
-        return best
+        return best?.layout
+    }
+
+    private static func pack(_ sizes: [Int], order: [Int], base: Int, shift: Int, alignment: Int, strategy: Int) -> (Layout, Int)? {
+        struct Page { var tier: Int; var used: Int }
+        var pages: [Page] = [], counts = [Int](repeating: 0, count: 9)
+        var place = [Int](repeating: 0, count: sizes.count), inPage = [Int](repeating: 0, count: sizes.count)
+        let largestTier = writableTiers.reversed().first { base * multipliers[$0] >= sizes[order[0]] } ?? 0
+        for b in order {
+            let s = sizes[b]
+            var chosen = -1, slack = Int.max
+            for (i, p) in pages.enumerated() {
+                let at = align(p.used, alignment), cap = base * multipliers[p.tier]
+                if at + s <= cap, cap - (at + s) < slack { chosen = i; slack = cap - (at + s) }
+            }
+            if chosen < 0 {
+                let fits = writableTiers.filter { base * multipliers[$0] >= s && counts[$0] < maxCounts[$0] }
+                let tier: Int?
+                switch strategy {
+                case 0: tier = fits.max()                                    // tightest class that holds the block
+                case 1: tier = fits.contains(largestTier) ? largestTier : fits.max()   // the class the largest block needs
+                default: tier = fits.min()                                   // largest class with a page left
+                }
+                guard let tier else { return nil }
+                counts[tier] += 1; pages.append(Page(tier: tier, used: 0)); chosen = pages.count - 1
+            }
+            let at = align(pages[chosen].used, alignment)
+            place[b] = chosen; inPage[b] = at; pages[chosen].used = at + s
+        }
+        // Shrink each page to the smallest free class that still holds what was placed in it.
+        for i in pages.indices.sorted(by: { pages[$0].used > pages[$1].used }) {
+            counts[pages[i].tier] -= 1
+            let tier = writableTiers.reversed().first { base * multipliers[$0] >= pages[i].used && counts[$0] < maxCounts[$0] } ?? pages[i].tier
+            pages[i].tier = tier; counts[tier] += 1
+        }
+        let total = pages.reduce(0) { $0 + base * multipliers[$1.tier] }
+        let pageOrder = pages.indices.sorted { pages[$0].tier != pages[$1].tier ? pages[$0].tier < pages[$1].tier : $0 < $1 }   // largest first
+        var start = [Int](repeating: 0, count: pages.count), cursor = 0
+        for i in pageOrder { start[i] = cursor; cursor += base * multipliers[pages[i].tier] }
+        let f = flags(baseShift: shift, counts: counts)
+        guard YTDDocument.resourceSizeFromFlags(f) == total, pageCount(f) == pages.count else { return nil }
+        return (Layout(flags: f, totalBytes: total, offsets: sizes.indices.map { start[place[$0]] + inPage[$0] }), pages.count)
     }
 }
 
@@ -489,12 +520,30 @@ extension YTDDocument {
     var declaredSystemBytes: Int { systemSize }
     var graphicsSegmentBytes: Int { resourceData.count - systemSize }
 
-    /// Why the graphics segment of this document cannot be re-laid-out, or nil when it can: it must be a
-    /// plain texture dictionary (no vertex/index buffers), textures must not share storage, and the only
-    /// graphics pointers in the system segment must be the texture data pointers.
+    /// Offset (in resourceData) of the graphics page count in the resource's page map, or nil when the page map
+    /// is not recognised. The root's pointer at +8 leads to the page map (16 bytes + 8 per page); its system and
+    /// graphics page counts are bytes 8 and 9 in the game's own files, bytes 0 and 1 in some tool-written files.
+    /// The counts must match the page flags.
+    func pageMapGraphicsCountOffset() -> Int? {
+        guard resourceData.count >= 16 else { return nil }
+        let ptr = resourceData.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self).littleEndian }
+        guard ptr >= 0x5000_0000, ptr < 0x5000_0000 + UInt64(systemSize) else { return nil }
+        let at = Int(ptr - 0x5000_0000)
+        let sys = RSC7PageLayout.pageCount(systemFlags), gfx = RSC7PageLayout.pageCount(graphicsFlags)
+        let need = 16 + 8 * (sys + gfx)
+        guard at + need <= systemSize, sys < 256, gfx < 256 else { return nil }
+        if Int(resourceData[at + 8]) == sys && Int(resourceData[at + 9]) == gfx { return at + 9 }
+        if Int(resourceData[at]) == sys && Int(resourceData[at + 1]) == gfx { return at + 1 }
+        return nil
+    }
+
+    /// Why the graphics segment of this document cannot be re-laid-out, or nil when it can: textures must not
+    /// share storage, the page map must be recognised, and the only graphics pointers in the system segment must
+    /// be the texture data pointers (GTA V keeps vertex/index buffers in the system segment, so drawables,
+    /// fragments and particle dictionaries qualify too when this check passes).
     func repackBlocker() -> String? {
-        guard !isEmbedded else { return "embedded textures share the graphics segment with model buffers" }
         guard !textures.isEmpty else { return "no textures" }
+        guard pageMapGraphicsCountOffset() != nil else { return "the resource's page map is not recognised" }
         guard Set(textures.map(\.graphicsDataOffset)).count == textures.count, sharedStorageIDsPublic().isEmpty else { return "textures share storage" }
         let gsize = graphicsSegmentBytes
         let known = Set(textures.map { $0.metadataOffset + 0x70 })
@@ -521,6 +570,12 @@ extension YTDDocument {
 
     /// Alignment used by the source file for texture data (the largest power of two, 16…4096, dividing every
     /// texture's offset), so the repacked layout never aligns blocks more loosely than the original did.
+    /// Graphics pages a repacked layout may use: no more than the original (the page map has exactly that many
+    /// slots) and within the game's 128-page limit.
+    var maxGraphicsPages: Int {
+        min(RSC7PageLayout.pageCount(graphicsFlags), RSC7PageLayout.maxTotalPages - RSC7PageLayout.pageCount(systemFlags))
+    }
+
     func textureDataAlignment() -> Int {
         var a = 4096
         for t in textures {
@@ -536,9 +591,11 @@ extension YTDDocument {
     /// not be smaller than the current declaration.
     func repackGraphics(_ resource: Data, blocks: [Int: Data]) throws -> (resource: Data, graphicsFlags: UInt32)? {
         let sizes = textures.map { blocks[$0.id]?.count ?? $0.data.count }
-        guard let layout = RSC7PageLayout.pack(sizes, alignment: textureDataAlignment()) else { return nil }
+        guard let countAt = pageMapGraphicsCountOffset() else { return nil }
+        guard let layout = RSC7PageLayout.pack(sizes, alignment: textureDataAlignment(), maxPages: maxGraphicsPages) else { return nil }
         guard layout.totalBytes < declaredGraphicsBytes else { return nil }
         var out = Data(resource.prefix(systemSize))
+        out[countAt] = UInt8(RSC7PageLayout.pageCount(layout.flags))
         out.append(Data(count: layout.totalBytes))
         for (i, t) in textures.enumerated() {
             let block = blocks[t.id] ?? t.data
@@ -552,6 +609,10 @@ extension YTDDocument {
 
     /// Lossless repack of an unmodified dictionary (no pixel changes): only the declared graphics memory
     /// shrinks, when the original layout wasted pages. nil when it cannot be made smaller.
+    static func resourceFlags(_ file: Data) -> UInt32 {
+        file.count >= 16 ? file.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian } : 0
+    }
+
     func repackedWithoutChanges() throws -> Data? {
         guard repackBlocker() == nil, let r = try repackGraphics(resourceData, blocks: [:]) else { return nil }
         var file = Data(originalFile.prefix(12))
@@ -576,7 +637,7 @@ extension YTDDocument {
     func predictedDeclaredGraphics(after plan: [(YTDTexture, TextureReduction.Decision)]) -> Int {
         guard repackBlocker() == nil else { return declaredGraphicsBytes }
         let sizes = plan.map { item -> Int in if case .reduce(let p) = item.1 { return p.newBytes }; return item.0.data.count }
-        guard let l = RSC7PageLayout.pack(sizes, alignment: textureDataAlignment()) else { return declaredGraphicsBytes }
+        guard let l = RSC7PageLayout.pack(sizes, alignment: textureDataAlignment(), maxPages: maxGraphicsPages) else { return declaredGraphicsBytes }
         return min(l.totalBytes, declaredGraphicsBytes)
     }
 }

@@ -111,6 +111,44 @@ struct TextureAlternativeIndex {
         let estimatedBytes: Int
         let maxEdge: Int
         let textureNames: Set<String>
+        /// lowercased texture name -> (width, height, format)
+        var textures: [String: TextureSignature] = [:]
+    }
+    struct TextureSignature: Equatable { let width: Int; let height: Int; let format: UInt32 }
+
+    static func signatures(_ doc: YTDDocument) -> [String: TextureSignature] {
+        var out: [String: TextureSignature] = [:]
+        for t in doc.textures where out[t.name.lowercased()] == nil { out[t.name.lowercased()] = TextureSignature(width: t.width, height: t.height, format: t.format) }
+        return out
+    }
+
+    /// Folders that hold the game's original files or an uninstaller: a copy there is NOT a lower-resolution
+    /// version of the mod, and using it would silently remove the mod's look (the vanilla file has the same
+    /// texture names and is usually smaller).
+    static let excludedFolderWords = ["uninstall", "uninstaller", "remove", "removal", "original", "originals", "vanilla", "backup",
+                                      "backups", "default", "stock", "restore", "unmodded", "orig", "revert"]
+    /// Folder/file words that label a copy as the download's lower-resolution variant.
+    static let lowResolutionWords = ["low", "lower", "lowres", "low-res", "low_res", "lite", "light", "performance", "potato", "lq", "sd",
+                                     "small", "half", "optimized", "optimised", "mobile", "ios", "256", "512", "1k", "1024", "2k", "2048", "low resolution", "lower resolution"]
+
+    static func pathWords(_ path: String) -> [String] {
+        let folders = path.lowercased().replacingOccurrences(of: "\\", with: "/").split(separator: "/").dropLast().map(String.init)
+        return folders.flatMap { f in [f] + f.split(whereSeparator: { " _-.()[]".contains($0) }).map(String.init) }
+    }
+
+    /// Why `c` must not replace `original` at `path`, or nil when it is a usable lower-resolution copy.
+    static func rejection(_ c: Candidate, forPath path: String, original: [String: TextureSignature]) -> String? {
+        let words = pathWords(c.path)
+        if let w = words.first(where: { excludedFolderWords.contains($0) }) { return "in a '\(w)' folder (original game or uninstall files), not used" }
+        guard Set(c.textures.keys) == Set(original.keys) else { return "different texture names, not used" }
+        guard words.contains(where: { lowResolutionWords.contains($0) }) else { return "not labelled as a lower-resolution version (folder name), not used" }
+        for (name, o) in original {
+            guard let n = c.textures[name] else { return "texture \(name) missing, not used" }
+            if TextureFormatInfo.hasAlpha(o.format) != TextureFormatInfo.hasAlpha(n.format) { return "texture \(name) has different transparency (\(TextureFormatInfo.name(o.format)) vs \(TextureFormatInfo.name(n.format))), not used" }
+            if n.width > o.width || n.height > o.height { return "texture \(name) is larger than the original, not used" }
+            if n.width * o.height != n.height * o.width { return "texture \(name) has a different aspect ratio, not used" }
+        }
+        return nil
     }
     private(set) var byName: [String: [Candidate]] = [:]
     var count: Int { byName.values.reduce(0) { $0 + $1.count } }
@@ -125,7 +163,8 @@ struct TextureAlternativeIndex {
                   let doc = try? YTDDocument.open(url: url, data: data) else { return }
             let c = Candidate(path: path, url: url, estimatedBytes: GraphicsBudget.requiredBytes(doc),
                               maxEdge: doc.textures.map { max($0.width, $0.height) }.max() ?? 0,
-                              textureNames: Set(doc.textures.map { $0.name.lowercased() }))
+                              textureNames: Set(doc.textures.map { $0.name.lowercased() }),
+                              textures: signatures(doc))
             index.byName[((path as NSString).lastPathComponent).lowercased(), default: []].append(c)
         }
         func walk(_ path: String, _ url: URL, depth: Int) {
@@ -148,19 +187,22 @@ struct TextureAlternativeIndex {
         return index
     }
 
-    /// The best replacement for an over-budget dictionary: another copy of the same file name with exactly the
-    /// same texture names (so every reference still resolves) and a smaller estimate. Prefers the largest copy
-    /// that fits the budget; otherwise the smallest copy (which is then downscaled further).
-    func alternative(forPath path: String, textureNames: Set<String>, currentBytes: Int, budget: Int) -> Candidate? {
+    /// The best replacement for an over-budget dictionary: another copy of the same file name that is labelled
+    /// as the download's lower-resolution version, has exactly the same texture names (so every reference still
+    /// resolves), the same transparency per texture, no larger dimensions, and a smaller requirement. Prefers the
+    /// largest copy that fits the budget; otherwise the smallest (which is then downscaled further).
+    func alternative(forPath path: String, original: YTDDocument, currentBytes: Int, budget: Int) -> Candidate? {
         let name = ((path as NSString).lastPathComponent).lowercased()
-        let pool = (byName[name] ?? []).filter { $0.path != path && $0.estimatedBytes < currentBytes && $0.textureNames == textureNames }
+        let sig = Self.signatures(original)
+        let pool = (byName[name] ?? []).filter { $0.path != path && $0.estimatedBytes < currentBytes && Self.rejection($0, forPath: path, original: sig) == nil }
         if let fit = pool.filter({ $0.estimatedBytes <= budget }).max(by: { $0.estimatedBytes < $1.estimatedBytes }) { return fit }
         return pool.min { $0.estimatedBytes < $1.estimatedBytes }
     }
 
-    /// Same file name but different texture names: reported, never used.
-    func mismatched(forPath path: String, textureNames: Set<String>) -> [Candidate] {
+    /// Other copies of the same file that were looked at and refused, with the reason (reported, never used).
+    func rejected(forPath path: String, original: YTDDocument) -> [String] {
         let name = ((path as NSString).lastPathComponent).lowercased()
-        return (byName[name] ?? []).filter { $0.path != path && $0.textureNames != textureNames }
+        let sig = Self.signatures(original)
+        return (byName[name] ?? []).filter { $0.path != path }.compactMap { c in Self.rejection(c, forPath: path, original: sig).map { "\(c.path) (\($0))" } }
     }
 }
