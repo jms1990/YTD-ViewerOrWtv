@@ -199,7 +199,9 @@ All of these are fixed:
 - Test fixtures corrected:
   - an AWC stores its rate in 16 bits, so 64 kHz is the AWC case and 96 kHz is tested with WAV;
   - the blood fixture has 8 textures, not 9.
-- iOS build: see the CI run for this commit (Xcode, unsigned IPA). Nothing was run on an iPhone or in Black Port.
+- iOS build: CI run 50217241165 (macOS, Xcode) passed. The macOS swiftc engine tests ran 495/0. It produced the
+  unsigned IPA artifact `YTDStudio-LiveContainer-IPA` (IPA SHA-256 8361dbc4…386b, ZIP integrity checked).
+  The IPA was not installed or launched on an iPhone or in LiveContainer, and nothing was run in Black Port.
 
 **Not done (honest scope).**
 - YDR/YDD/YFT geometry or LOD optimisation, YCD/YNV/YBN editing and REL hash resolution are not done. These formats
