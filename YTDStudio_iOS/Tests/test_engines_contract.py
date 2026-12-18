@@ -63,6 +63,13 @@ class EngineContract(unittest.TestCase):
         self.assertIn("StudioMemory.ioChunkBytes", src)
         self.assertIn("streamFrom: h", src)
 
+    def test_memory_warnings_stop_active_jobs_at_safe_checkpoints(self):
+        for name in ["ModAnalyzerView.swift", "BlackPortView.swift"]:
+            src = (SRC / name).read_text()
+            self.assertIn("UIApplication.didReceiveMemoryWarningNotification", src)
+            self.assertIn("cancel.set()", src)
+            self.assertIn("next safe checkpoint", src)
+
     def test_black_port_budget_accounts_for_bc_decode_halving(self):
         src = (SRC / "BlackPortRuntime.swift").read_text()
         self.assertIn("gpuReadsBC ? textures : textures / 2", src)
