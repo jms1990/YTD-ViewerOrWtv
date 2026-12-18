@@ -87,6 +87,7 @@ class EngineContract(unittest.TestCase):
         src = (SRC / "BlackPortRuntime.swift").read_text()
         self.assertIn("gpuReadsBC ? textures : textures / 2", src)
         self.assertIn("var textureHeadroomMB: Int { engineVideoMemoryMB }", src)
+        self.assertIn("YTD Studio's own process headroom is deliberately NOT used", src)
         self.assertIn("not free memory", (SRC / "BlackPortView.swift").read_text())
 
     def test_staged_imports_are_content_addressed(self):
