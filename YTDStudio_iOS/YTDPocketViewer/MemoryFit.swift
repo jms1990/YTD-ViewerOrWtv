@@ -48,6 +48,7 @@ enum MemoryFit {
         var skipped: [String] = []
         let fm = FileManager.default
         let temp = fm.temporaryDirectory.appendingPathComponent("fit-" + UUID().uuidString)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: true)
         ActiveWorkRegistry.shared.add(temp)
         defer { try? fm.removeItem(at: temp); ActiveWorkRegistry.shared.remove(temp) }
         let job = StudioJob("Fit to memory budget")
@@ -150,7 +151,7 @@ enum MemoryFit {
         try Task.checkCancellation()
         try job.begin("Rebuilding resources")
         for p in pending {
-            _ = try fm.replaceItemAt(p.original, withItemAt: p.staged)
+            try StudioFiles.replace(p.original, with: p.staged)
             changed.append(p.original.path)
         }
         let docsCount = usable.count
@@ -163,7 +164,7 @@ enum MemoryFit {
             let output = temp.appendingPathComponent(UUID().uuidString + ".rpf")
             try RPF7ArchiveWriter.write(files: members, to: output)
             _ = try RPF7ArchiveReader(url: output)
-            _ = try FileManager.default.replaceItemAt(archive.url, withItemAt: output)
+            try StudioFiles.replace(archive.url, with: output)
             changed.append(archive.url.path)
         }
         let head = "\(apply ? "Applied" : "Preview"): estimated texture data \(before >> 20) → \(after >> 20) MB (budget \(budget >> 20) MB), \(before > 0 ? (before - after) * 100 / before : 0)% smaller\(after > budget ? " — STILL OVER" : ""). \(docsCount) YTD(s). \(archives.count) RPF archive(s) opened."

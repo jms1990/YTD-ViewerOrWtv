@@ -142,7 +142,7 @@ enum IOSPortCompatibility {
         if ext == "zip" || ext == "oiv" { report.findings += zipFindings(input, isOIV: ext == "oiv") }
         if ext == "oiv" { report.findings += oivFindings(input, label: input.lastPathComponent) }
         let work = try StudioFiles.makeWorkDirectory("YTDStudio-Port")
-        defer { try? FileManager.default.removeItem(at: work); ActiveWorkRegistry.shared.remove(work) }
+        defer { StudioFiles.finishWorkDirectory(work) }
         var notes: [String] = []
         let staged = try UniversalModEngine.stage(input, work: work, options: UniversalModEngine.Options(), cancel: cancel, progress: { _ in }, notes: &notes)
         let isOIV = ext == "oiv" || staged.contains { $0.path.lowercased() == "assembly.xml" }
@@ -448,7 +448,7 @@ enum IOSPortCompatibility {
         let fm = FileManager.default
         let zip = try ZipArchiveReader(url: url)
         let work = try StudioFiles.makeWorkDirectory("YTDStudio-PortZip")
-        defer { try? fm.removeItem(at: work); ActiveWorkRegistry.shared.remove(work) }
+        defer { StudioFiles.finishWorkDirectory(work) }
         var changed: [String] = [], needed = false
         var local: [String: URL] = [:]
         for e in zip.entries where !e.isDirectory && e.path.lowercased().hasSuffix(".rpf") {

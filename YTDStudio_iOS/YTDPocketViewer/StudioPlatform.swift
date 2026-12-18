@@ -1,4 +1,10 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+#if canImport(os)
+import os
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #endif
@@ -64,6 +70,27 @@ enum StudioFiles {
         return url
     }
 
+    /// Replaces `original` with `replacement` (moved, not copied). Darwin: `replaceItemAt` (atomic on APFS).
+    /// Elsewhere (swift-corelibs `replaceItemAt` fails with "file doesn't exist"): the original is moved aside,
+    /// the replacement moved in, and the original restored if that fails; the aside copy is removed on success.
+    static func replace(_ original: URL, with replacement: URL) throws {
+        #if canImport(Darwin)
+        _ = try FileManager.default.replaceItemAt(original, withItemAt: replacement)
+        #else
+        let fm = FileManager.default
+        let aside = original.deletingLastPathComponent().appendingPathComponent(".replace-\(UUID().uuidString)-" + original.lastPathComponent)
+        try fm.moveItem(at: original, to: aside)
+        do { try fm.moveItem(at: replacement, to: original) } catch { try? fm.moveItem(at: aside, to: original); throw error }
+        try? fm.removeItem(at: aside)
+        #endif
+    }
+
+    /// Removes a work directory made by `makeWorkDirectory` and ends its in-use registration.
+    static func finishWorkDirectory(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        ActiveWorkRegistry.shared.remove(url)
+    }
+
     /// Returns `directory/name`, or `name_2`, `name_3`, ... so an existing file is never overwritten.
     static func uniqueURL(in directory: URL, name: String) -> URL {
         let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
@@ -87,13 +114,109 @@ enum StudioFiles {
 enum StudioMemory {
     static var physicalBytes: UInt64 { ProcessInfo.processInfo.physicalMemory }
 
-    /// Largest single resource the engines will inflate fully in RAM. Measured (Session 4, Linux, -O):
-    /// reducing a 4096x4096 DXT5 texture in a 33.7 MB inflated YTD peaked at 210 MB RSS (~6.2x the
-    /// inflated size: file, inflated resource, texture copies, patched copy, deflate output, re-parse).
-    /// The limit keeps that peak under a quarter of physical RAM, never above 256 MiB inflated.
+    private static let peakLock = NSLock()
+    private static var sampledPeakResident: UInt64 = 0
+
+    /// Current resident footprint of this process, when the Darwin task API is available.
+    static var currentResidentBytes: UInt64? {
+        #if canImport(Darwin)
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        let bytes = UInt64(info.resident_size)
+        peakLock.lock()
+        sampledPeakResident = max(sampledPeakResident, bytes)
+        peakLock.unlock()
+        return bytes
+        #else
+        return nil
+        #endif
+    }
+
+    /// Highest resident footprint sampled by YTD Studio during this process lifetime (not kernel-recorded peak).
+    static var sampledPeakResidentBytes: UInt64 {
+        _ = currentResidentBytes
+        peakLock.lock()
+        defer { peakLock.unlock() }
+        return sampledPeakResident
+    }
+
+    /// Additional bytes this process can currently allocate before reaching its OS process limit.
+    /// This is not system-wide free RAM, another process's footprint, or the game's GPU allocation.
+    static var availableProcessBytes: UInt64? {
+        #if os(iOS)
+        let value = os_proc_available_memory()
+        return value > 0 ? UInt64(value) : nil
+        #else
+        return nil
+        #endif
+    }
+
+    /// Reserve kept free below the process limit: the user-adjustable `MemoryPolicy` headroom (Diagnostics), applied
+    /// to the limit iOS implies (footprint + available). Without that API: 6% of physical RAM, bounded. It is an
+    /// application policy, not an iOS jetsam guarantee.
+    static var safetyReserveBytes: UInt64 {
+        let s = MemoryProbe.snapshot()
+        if let limit = s.impliedLimit, limit > 0 { return MemoryPolicy.current().headroom(limit: limit) }
+        return min(UInt64(768 << 20), max(UInt64(192 << 20), physicalBytes / 16))
+    }
+
+    static func safeAdditionalWorkBytes(reserveBytes: UInt64? = nil) -> UInt64? {
+        guard let available = availableProcessBytes else { return nil }
+        let reserve = reserveBytes ?? safetyReserveBytes
+        return available > reserve ? available - reserve : 0
+    }
+
+    /// Largest resource inflated fully in RAM. Peak work is about 7× the inflated size (file, inflated resource,
+    /// texture copies, patched copy, deflate output, re-parse), kept under a quarter of physical RAM and never above
+    /// 256 MiB inflated. On iOS the live headroom narrows it further, but never below 16 MiB: a file that needs more
+    /// than the moment allows is held by `MemoryGovernor` (safe pause) rather than refused outright.
     static var maxInMemoryResourceBytes: Int {
         let quarter = Int(min(physicalBytes / 4, UInt64(Int.max)))
-        return max(64 << 20, min(256 << 20, quarter / 7))
+        let staticLimit = max(64 << 20, min(256 << 20, quarter / 7))
+        guard let available = safeAdditionalWorkBytes() else { return staticLimit }
+        return min(staticLimit, max(16 << 20, Int(min(available / 7, UInt64(Int.max)))))
+    }
+
+    /// Chunk sizes shrink under pressure; archive/file paths should stream rather than aggregate chunks.
+    static var ioChunkBytes: Int {
+        guard let available = safeAdditionalWorkBytes() else { return 64 << 10 }
+        if available < 24 << 20 { return 32 << 10 }
+        if available < 64 << 20 { return 64 << 10 }
+        if available < 192 << 20 { return 256 << 10 }
+        return 1 << 20
+    }
+
+    static var shouldDeferHeavyWork: Bool {
+        guard let available = availableProcessBytes else { return false }
+        return available <= safetyReserveBytes
+    }
+
+    static var pressureDescription: String {
+        guard availableProcessBytes != nil else { return "Unavailable" }
+        let remaining = safeAdditionalWorkBytes() ?? 0
+        if remaining == 0 { return "Critical" }
+        if remaining < 32 << 20 { return "Low" }
+        if remaining < 128 << 20 { return "Caution" }
+        return "Normal"
+    }
+
+    /// Fails safely before expensive work when iOS reports that the process is at its reserve.
+    /// If the API is unavailable, callers continue with conservative per-resource limits instead.
+    static func requireHeadroom(for stage: String) throws {
+        // Sample resident footprint at each operation boundary so the displayed peak reflects real work.
+        _ = currentResidentBytes
+        guard let available = availableProcessBytes else { return }
+        guard available > safetyReserveBytes else {
+            let availableMB = available / (1 << 20)
+            let reserveMB = safetyReserveBytes / (1 << 20)
+            throw YTDError("YTD Studio paused before \(stage): iOS reports only \(availableMB) MB of process headroom, below the adaptive \(reserveMB) MB safety reserve. Close other apps or wait for memory pressure to clear, then retry. Your source files were not changed.")
+        }
     }
 }
 
@@ -202,8 +325,12 @@ final class ActiveWorkRegistry: @unchecked Sendable {
     func contains(_ url: URL) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let p = url.standardizedFileURL.path
+        // A registration whose folder no longer exists cannot be in use (its job ended without unregistering).
+        for k in paths.keys where !FileManager.default.fileExists(atPath: k) { paths[k] = nil }
         return paths.keys.contains { $0 == p || p.hasPrefix($0 + "/") || $0.hasPrefix(p + "/") }
     }
     var count: Int { lock.lock(); defer { lock.unlock() }; return paths.count }
+    /// Registered paths, for diagnostics.
+    var registered: [String] { lock.lock(); defer { lock.unlock() }; return paths.keys.sorted() }
 }
 

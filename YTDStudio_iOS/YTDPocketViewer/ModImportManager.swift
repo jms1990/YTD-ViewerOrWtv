@@ -347,12 +347,9 @@ enum ImportStager {
             return existing
         }
 
-        let dir = inboxRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let target = dir.appendingPathComponent(name)
-
         var coordError: NSError?
-        var copyError: Error?
+        var stageError: Error?
+        var result: URL?
         NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordError) { readable in
             do {
                 let values = try readable.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -365,20 +362,44 @@ enum ImportStager {
                 guard Int64(size) <= maxBytes else {
                     throw StageError(message: "\(name) is \(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)), which exceeds the 2 GB import limit.")
                 }
-                try fm.copyItem(at: readable, to: target)
-                let copied = ((try? fm.attributesOfItem(atPath: target.path)[.size]) as? NSNumber)?.int64Value ?? -1
-                guard copied == Int64(size) else {
-                    throw StageError(message: "Copy verification failed for \(name) (\(copied) of \(size) bytes). Try again.")
+
+                // Content-addressed staging: opening the same file repeatedly reuses its verified
+                // app-owned copy instead of creating another multi-GB Inbox/<UUID> duplicate.
+                let digest = try StudioHash.sha256Hex(of: readable)
+                let dir = inboxRoot.appendingPathComponent(digest, isDirectory: true)
+                let target = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: target.path) {
+                    if StudioFiles.size(target) == Int64(size),
+                       (try? StudioHash.sha256Hex(of: target)) == digest {
+                        result = target
+                        return
+                    }
+                    try fm.removeItem(at: target)
                 }
+                // The digest folder may contain another filename with identical bytes; never remove
+                // that sibling while staging this name.
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                do {
+                    try fm.copyItem(at: readable, to: target)
+                    let copied = StudioFiles.size(target)
+                    guard copied == Int64(size), (try StudioHash.sha256Hex(of: target)) == digest else {
+                        throw StageError(message: "Copy verification failed for \(name). The staged copy was removed; try again.")
+                    }
+                } catch {
+                    try? fm.removeItem(at: dir)
+                    throw error
+                }
+                result = target
             } catch {
-                copyError = error
+                stageError = error
             }
         }
-        if let coordError { try? fm.removeItem(at: dir); throw coordError }
-        if let copyError { try? fm.removeItem(at: dir); throw copyError }
+        if let coordError { throw coordError }
+        if let stageError { throw stageError }
+        guard let staged = result else { throw StageError(message: "The selected file could not be staged.") }
         if isInsideTemporaryDirectory(source) { try? fm.removeItem(at: source) }
-        if retain { ActiveWorkRegistry.shared.add(target) }   // in use until the screen releases it
-        return target
+        if retain { ActiveWorkRegistry.shared.add(staged) }   // in use until the screen releases it
+        return staged
     }
 
     /// Staged copies older than a day are no longer referenced by any open screen.

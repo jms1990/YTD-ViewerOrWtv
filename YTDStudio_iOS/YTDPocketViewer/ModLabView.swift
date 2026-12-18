@@ -21,6 +21,8 @@ struct ModLabView: View {
     @State private var repairResult: UniversalModEngine.OptimizeResult?
     @State private var repairTarget = ""
     @State private var showInspector = false
+    @State private var showAudioInspector = false
+    @State private var previewOIV: OIVPreviewTarget?
 
     var body: some View {
         NavigationStack {
@@ -42,6 +44,8 @@ struct ModLabView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); releaseSources(); dismiss() } } }
             .sheet(isPresented: $showInspector) { BloodInspectorView(sources: sources) }
+            .sheet(isPresented: $showAudioInspector) { WeaponAudioInspectorView(sources: sources) }
+            .sheet(item: $previewOIV) { OIVPreviewView(url: $0.url) }
             .alert("Mod Lab", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
             } message: { Text(errorText ?? "") }
@@ -58,6 +62,10 @@ struct ModLabView: View {
             if !sources.isEmpty {
                 Button("Analyse again") { analyze() }.disabled(busy)
                 Button { showInspector = true } label: { Label("Blood Effect Dependency Inspector", systemImage: "drop.triangle") }.disabled(busy)
+                Button { showAudioInspector = true } label: { Label("Weapon Audio Inspector", systemImage: "speaker.wave.3") }.disabled(busy)
+                ForEach(sources.filter { $0.pathExtension.lowercased() == "oiv" }, id: \.self) { u in
+                    Button { previewOIV = OIVPreviewTarget(url: u) } label: { Label("OIV installation preview: \(u.lastPathComponent)", systemImage: "list.bullet.rectangle") }.disabled(busy)
+                }
             }
         } header: { Text("Mods") } footer: {
             Text("Import several mods together to check them against each other (for example two blood mods). Every check is a static check of the files: nothing is executed and nothing is tested in the game.")
@@ -153,9 +161,13 @@ struct ModLabView: View {
                     Text(".\(f.ext) — \(f.name)").font(.subheadline.weight(.semibold))
                     Text("Inspect: " + f.inspect).font(.caption).foregroundStyle(.secondary)
                     Text("Optimise: " + f.optimise).font(.caption).foregroundStyle(.secondary)
+                    Text(FormatCapability.allCases.map { (f.capabilities.contains($0) ? "✓ " : "✗ ") + $0.rawValue }.joined(separator: "  ") + "  ✗ Confirmed in Black Port")
+                        .font(.caption2.monospaced()).foregroundStyle(.secondary)
                 }
             }
-        } header: { Text("What each GTA V format supports") }
+        } header: { Text("What each GTA V format supports") } footer: {
+            Text("✓ = implemented and covered by the regression tests. Nothing is marked confirmed in Black Port: YTD Studio cannot run the game.")
+        }
     }
 
     private func repairResultSection(_ r: UniversalModEngine.OptimizeResult) -> some View {
@@ -167,10 +179,16 @@ struct ModLabView: View {
             if let out = r.outputURL {
                 SaveToFilesButton(title: "Save repaired mod to Files", filename: out.lastPathComponent, source: .file(out), onSaved: { StudioStorage.exportSaved($0, policy: .current()) })
                 ShareLink(item: out) { Label("Share", systemImage: "square.and.arrow.up") }
+                if let m = manifestFile(r) { ShareLink(item: m) { Label("Processing manifest (every file)", systemImage: "list.bullet.clipboard") } }
             } else {
                 Text("Nothing was exported.").font(.footnote.weight(.semibold))
             }
         } header: { Text("Repair result") }
+    }
+
+    private func manifestFile(_ r: UniversalModEngine.OptimizeResult) -> URL? {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("processing_manifest.md")
+        return (try? ProcessingManifest.markdown(r, title: repairTarget).write(to: u, atomically: true, encoding: .utf8)) != nil ? u : nil
     }
 
     // MARK: Actions
@@ -272,5 +290,147 @@ private struct DiagnosticRow: View {
     }
     private var tint: Color {
         switch d.severity { case .error: return .red; case .warning: return .orange; case .info: return .secondary }
+    }
+}
+
+
+/// Weapon (and other) audio in the imported mods: containers, streams, codecs, rates, decoded size and problems.
+struct WeaponAudioInspectorView: View {
+    let sources: [URL]
+    @Environment(\.dismiss) private var dismiss
+    @State private var report: WeaponAudioReport?
+    @State private var skipped: [String] = []
+    @State private var busy = true
+    @State private var reportFile: URL?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if busy { HStack { ProgressView(); Text("Reading audio containers…").font(.footnote) } }
+                if let r = report {
+                    SwiftUI.Section {
+                        LabeledContent("Audio files", value: "\(r.files.count) (\(r.files.filter(\.weapon).count) weapon-related)")
+                        LabeledContent("Encoded size", value: GraphicsBudget.mb(r.encodedBytes))
+                        LabeledContent("Decoded PCM (estimate)", value: GraphicsBudget.mb(r.decodedBytes))
+                        Text("Parser and structural checks only. Nothing here was tested in Black Port or in GTA V.").font(.caption)
+                        if let reportFile { ShareLink(item: reportFile) { Label("Share report", systemImage: "doc.text") } }
+                    }
+                    SwiftUI.Section("Findings") {
+                        if r.findings.isEmpty { Text("No problems found in the containers that could be read.").font(.footnote) }
+                        ForEach(r.findings) { f in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.severity.rawValue).font(.caption.bold()).foregroundStyle(f.severity == .problem ? .red : f.severity == .warning ? .orange : .secondary)
+                                Text(f.message).font(.footnote)
+                                Text(f.path).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                        }
+                    }
+                    SwiftUI.Section("Files") {
+                        ForEach(r.files.indices, id: \.self) { i in
+                            let f = r.files[i]
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text((f.weapon ? "🔫 " : "") + f.path).font(.footnote.monospaced()).lineLimit(2)
+                                Text("\(f.kind) • \(GraphicsBudget.mb(f.bytes)) • \(f.streams) stream(s) • \(f.codecs.joined(separator: ", "))").font(.caption)
+                                Text("\(f.rates.map { "\($0) Hz" }.joined(separator: ", ")) • \(String(format: "%.1f s", f.seconds)) • decoded ≈ \(GraphicsBudget.mb(f.decodedBytes))").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if !skipped.isEmpty {
+                        SwiftUI.Section("Not readable") { ForEach(skipped, id: \.self) { Text($0).font(.caption) } }
+                    }
+                }
+            }
+            .navigationTitle("Weapon Audio").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task { await run() }
+        }
+    }
+
+    private func run() async {
+        let srcs = sources
+        let result: (WeaponAudioReport, [String]) = await Task.detached(priority: .userInitiated) {
+            let work = (try? StudioFiles.makeWorkDirectory("AudioInspect")) ?? FileManager.default.temporaryDirectory
+            defer { StudioFiles.finishWorkDirectory(work) }
+            var skipped: [String] = []
+            var files: [(String, URL)] = []
+            for s in srcs {
+                let scoped = s.startAccessingSecurityScopedResource()
+                files += WeaponAudioInspector.collect(s, work: work, skipped: &skipped)
+                if scoped { s.stopAccessingSecurityScopedResource() }
+            }
+            return (WeaponAudioInspector.inspect(files), skipped)
+        }.value
+        report = result.0; skipped = result.1; busy = false
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("weapon_audio_report.md")
+        try? (WeaponAudioInspector.markdown(result.0) + (result.1.isEmpty ? "" : "\n## Not readable\n" + result.1.map { "- " + $0 }.joined(separator: "\n"))).write(to: file, atomically: true, encoding: .utf8)
+        reportFile = file
+    }
+}
+
+
+/// A file to show in a sheet.
+struct OIVPreviewTarget: Identifiable { let url: URL; var id: String { url.path } }
+
+/// Everything an OIV would install, read from its assembly and ZIP directory before anything is written.
+struct OIVPreviewView: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var preview: OIVInstallPreview?
+    @State private var errorText: String?
+    @State private var reportFile: URL?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let errorText { Text(errorText).foregroundStyle(.red).font(.footnote) }
+                if let p = preview {
+                    SwiftUI.Section("Package") {
+                        LabeledContent("Name", value: p.name.isEmpty ? "Not stated" : p.name)
+                        LabeledContent("Version", value: p.version.isEmpty ? "Not stated" : p.version)
+                        LabeledContent("Author", value: p.author.isEmpty ? "Not stated" : p.author)
+                        LabeledContent("Files", value: "\(p.fileCount) (\(GraphicsBudget.mb(Int(min(p.contentBytes, UInt64(Int.max))))))")
+                        LabeledContent("Additions", value: "\(p.additions.count)")
+                        LabeledContent("Replacements", value: p.gameIndexUsed ? "\(p.replacements)" : "Unknown without the game file index")
+                        LabeledContent("Deletions / text edits", value: "\(p.deletions.count) / \(p.textEdits.count)")
+                        LabeledContent("Left out by the iOS port", value: "\(p.ignoredByPort)")
+                        LabeledContent("Estimated storage", value: GraphicsBudget.mb(Int(min(p.estimatedStorageBytes, UInt64(Int.max)))))
+                        LabeledContent("Estimated processing memory", value: GraphicsBudget.mb(Int(min(p.estimatedPeakMemory, UInt64(Int.max)))))
+                        if let reportFile { ShareLink(item: reportFile) { Label("Share preview", systemImage: "doc.text") } }
+                    }
+                    if !p.canInstallCompletely {
+                        SwiftUI.Section("Cannot be installed completely") {
+                            ForEach(p.missingSources, id: \.self) { Text("Missing content file: " + $0).font(.footnote) }
+                            ForEach(p.unsupported) { Text("Unsupported: \($0.displayTarget) — \($0.detail)").font(.footnote) }
+                        }
+                    }
+                    if !p.conflicts.isEmpty { SwiftUI.Section("Conflicts") { ForEach(p.conflicts, id: \.self) { Text($0).font(.footnote.monospaced()) } } }
+                    if !p.requiredArchives.isEmpty { SwiftUI.Section("Game archives it edits (must exist)") { ForEach(p.requiredArchives, id: \.self) { Text($0).font(.footnote.monospaced()) } } }
+                    SwiftUI.Section("Install plan") {
+                        ForEach(p.plan) { i in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(i.operation) \(i.gamePath)").font(.footnote.monospaced()).lineLimit(3)
+                                Text("\(i.status.rawValue): \(i.message)").font(.caption).foregroundStyle(i.status == .ignored ? .orange : .secondary)
+                            }
+                        }
+                    }
+                    SwiftUI.Section {
+                        Text("To install automatically on the iPhone, use Black Port ▸ Optimise (or GTA V iOS port ▸ Make port-ready): the OIV is optimised and rebuilt with the same assembly, then placed in the port's Mods folder, which installs it the way OpenIV would. No PC tool or script is needed.").font(.caption)
+                    }
+                }
+            }
+            .navigationTitle("OIV preview").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task {
+                let u = url
+                let r: Result<OIVInstallPreview, Error> = await Task.detached { Result { try OIVInstallPreview.make(u) } }.value
+                switch r {
+                case .success(let p):
+                    preview = p
+                    let f = FileManager.default.temporaryDirectory.appendingPathComponent("oiv_install_preview.md")
+                    if (try? p.markdown.write(to: f, atomically: true, encoding: .utf8)) != nil { reportFile = f }
+                case .failure(let e): errorText = e.localizedDescription
+                }
+            }
+        }
     }
 }

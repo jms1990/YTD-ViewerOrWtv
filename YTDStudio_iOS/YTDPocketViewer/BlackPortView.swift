@@ -63,6 +63,12 @@ struct BlackPortView: View {
             .navigationTitle("Black Port Runtime")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); release(); dismiss() } } }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                if busy {
+                    cancel.set()
+                    status = "iOS memory warning — stopping Black Port optimization at the next safe checkpoint. Original mod preserved."
+                }
+            }
             .alert("Black Port", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
             } message: { Text(errorText ?? "") }
@@ -86,7 +92,7 @@ struct BlackPortView: View {
             Stepper("Skip largest mip from \(runtime.bigMipSkipSide == 0 ? "off" : "\(runtime.bigMipSkipSide)²")", value: $runtime.bigMipSkipSide, in: 0...4096, step: 256).font(.footnote)
             Toggle("Lite build (skips the largest level above 128²)", isOn: $runtime.lite).font(.footnote)
             Stepper("Resources loading at once: \(runtime.concurrentLoads)", value: $runtime.concurrentLoads, in: 1...8).font(.footnote)
-            Text("Game reserve \(BlackPortRuntime.gameReserveMB) MB • engine video memory \(runtime.engineVideoMemoryMB) MB • texture headroom \(runtime.textureHeadroomMB) MB • \(runtime.source)")
+            Text("Game reserve \(BlackPortRuntime.gameReserveMB) MB • modeled texture ceiling \(runtime.engineVideoMemoryMB) MB (not free memory) • \(runtime.source)")
                 .font(.caption2).foregroundStyle(.secondary)
             Button("Estimate again from this device") { runtime = BlackPortRuntime.estimated() }.font(.footnote)
             Button { importIndex() } label: { Label(gameIndex == nil ? "Import the game's file index (optional)" : "Game file index: \(gameIndex!.paths.count) files", systemImage: "list.bullet.rectangle") }
@@ -257,6 +263,8 @@ struct BlackPortView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(f.kind.rawValue + (f.file.map { ": \($0)" } ?? "")).font(.caption.bold())
                         Text(f.line).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(3)
+                        let advice = PortLogParser.advice(f)
+                        if !advice.isEmpty { Text(advice).font(.caption2) }
                     }
                 }
                 if a.findings.isEmpty { Text("No line the port writes about mods or memory was recognised.").font(.caption) }

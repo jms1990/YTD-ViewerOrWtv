@@ -298,7 +298,7 @@ struct GenericAssetInspectorView: View {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let work = try? StudioFiles.makeWorkDirectory("Inspect") else { return nil }
-            defer { try? FileManager.default.removeItem(at: work) }
+            defer { StudioFiles.finishWorkDirectory(work) }
             var notes: [String] = []
             let staged = UniversalModEngine.StagedFile(path: url.lastPathComponent, url: url)
             let reports = try? UniversalModEngine.analyzeFile(staged, options: options, availableFiles: [], work: work,

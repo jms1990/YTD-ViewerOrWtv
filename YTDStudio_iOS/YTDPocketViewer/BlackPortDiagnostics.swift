@@ -194,7 +194,9 @@ enum BloodChainAnalyzer {
 struct PortLogFinding: Identifiable, Codable {
     enum Kind: String, Codable { case ignoredFile = "File left out", versionProblem = "Wrong resource version", tooLarge = "Over 16 MB inside an archive",
                                  memoryLimit = "Memory limit", videoMemory = "Engine video memory", needsMemory = "Needs more memory",
-                                 outOfMemory = "Out of memory", modInstalled = "Mod installed", other = "Other" }
+                                 outOfMemory = "Out of memory", modInstalled = "Mod installed",
+                                 unencryptedArchive = "Archive re-saved without encryption", soundDefinitionMissing = "Sound definition not found",
+                                 pcOnlyStep = "PC-only step named by the game", other = "Other" }
     var id: String { kind.rawValue + "|" + line }
     let kind: Kind
     let line: String
@@ -260,13 +262,36 @@ enum PortLogParser {
                 f = PortLogFinding(kind: .modInstalled, line: line)
             } else if l.contains("needs") && (l.contains(" mb") || l.contains("mb ")) && (l.contains("memory") || l.contains("switched off")) {
                 f = PortLogFinding(kind: .needsMemory, line: line, file: fileName(line), megabytes: number(line, "needs\\s*(?:about\\s*)?([0-9]+(?:[.,][0-9]+)?)\\s*mb"))
+            } else if l.contains("unencrypted archives no longer supported") {
+                f = PortLogFinding(kind: .unencryptedArchive, line: line, file: fileName(line))
+            } else if l.contains("failed to find") && (l.contains(".dat151") || l.contains(".dat54") || l.contains("_game.dat") || l.contains("_sounds.dat")) {
+                f = PortLogFinding(kind: .soundDefinitionMissing, line: line, file: fileName(line))
             } else if l.contains("not enough memory") || l.contains("out of memory") || l.contains("jetsam") || l.contains("exc_resource") || l.contains("memory warning")
                         || (l.contains("read request") && l.contains("null")) {
                 f = PortLogFinding(kind: .outOfMemory, line: line, file: fileName(line))
             }
             if let f { a.findings.append(f) }
+            // The game's graphics-memory warning names a PC script; the same reduction is done here (Black Port ▸ Optimise).
+            if l.contains("make_mod_rpf") {
+                a.findings.append(PortLogFinding(kind: .pcOnlyStep, line: line, file: fileName(line)))
+            }
         }
         return a
+    }
+
+    /// What YTD Studio does about each finding, in place of the PC workflow the game's messages describe.
+    static func advice(_ f: PortLogFinding) -> String {
+        switch f.kind {
+        case .pcOnlyStep:
+            return "The game suggests running make_mod_rpf.py on a computer. That is not needed: Black Port ▸ Optimise reduces the named file's textures to its budget on this iPhone (using the download's lower-resolution files first when they exist) and rebuilds the mod."
+        case .unencryptedArchive:
+            return "An archive in Mods was saved without encryption (NONE). GTA V iOS port ▸ Make port-ready rewrites the archive header as OPEN, which the port accepts; no PC tool is needed."
+        case .soundDefinitionMissing:
+            return "A sound definition (dat151/dat54) the mod's audio needs was not found. Lowering bitrate or sample rate cannot fix this: the mod's REL/dat files are missing, not installed, or (per the port's v1.4.1 notes) add-on sounds are not loaded yet."
+        case .needsMemory, .tooLarge: return "Black Port ▸ Optimise with a smaller budget, or Fit to memory budget, reduces this file."
+        case .versionProblem: return "Use the mod's Legacy files: Enhanced resources can't be converted safely."
+        default: return ""
+        }
     }
 
     /// Smaller caps for the mod's files the log blames: one halving step below their current largest texture,
@@ -359,7 +384,9 @@ enum BloodEffectInspector {
                 if let cost = costs[a.path]?.textures.first(where: { $0.name == t.name }) { entries[c]!.gpuBytes += cost.gpuBytes }
             }
             if a.role == .splatterParticles { touched.insert(.bloodSplatter) }
-            if f.textures?.isEmpty ?? true { entries[assetCat]!.found.append(a.path) }
+            // The dictionary itself belongs to its role's category even when each of its textures was sorted into a
+            // narrower one (pools, splatter, impacts): fxdecal.ytd is the ground-decal dictionary.
+            if (f.textures?.isEmpty ?? true) || !entries[assetCat]!.found.contains(where: { $0.hasPrefix(a.path + "/") }) { entries[assetCat]!.found.append(a.path) }
             let changed: Bool? = exported == nil ? nil : (exportedFile(a.path).map { $0.sha256 != f.sha256 } ?? true)
             for c in touched {
                 entries[c]!.peakBytes += a.peakBytes / max(1, touched.count)
@@ -434,6 +461,103 @@ enum BloodEffectInspector {
             s += "\n"
         }
         s += "Parser and structural checks only. Not tested in Black Port / the GTA V iOS port.\n"
+        return s
+    }
+}
+
+// MARK: OIV installation preview
+
+/// What installing an OIV would do, before anything is written: read from assembly.xml and the ZIP directory only
+/// (no member is extracted, no script runs). Without the game's file index, whether an `add` replaces an existing
+/// game file or adds a new one cannot be known, and is reported as such.
+struct OIVInstallPreview {
+    var name = "", version = "", author = "", packageVersion = "", description = ""
+    var fileCount = 0
+    var contentBytes: UInt64 = 0
+    var operations: [OIVOperation] = []
+    var additions: [OIVOperation] { operations.filter { $0.action == .add } }
+    var deletions: [OIVOperation] { operations.filter { $0.action == .delete } }
+    var textEdits: [OIVOperation] { operations.filter { $0.action == .textAppend } }
+    var unsupported: [OIVOperation] = []
+    var conflicts: [String] = []
+    var missingSources: [String] = []
+    /// Game archives the package edits (they must exist in the game unless the package creates them).
+    var requiredArchives: [String] = []
+    var plan: [OIVInstallItem] = []
+    var replacements: Int { plan.filter { $0.status == .mustReplace }.count }
+    var ignoredByPort: Int { plan.filter { $0.status == .ignored }.count }
+    var gameIndexUsed = false
+    /// Storage: the package's content uncompressed plus a rebuilt copy of the largest member (exports are written
+    /// next to the original). Archive sizes inside the game are unknown without the game files.
+    var estimatedStorageBytes: UInt64 = 0
+    /// Processing memory: the largest single member's estimate from the shared memory controller.
+    var estimatedPeakMemory: UInt64 = 0
+    var largestMember = ""
+
+    var canInstallCompletely: Bool { unsupported.isEmpty && missingSources.isEmpty }
+
+    static func make(_ url: URL, index: PortGameIndex? = nil) throws -> OIVInstallPreview {
+        let (pkg, zip) = try OIVPackage.open(url)
+        var p = OIVInstallPreview()
+        p.name = pkg.name; p.version = pkg.version; p.author = pkg.author; p.packageVersion = pkg.packageVersion; p.description = pkg.description
+        let content = zip.entries.filter { !$0.isDirectory && $0.path.lowercased().hasPrefix("content/") }
+        p.fileCount = content.count
+        p.contentBytes = content.reduce(0) { $0 + $1.uncompressedSize }
+        p.operations = pkg.operations
+        p.unsupported = pkg.unsupported
+        p.conflicts = pkg.conflicts.keys.sorted()
+        p.missingSources = pkg.missingSources().map { $0.source ?? $0.displayTarget }
+        p.requiredArchives = Array(Set(pkg.operations.compactMap { $0.archiveChain.first }).subtracting(pkg.archivesCreatedIfMissing)).sorted()
+        p.plan = PortOIVResolver.plan(pkg, index: index)
+        p.gameIndexUsed = index != nil
+        var peak: UInt64 = 0
+        for e in content {
+            let est: OperationEstimate
+            switch ModFileCategory.classify(e.path) {
+            case .archive, .package: est = .streamed(e.path, chunk: 8 << 20)
+            case .audio: est = AudioOptimizer.memoryEstimate(bytes: Int(e.uncompressedSize), label: e.path)
+            default: est = OperationEstimate(label: e.path, peakBytes: min(e.uncompressedSize, 256 << 20) * 7)   // inflated resource × ~7 (see maxInMemoryResourceBytes)
+            }
+            let need = est.chunked ? est.chunkPeak : est.peakBytes
+            if need > peak { peak = need; p.largestMember = e.path }
+        }
+        p.estimatedPeakMemory = peak
+        p.estimatedStorageBytes = p.contentBytes + (content.map(\.uncompressedSize).max() ?? 0)
+        return p
+    }
+
+    var markdown: String {
+        var s = "# OIV installation preview: \(name.isEmpty ? "(unnamed)" : name)\n\n"
+        s += "- Version: \(version.isEmpty ? "not stated" : version) • Author: \(author.isEmpty ? "not stated" : author) • Package format: \(packageVersion.isEmpty ? "?" : packageVersion)\n"
+        s += "- Files in content/: \(fileCount) (\(GraphicsBudget.mb(Int(min(contentBytes, UInt64(Int.max)))))\n"
+        s += "- Operations: \(additions.count) add, \(deletions.count) delete, \(textEdits.count) text edit, \(unsupported.count) unsupported\n"
+        s += "- Replacements of existing game files: \(gameIndexUsed ? "\(replacements)" : "unknown without the game's file index")\n"
+        s += "- Left out by the iOS port: \(ignoredByPort)\n"
+        s += "- Estimated storage: \(GraphicsBudget.mb(Int(min(estimatedStorageBytes, UInt64(Int.max))))) • estimated processing memory: \(GraphicsBudget.mb(Int(min(estimatedPeakMemory, UInt64(Int.max))))) (largest: \(largestMember))\n"
+        if !requiredArchives.isEmpty { s += "- Game archives it edits (must exist): " + requiredArchives.joined(separator: ", ") + "\n" }
+        if !conflicts.isEmpty { s += "\n## Conflicts (same target written twice)\n" + conflicts.map { "- " + $0 }.joined(separator: "\n") + "\n" }
+        if !missingSources.isEmpty { s += "\n## Missing content files\n" + missingSources.map { "- " + $0 }.joined(separator: "\n") + "\n" }
+        if !unsupported.isEmpty { s += "\n## Unsupported operations\n" + unsupported.map { "- \($0.displayTarget): \($0.detail)" }.joined(separator: "\n") + "\n" }
+        s += "\n## Install plan\n" + plan.map { "- \($0.operation) \($0.gamePath): \($0.status.rawValue) — \($0.message)" }.joined(separator: "\n") + "\n"
+        s += "\nEstimates from the package directory; nothing was installed or tested in the game.\n"
+        return s
+    }
+}
+
+// MARK: Processing manifest
+
+enum ProcessingManifest {
+    /// Every file the engine saw, with what happened to it: nothing is skipped silently.
+    static func markdown(_ r: UniversalModEngine.OptimizeResult, title: String) -> String {
+        var s = "# Processing manifest: \(title)\n\n"
+        s += "Input \(r.inputBytes) bytes → output \(r.outputBytes) bytes. \(r.items.count) file(s).\n\n"
+        s += "| File | Type | Result | Method | Before | After | Notes |\n|---|---|---|---|---|---|---|\n"
+        for i in r.items {
+            let notes = i.notes.joined(separator: "; ").replacingOccurrences(of: "|", with: "/")
+            s += "| \(String(repeating: "  ", count: i.depth))\(i.path) | \(i.category.rawValue) | \(i.status.rawValue) | \(i.method.isEmpty ? "—" : i.method) | \(i.bytesBefore) | \(i.bytesAfter) | \(notes) |\n"
+        }
+        s += "\nLevels: imported → parsed → modified → rebuilt → archive validated → runtime estimate. "
+        s += "\"Tested in Black Port\" and \"confirmed working in Black Port\" are never set by YTD Studio.\n"
         return s
     }
 }

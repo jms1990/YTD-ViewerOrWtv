@@ -375,6 +375,7 @@ enum ExportPipeline {
         guard !members.isEmpty else { throw YTDError("Nothing to export: the selected items hold no files.") }
         var seen = Set<String>()
         members = members.map { m in var p = m.0, i = 2; while seen.contains(p) { p = "\(i)_" + m.0; i += 1 }; seen.insert(p); return (p, m.1) }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let out = StudioFiles.uniqueURL(in: directory, name: name)
         let w = try ZipArchiveWriter(creating: out)
         for (i, m) in members.enumerated() {

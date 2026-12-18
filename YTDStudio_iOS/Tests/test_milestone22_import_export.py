@@ -34,7 +34,7 @@ class ImportContract(unittest.TestCase):
 
     def test_home_screen_stages_before_routing_and_reports_errors(self):
         self.assertIn("private func stageAndRoute(_ source: URL)", self.app)
-        self.assertIn("ImportStager.stage(source)", self.app)
+        self.assertIn("ImportStager.stage(source, retain: false)", self.app)
         body = self.app[self.app.index("private func stageAndRoute"):]
         body = body[:body.index("var body: some View")]
         self.assertIn("errorMessage = error.localizedDescription", body)
@@ -67,7 +67,9 @@ class ExportContract(unittest.TestCase):
     def test_success_only_after_ios_confirms_save(self):
         self.assertIn("deliver(.success(saved))", self.mgr)
         self.assertIn("deliver(.success(nil))", self.mgr)  # cancel is NOT reported as success
-        self.assertIn("if let saved { status =", self.mgr)
+        # "Saved" is shown only after the destination was read back and its size matched.
+        self.assertIn("switch ExportPipeline.verify(saved: saved, expected: toPresent)", self.mgr)
+        self.assertIn("size checked", self.mgr)
 
     def test_refuses_empty_or_missing_files(self):
         for needle in ["the optimized data is empty", "The file to export is empty", "no longer exists",
@@ -81,7 +83,8 @@ class ExportContract(unittest.TestCase):
 
     def test_single_output_keeps_name_and_extension(self):
         self.assertIn("if files.count == 1, let only = files.first", self.view)
-        self.assertIn("dir.appendingPathComponent(only.lastPathComponent)", self.view)
+        self.assertIn("ModDocumentExporter.fileSize(only) > 0", self.view)
+        self.assertIn("return only", self.view)
 
     def test_results_screen_offers_save_and_share(self):
         self.assertIn('SaveToFilesButton(title: "Save to Files…"', self.view)

@@ -130,6 +130,17 @@ struct StorageManagerView: View {
             figure("Temporary processing files", scanned ? report.bytes(.temporary) : nil)
             figure("Exported files", scanned ? report.bytes(.export) : nil)
             LabeledContent("Available on this iPhone", value: report.availableBytes.map(fileSize) ?? "Not measured")
+            if let resident = StudioMemory.currentResidentBytes {
+                LabeledContent("YTD Studio current RAM", value: fileSize(Int64(resident)))
+                LabeledContent("Sampled peak RAM", value: fileSize(Int64(StudioMemory.sampledPeakResidentBytes)))
+            }
+            if let headroom = StudioMemory.availableProcessBytes {
+                LabeledContent("YTD Studio process headroom", value: fileSize(Int64(headroom)))
+                LabeledContent("Adaptive safety reserve", value: fileSize(Int64(StudioMemory.safetyReserveBytes)))
+                LabeledContent("Memory pressure", value: StudioMemory.pressureDescription)
+            } else {
+                LabeledContent("YTD Studio process headroom", value: "Not measured")
+            }
             if scanning { HStack { ProgressView(); Text("Measuring…").font(.caption) } }
             Button { showDiagnostics = true } label: { Label("Memory & diagnostics", systemImage: "waveform.path.ecg") }
         } header: { Text("Storage") } footer: {

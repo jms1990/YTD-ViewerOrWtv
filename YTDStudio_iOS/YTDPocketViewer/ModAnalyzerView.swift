@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// User-adjustable processing defaults, shared by the Mod Analyzer and the settings screen.
@@ -117,6 +118,7 @@ enum StudioProcessingSettings {
         o.includeEmbeddedTextures = d.object(forKey: embeddedKey) as? Bool ?? true
         o.allowSwappedMagic = d.object(forKey: swappedMagicKey) as? Bool ?? true
         o.hashFiles = d.object(forKey: hashKey) as? Bool ?? true
+        o.audio = AudioSettings.current(d)
         return o
     }
 }
@@ -193,6 +195,7 @@ struct ProcessingSettingsSection: View {
             Text("Graphics memory per texture file: any texture dictionary (for example x64/textures/fxdecal.ytd in a blood mod) whose estimated graphics memory is above this budget is fixed before it reaches the game: first by using a smaller copy of the same file shipped in the download (same file name and the same texture names), otherwise by lowering its texture sizes until it fits. Automatic = 1/48 of this device's RAM, clamped to 32–256 MB; the game does not publish its limit, so pick the value that stops its warning. Custom maximum overrides the size picker when 64 px or more. Texture scale halves every texture relative to its own size (on top of the limits); 75 % is not offered because GTA V mip levels halve, so a 75 % texture would need every level re-encoded, which this app cannot do without quality loss. Category limits apply on top of the general limit; categories come from folder and file names. Originals are never modified. ")
             + Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are halved: DXT1/DXT5/BC4/BC5 blocks are re-fitted and uncompressed formats are box-filtered. BC7 textures without mipmaps need a full encoder and are kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
         }
+        AudioSettingsSection()
     }
 }
 
@@ -243,6 +246,12 @@ struct ModAnalyzerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); releaseSource(); dismiss() } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                if busy {
+                    cancel.set()
+                    status = "iOS memory warning — stopping at the next safe checkpoint. Your original is unchanged."
+                }
             }
             .alert("Mod Analyzer", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
@@ -431,5 +440,45 @@ struct ModAnalyzerView: View {
                 await MainActor.run { busy = false; errorText = error.localizedDescription }
             }
         }
+    }
+}
+
+
+/// Audio quality for AWC/WAV (Settings ▸ Processing): applied by every optimiser that uses the universal engine.
+struct AudioSettingsSection: View {
+    @State private var settings = AudioSettings.current()
+
+    var body: some View {
+        Section {
+            Picker("Audio quality", selection: Binding(get: { settings.quality }, set: { q in
+                settings = q == .custom ? { var c = settings; c.quality = .custom; return c }() : AudioSettings.preset(q); settings.save()
+            })) {
+                ForEach(AudioQuality.allCases) { Text($0.rawValue).tag($0) }
+            }
+            Text(settings.quality.explanation).font(.caption).foregroundStyle(.secondary)
+            if settings.quality == .custom {
+                Toggle("Convert PCM streams to GTA ADPCM (4:1, lossy)", isOn: bind(\.convertPCMToADPCM))
+                Picker("Highest sample rate", selection: bind(\.maxSampleRate)) {
+                    Text("Keep").tag(0)
+                    ForEach([48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 11_025], id: \.self) { Text("\($0) Hz").tag($0) }
+                }
+                Picker("Never below", selection: bind(\.minSampleRate)) {
+                    ForEach([22_050, 16_000, 11_025, 8_000], id: \.self) { Text("\($0) Hz").tag($0) }
+                }
+                Toggle("WAV: convert 24/32-bit and float to 16-bit", isOn: bind(\.wavTo16Bit))
+                Stepper(value: Binding(get: { (settings.maxOutputBytes ?? 0) >> 20 }, set: { settings.maxOutputBytes = $0 > 0 ? $0 << 20 : nil; settings.save() }), in: 0...512) {
+                    LabeledContent("Maximum AWC size", value: settings.maxOutputBytes.map { "\($0 >> 20) MB" } ?? "No limit")
+                }
+                Stepper(value: bind(\.memoryBudgetMB), in: 0...1024, step: 8) {
+                    LabeledContent("Decoded audio budget per file", value: settings.memoryBudgetMB > 0 ? "\(settings.memoryBudgetMB) MB" : "No limit")
+                }
+            }
+        } header: { Text("Audio (gun sounds, vehicles, AWC/WAV)") } footer: {
+            Text("Unencrypted PC AWC containers are rebuilt stream by stream, loose or inside OIV/ZIP packages and RPF archives. Duration, stream IDs, markers and every other chunk are kept; a stream with loop or granular timing data is never resampled. Each output is re-read and decoded before it is used, and kept only if it is smaller. Encrypted (base-game) and multichannel music AWCs, REL/dat sound definitions, OGG and MP3 are preserved. Not tested in Black Port.")
+        }
+    }
+
+    private func bind<T>(_ k: WritableKeyPath<AudioSettings, T>) -> Binding<T> {
+        Binding(get: { settings[keyPath: k] }, set: { settings[keyPath: k] = $0; settings.save() })
     }
 }

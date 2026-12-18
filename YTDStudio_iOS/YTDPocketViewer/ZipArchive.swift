@@ -268,22 +268,50 @@ final class ZipArchiveWriter {
         try writeMember(path: path, method: 0, crc: crc, payload: data, usize: UInt64(data.count))
     }
 
-    /// Adds a file from disk. Files over 64 MiB are stored (streamed) to keep memory bounded.
+    /// Adds files using a small, pressure-aware in-memory threshold. Larger files are DEFLATE-compressed in
+    /// bounded chunks into a temporary file next to the ZIP (CRC computed on the way), then copied in chunks;
+    /// if compression doesn't make the member smaller it is stored. Memory stays at a few chunks per member.
     func add(path: String, file: URL, compress: Bool = true) throws {
         let size = StudioFiles.size(file)
         guard size >= 0 else { throw ZipError.invalid("cannot read \(file.lastPathComponent)") }
-        if size <= 64 << 20 { return try add(path: path, data: try Data(contentsOf: file, options: .mappedIfSafe), compress: compress) }
         guard StudioFiles.isSafeRelativePath(path) else { throw ZipError.unsafePath(path) }
+        let inMemoryLimit = min(4 << 20, max(64 << 10, StudioMemory.maxInMemoryResourceBytes))
+        if size <= inMemoryLimit {
+            return try add(path: path, data: try Data(contentsOf: file), compress: compress)
+        }
         let h = try FileHandle(forReadingFrom: file); defer { try? h.close() }
+        let chunkSize = max(64 << 10, StudioMemory.ioChunkBytes)
         var crc: UInt32 = 0
-        while let c = try h.read(upToCount: 1 << 20), !c.isEmpty { crc = ZipCRC.update(crc, c) }
-        try h.seek(toOffset: 0)
+        if compress {
+            let tmp = destination.deletingLastPathComponent().appendingPathComponent(".deflate-\(UUID().uuidString)")
+            FileManager.default.createFile(atPath: tmp.path, contents: nil)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let t = try FileHandle(forWritingTo: tmp)
+            var packedBytes: UInt64 = 0
+            do {
+                let s = try RawDeflateStream(deflating: true, level: 6)
+                while let c = try h.read(upToCount: chunkSize), !c.isEmpty {
+                    crc = ZipCRC.update(crc, c)
+                    try studioAutoreleasepool { try s.process(c, finish: false) { try t.write(contentsOf: $0); packedBytes += UInt64($0.count) } }
+                }
+                try s.process(Data(), finish: true) { try t.write(contentsOf: $0); packedBytes += UInt64($0.count) }
+                try t.close()
+            } catch { try? t.close(); throw error }
+            if packedBytes < UInt64(size) {
+                let r = try FileHandle(forReadingFrom: tmp); defer { try? r.close() }
+                return try writeMember(path: path, method: 8, crc: crc, payload: nil, usize: UInt64(size), streamFrom: r, csize: packedBytes)
+            }
+            try h.seek(toOffset: 0)
+        } else {
+            while let c = try h.read(upToCount: chunkSize), !c.isEmpty { crc = ZipCRC.update(crc, c) }
+            try h.seek(toOffset: 0)
+        }
         try writeMember(path: path, method: 0, crc: crc, payload: nil, usize: UInt64(size), streamFrom: h)
     }
 
-    private func writeMember(path: String, method: UInt16, crc: UInt32, payload: Data?, usize: UInt64, streamFrom: FileHandle? = nil) throws {
+    private func writeMember(path: String, method: UInt16, crc: UInt32, payload: Data?, usize: UInt64, streamFrom: FileHandle? = nil, csize streamedSize: UInt64? = nil) throws {
         let name = Data(path.utf8)
-        let csize = UInt64(payload?.count ?? Int(usize))
+        let csize = payload.map { UInt64($0.count) } ?? streamedSize ?? usize
         let offset = position
         let zip64 = csize >= 0xFFFF_FFFF || usize >= 0xFFFF_FFFF || offset >= 0xFFFF_FFFF
         var h = le32(0x0403_4B50) + le16(zip64 ? 45 : 20) + le16(0x800) + le16(method) + le16(0) + le16(0x21)

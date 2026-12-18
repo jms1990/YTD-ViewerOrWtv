@@ -22,6 +22,7 @@ let root = URL(fileURLWithPath: CommandLine.arguments[1])
 let samples = root.appendingPathComponent("SampleFiles")
 let michael = samples.appendingPathComponent("Michael_De_Santa_Character")
 let tmp = try StudioFiles.makeWorkDirectory("EngineTests")
+ActiveWorkRegistry.shared.remove(tmp)   // the test root is not a job: paths inside it must not all count as in use
 defer { try? FileManager.default.removeItem(at: tmp) }
 func file(_ name: String) -> URL { tmp.appendingPathComponent(name) }
 final class AtomicFlag: @unchecked Sendable { private var done = false; func setOnce() -> Bool { if done { return false }; done = true; return true } }
@@ -1051,6 +1052,7 @@ faultOpts.faultInjection = { path, url in
     try? bad.write(to: url)
 }
 let repaired = try UniversalModEngine.optimize(botfDownload, outputDirectory: tmp.appendingPathComponent("botf-repair"), options: faultOpts)
+
 check(repaired.repairAttempts == 1 && repaired.integrity?.passed == true, "broken decal detected after export, original restored, mod rebuilt and re-verified")
 check(repaired.items.contains { $0.path.hasSuffix("content/fxdecal.ytd") && $0.status == .restored } && repaired.log.contains { $0.contains("Repair: original restored") }, "the repaired file is reported as 'original restored'")
 if let out = repaired.outputURL {
@@ -1195,7 +1197,9 @@ ActiveWorkRegistry.shared.add(activeScratch)
 let sscan = StudioStorage.scan(roots)
 check(sscan.items(.importedMod).count == 1 && sscan.items(.importedMod)[0].name == "Blood Test" && sscan.bytes(.importedMod) >= 300_000, "storage scan: imported mod listed with its name and measured size")
 check(sscan.items(.export).count == 2 && sscan.items(.staged).count == 1, "storage scan: project output + finished export listed as awaiting action; staged file listed")
-check(sscan.items(.temporary).count == 2 && !sscan.items(.temporary).contains { $0.url == activeScratch }, "storage scan: scratch folders listed, a running job's folder hidden")
+
+check(sscan.items(.temporary).count == 3 && sscan.items(.temporary).first { $0.name == "ModAnalysis-ACTIVE" }?.inUse == true
+      && sscan.items(.temporary).filter { $0.inUse }.count == 1, "storage scan: scratch folders listed; a running job's folder shown as In use (protected, not hidden)")
 check(sscan.totalBytes >= 300_000 + 100_000 + 50_000 + 20_000 + 40_000 && sscan.availableBytes != nil, "storage scan: total and free space reported")
 let cleaned = StudioStorage.deleteTemporary(roots, minimumAge: 120)
 check(cleaned.count == 1 && !fmS.fileExists(atPath: oldScratch.path) && fmS.fileExists(atPath: freshScratch.path) && fmS.fileExists(atPath: activeScratch.path),
@@ -1386,8 +1390,12 @@ check(BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 256, heigh
 check(!BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 1024, height: 1024, mips: 1, rt: rtDecoded).topLevelSkipped, "a texture without mipmaps keeps its only level")
 check(rtDecoded.engineVideoMemoryMB == 640 && BlackPortRuntime(limitMB: 4096, gpuReadsBC: false).engineVideoMemoryMB == 1148
       && BlackPortRuntime(limitMB: 4096, gpuReadsBC: true).engineVideoMemoryMB == 2296, "engine video memory as the port computes it (limit − 1800 MB, halved when BC is decoded, min 640)")
-check(BlackPortPreset.balanced.budgetBytes(rtDecoded, customMB: 0) == 60 << 20 && BlackPortPreset.aggressive.budgetBytes(rtDecoded, customMB: 0) == Int(Double(400 << 20) * 0.08)
-      && BlackPortPreset.custom.budgetBytes(rtDecoded, customMB: 77) == 77 << 20, "preset budgets: share of the texture headroom above the game's 1800 MB; custom in MB")
+// The texture ceiling is the port's pg_video_memory (halved when BC is decoded, min 640 MB) — see ad2b921.
+check(rtDecoded.textureHeadroomMB == rtDecoded.engineVideoMemoryMB
+      && BlackPortRuntime(limitMB: 6000, gpuReadsBC: false).textureHeadroomMB * 2 == BlackPortRuntime(limitMB: 6000, gpuReadsBC: true).textureHeadroomMB,
+      "texture ceiling follows the port's video memory: halved when BC is decoded")
+check(BlackPortPreset.balanced.budgetBytes(rtDecoded, customMB: 0) == Int(Double(640 << 20) * 0.15) && BlackPortPreset.aggressive.budgetBytes(rtDecoded, customMB: 0) == Int(Double(640 << 20) * 0.08)
+      && BlackPortPreset.custom.budgetBytes(rtDecoded, customMB: 77) == 77 << 20, "preset budgets: share of the port's texture ceiling; custom in MB")
 
 print("== Black Port runtime: estimates of real resources (nested RPF included)")
 let nestedProfile = try ModIntegrity.profile(outerURL, options: UniversalModEngine.Options())
@@ -1709,7 +1717,8 @@ var prot = BlackPortProtection(); prot.safetyMarginPercent = 20
 let marg = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-margin"), runtime: rtDecoded, preset: .balanced, base: bpBase, protection: prot)
 check(marg.planningTarget == Int(Double(marg.budget) * 0.8) && marg.withinSafetyMargin && (marg.after?.peak ?? .max) <= marg.planningTarget,
       "20 % safety margin: planned to \(GraphicsBudget.mb(marg.planningTarget)), estimated peak \(GraphicsBudget.mb(marg.after?.peak ?? 0))")
-check(marg.validation?.passed == true && (marg.validation?.texturesChecked ?? 0) >= 9, "export re-read: \(marg.validation?.texturesChecked ?? 0) textures keep format, mips, alpha and size (\(marg.validation?.issues ?? []))")
+let bpTextureTotal = bpProfile.files.values.reduce(0) { $0 + ($1.textures?.count ?? 0) }   // 6 decals + 1 wound + 1 in the particle dictionary
+check(marg.validation?.passed == true && bpTextureTotal == 8 && marg.validation?.texturesChecked == bpTextureTotal, "export re-read: \(marg.validation?.texturesChecked ?? 0) textures keep format, mips, alpha and size (\(marg.validation?.issues ?? []))")
 var strict = BlackPortProtection(); strict.bloodDecals = 1024; strict.bloodTextures = 0
 let strictRes = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-strict"), runtime: rtDecoded, preset: .aggressive, base: bpBase, protection: strict)
 let strictProfile = try ModIntegrity.profile(strictRes.outputURL!, options: UniversalModEngine.Options())
@@ -1727,7 +1736,8 @@ check(noRed.noRuntimeReduction.first?.contains("smaller") == true && noRed.noRun
       "a smaller file whose GPU memory didn't drop is reported as NOT reducing the runtime allocation")
 
 print("== Blood Effect Dependency Inspector")
-let insp = BloodEffectInspector.inspect(original: bpProfile, estimate: bpEst, install: bpPlan, portReport: bpPortRep)
+// With the game file index, so a brand-new file inside peddamage.rpf is known to be left out by the port.
+let insp = BloodEffectInspector.inspect(original: bpProfile, estimate: bpEst, install: bpPlanIdx, portReport: bpPortRep)
 func cat(_ c: BloodEffectCategory, in e: [BloodInspectorEntry]) -> BloodInspectorEntry { e.first { $0.category == c }! }
 check(BloodEffectCategory.allCases.count == 8 && !cat(.bodyWounds, in: insp).found.isEmpty && !cat(.groundDecals, in: insp).found.isEmpty
       && !cat(.bloodSplatter, in: insp).found.isEmpty && !cat(.bloodPools, in: insp).found.isEmpty && !cat(.surfaceImpacts, in: insp).found.isEmpty
@@ -1758,5 +1768,232 @@ check(cat(.groundDecals, in: balInsp).blockers.isEmpty && cat(.groundDecals, in:
       "Balanced export: ground decals changed (reduced) but structurally valid, no reference broken, nothing removed")
 check(BloodEffectInspector.markdown(insp).contains("Not tested in Black Port"), "inspector report says what was not tested")
 
+// MARK: Audio optimisation: GTA ADPCM, resampling, AWC rebuild, weapon audio, RPF/OIV
+print("== Audio optimisation: ADPCM codec and resampler")
+func tone(_ hz: Double, rate: Int, seconds: Double, amp: Double = 12_000, decay: Double = 0, noise: Double = 0, seed: UInt64 = 1) -> [Int16] {
+    var x = seed
+    return (0..<Int(Double(rate) * seconds)).map { i in
+        x = x &* 6364136223846793005 &+ 1442695040888963407
+        let n = (Double(Int64(bitPattern: x) >> 40) / Double(1 << 23)) * noise
+        let env = decay > 0 ? exp(-Double(i) / (Double(rate) * decay)) : 1
+        return Int16(max(-32768, min(32767, (amp * sin(2 * Double.pi * hz * Double(i) / Double(rate)) + n) * env)))
+    }
+}
+func crossings(_ x: [Int16]) -> Int { zip(x, x.dropFirst()).filter { ($0 < 0) != ($1 < 0) }.count }
+check(GTAADPCM.encodedBytes(samples: 4088) == 2048 && GTAADPCM.encodedBytes(samples: 4089) == 2048 + 5 && GTAADPCM.encodedBytes(samples: 0) == 0,
+      "ADPCM size: 4088 samples per 2048-byte block, partial final block")
+let sine48 = tone(1_000, rate: 48_000, seconds: 0.5)
+let adp = GTAADPCM.encode(sine48)
+let adpBack = try GTAADPCM.decode(adp, samples: sine48.count)
+check(adp.count == GTAADPCM.encodedBytes(samples: sine48.count) && adpBack.count == sine48.count && AudioOptimizer.snr(sine48, adpBack) > 25,
+      "GTA ADPCM round trip: 4:1, \(String(format: "%.1f", AudioOptimizer.snr(sine48, adpBack))) dB SNR on a 1 kHz tone")
+let odd = tone(440, rate: 32_000, seconds: 0.25) + [1_234]   // 8001 samples: crosses a block boundary, odd count
+let oddBack = try GTAADPCM.decode(GTAADPCM.encode(odd), samples: odd.count)
+check(odd.count % 2 == 1 && odd.count > 4088 && oddBack.count == odd.count && AudioOptimizer.snr(odd, oddBack) > 25, "ADPCM: odd sample count across a block boundary decodes to the same length")
+expectThrows("ADPCM data shorter than its sample count is refused") { _ = try GTAADPCM.decode(adp.prefix(100), samples: sine48.count) }
+let down = PCMResampler.resample(sine48, from: 48_000, to: 24_000)
+check(down.count == 12_000 && abs(crossings(down) - crossings(sine48)) <= 2, "resampler: 48 → 24 kHz keeps duration (\(down.count) samples) and pitch (zero crossings \(crossings(down)) vs \(crossings(sine48)))")
+let high = tone(20_000, rate: 48_000, seconds: 0.2)
+let alias = PCMResampler.resample(high, from: 48_000, to: 24_000)
+let rms = { (x: [Int16]) -> Double in sqrt(x.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(max(1, x.count))) }
+check(rms(alias) < rms(high) * 0.05, "resampler: a 20 kHz tone is filtered out at 24 kHz instead of aliasing (\(Int(rms(alias))) vs \(Int(rms(high))) RMS)")
+
+print("== Audio optimisation: synthetic weapon audio bank (AWC)")
+// Built byte by byte (independently of AWCContainer.write): each stream = format (+ peak/markers/granular) + data.
+struct TStream { var id: UInt32; var rate: Int; var samples: [Int16]; var codec: UInt8 = 0; var loop: Int32 = -1; var markers: [UInt32] = []; var granular = false; var peak = false }
+func makeAWC(_ ss: [TStream], flags: UInt16 = 0xFF00, chunkIndices: Bool = false) -> Data {
+    var chunks: [[(UInt8, Data)]] = []
+    for s in ss {
+        var f = Data(count: s.peak ? 24 : 20)
+        f.writeUInt32LE(UInt32(s.samples.count), at: 0); f.writeUInt32LE(UInt32(bitPattern: s.loop), at: 4); f.writeUInt16LE(UInt16(s.rate), at: 8)
+        f[19] = s.codec; if s.peak { f.writeUInt32LE(0xABCD_0000, at: 20) }
+        var c: [(UInt8, Data)] = [(0xFA, f)]
+        if s.peak { c.append((0x36, Data(count: 2 * max(0, (s.samples.count - 4096) / 4096)))) }
+        if !s.markers.isEmpty { var m = Data(); for (i, o) in s.markers.enumerated() { var e = Data(count: 16); e.writeUInt32LE(0x1000 + UInt32(i), at: 0); e.writeUInt32LE(7, at: 4); e.writeUInt32LE(o, at: 8); m.append(e) }; c.append((0xBD, m)) }
+        if s.granular { c.append((0x5A, Data(repeating: 0x11, count: 24))) }
+        c.append((0x55, s.codec == 4 ? GTAADPCM.encode(s.samples) : AudioOptimizer.pcm16Data(s.samples)))
+        chunks.append(c)
+    }
+    let n = chunks.reduce(0) { $0 + $1.count }
+    let head = 16 + (chunkIndices ? 2 * ss.count : 0) + 4 * ss.count + 8 * n
+    var body = Data(), offsets: [[Int]] = []
+    for c in chunks { offsets.append(c.map { ch in let o = head + body.count; body.append(ch.1); return o }) }
+    var d = Data(count: 16)
+    d.writeUInt32LE(0x5441_4441, at: 0); d.writeUInt16LE(1, at: 4); d.writeUInt16LE(flags | (chunkIndices ? 1 : 0), at: 6); d.writeUInt32LE(UInt32(ss.count), at: 8); d.writeUInt32LE(UInt32(head), at: 12)
+    if chunkIndices { var k = 0; for c in chunks { var e = Data(count: 2); e.writeUInt16LE(UInt16(k), at: 0); d.append(e); k += c.count } }
+    for (i, s) in ss.enumerated() { var e = Data(count: 4); e.writeUInt32LE(s.id | UInt32(chunks[i].count) << 29, at: 0); d.append(e) }
+    for (i, c) in chunks.enumerated() { for (j, ch) in c.enumerated() { d.append(chunk(ch.0, ch.1.count, offsets[i][j])) } }
+    d.append(body)
+    return d
+}
+let gunshot = TStream(id: 0x0A11_0001, rate: 48_000, samples: tone(180, rate: 48_000, seconds: 0.35, amp: 20_000, decay: 0.06, noise: 9_000), peak: true)
+let reload = TStream(id: 0x0A11_0002, rate: 44_100, samples: tone(900, rate: 44_100, seconds: 0.8, amp: 6_000, noise: 1_500, seed: 7), markers: [0, 22_050, 30_000])
+let autoLoop = TStream(id: 0x0A11_0003, rate: 44_100, samples: tone(140, rate: 44_100, seconds: 1.2, amp: 15_000, noise: 7_000, seed: 3), loop: 0)
+let suppressed = TStream(id: 0x0A11_0004, rate: 48_000, samples: tone(300, rate: 48_000, seconds: 0.3, amp: 8_000, decay: 0.05, noise: 2_000, seed: 9), granular: true)
+let shell = TStream(id: 0x0A11_0005, rate: 32_000, samples: tone(2_500, rate: 32_000, seconds: 0.25, amp: 5_000, decay: 0.08, seed: 11), codec: 4)
+let bank = makeAWC([gunshot, reload, autoLoop, suppressed, shell], chunkIndices: true)
+let bankParsed = try AWCContainer.parse(bank)
+check(bankParsed.streams.count == 5 && bankParsed.hasChunkIndices && AudioEngine.awc(bank).streams.count == 5, "synthetic weapon bank: 5 streams (gunshot, reload, automatic-fire loop, suppressed, shell ADPCM) read by both readers")
+let reWritten = try AWCContainer.parse(bankParsed.write())
+check(reWritten.streams.map(\.id) == bankParsed.streams.map(\.id) && reWritten.streams.flatMap { $0.chunks.map(\.data) } == bankParsed.streams.flatMap { $0.chunks.map(\.data) },
+      "AWC writer: an unchanged container re-reads with identical streams and chunk contents")
+check(AudioOptimizer.optimizeAWC(bank, name: "w.awc", settings: AudioSettings.preset(.original)).data == nil, "Original Quality: audio untouched")
+let bal = AudioOptimizer.optimizeAWC(bank, name: "weapons.awc", settings: AudioSettings.preset(.balanced))
+let balOut = try AWCContainer.parse(bal.data ?? Data())
+func fmtOf(_ c: AWCContainer, _ id: UInt32) -> AWCFormat? { c.streams.first { $0.id == id }?.chunks.first { $0.type == 0xFA }.flatMap { AWCFormat($0.data) } }
+func chunkOf(_ c: AWCContainer, _ id: UInt32, _ t: UInt8) -> Data? { c.streams.first { $0.id == id }?.chunks.first { $0.type == t }?.data }
+let gF = fmtOf(balOut, gunshot.id)!, rF = fmtOf(balOut, reload.id)!, sF = fmtOf(balOut, suppressed.id)!, eF = fmtOf(balOut, shell.id)!
+// The automatic-fire loop (105 840 of the bank's bytes) is kept byte-for-byte, so the bank shrinks by about 44 %, not 4:1.
+check(bal.data != nil && bal.bytesAfter < bank.count * 6 / 10 && balOut.streams.map(\.id) == bankParsed.streams.map(\.id) && balOut.hasChunkIndices,
+      "Balanced: weapon bank \(bank.count) → \(bal.bytesAfter) bytes, every stream id kept in order")
+check(gF.codec == 4 && gF.sampleRate == 32_000 && abs(gF.durationSeconds - 0.35) < 1.0 / 32_000 + 1e-9 && (gF.peak ?? 0) >> 16 == 0xABCD,
+      "gunshot: PCM 48 kHz → GTA ADPCM 32 kHz, duration kept (\(String(format: "%.4f", gF.durationSeconds)) s), peak's upper field kept")
+let gunDecoded = try GTAADPCM.decode(chunkOf(balOut, gunshot.id, 0x55)!, samples: Int(gF.samples))
+check(gunDecoded.count == Int(gF.samples) && chunkOf(balOut, gunshot.id, 0x36)!.count == 2 * max(0, (Int(gF.samples) - 4096) / 4096), "gunshot: output decodes to its sample count; peak table recomputed for the new length")
+let mk = chunkOf(balOut, reload.id, 0xBD)!
+check(rF.sampleRate == 32_000 && rF.codec == 4 && mk.count == 48 && mk.le32Test(8 + 16) == UInt32((22_050.0 * 32_000 / 44_100).rounded()) && mk.le32Test(8) == 0,
+      "reload: 44.1 → 32 kHz, marker sample offsets scaled with it (22050 → \(mk.le32Test(24)))")
+check(balOut.streams.first { $0.id == autoLoop.id }!.chunks.map(\.data) == bankParsed.streams.first { $0.id == autoLoop.id }!.chunks.map(\.data),
+      "automatic-fire loop (loop point set): stream kept byte-for-byte")
+check(sF.sampleRate == 48_000 && sF.codec == 4 && chunkOf(balOut, suppressed.id, 0x5A) == Data(repeating: 0x11, count: 24),
+      "suppressed shot with granular timing data: rate kept at 48 kHz, codec converted, granular chunk unchanged")
+check(eF.codec == 4 && eF.sampleRate == 32_000 && chunkOf(balOut, shell.id, 0x55) == chunkOf(bankParsed, shell.id, 0x55), "shell casing already ADPCM at 32 kHz: unchanged")
+check(bal.verification.count >= 3 && bal.verification.contains { $0.contains("dB SNR") }, "every changed stream re-opened and decoded after the rebuild (\(bal.verification.count) checks)")
+// An AWC stores the rate in 16 bits, so 64 kHz is the highest rate a real AWC can carry (96 kHz is tested with WAV below).
+let ultra96 = makeAWC([TStream(id: 7, rate: 64_000, samples: tone(1_000, rate: 64_000, seconds: 0.2))])
+let ul = AudioOptimizer.optimizeAWC(ultra96, name: "hi.awc", settings: AudioSettings.preset(.ultra))
+check(ul.data.flatMap { try? AWCContainer.parse($0) }.flatMap { fmtOf($0, 7) }.map { $0.codec == 0 && $0.sampleRate == 48_000 } == true, "Ultra: 64 kHz PCM → 48 kHz PCM, no codec change")
+var cust = AudioSettings(); cust.quality = .custom; cust.convertPCMToADPCM = true; cust.maxOutputBytes = 6_000
+let smallAWC = AudioOptimizer.optimizeAWC(makeAWC([gunshot]), name: "g.awc", settings: cust)
+check((smallAWC.data?.count ?? .max) <= 6_000 || smallAWC.notes.contains { $0.contains("quality floor") }, "Custom size target: sample rate lowered step by step until it fits, or the quality floor is reported")
+var enc = bank; enc[0] ^= 0x33
+check(AudioOptimizer.optimizeAWC(enc, name: "e.awc", settings: AudioSettings.preset(.balanced)).data == nil
+      && AudioOptimizer.optimizeAWC(enc, name: "e.awc", settings: AudioSettings.preset(.balanced)).notes.contains { $0.contains("encrypted") }, "encrypted AWC: reported, preserved")
+let multi = makeAWC([gunshot], flags: 0xFF04)
+check(AudioOptimizer.optimizeAWC(multi, name: "m.awc", settings: AudioSettings.preset(.balanced)).notes.contains { $0.contains("multichannel") }, "multichannel streamed AWC: reported, preserved")
+var be = bank; be.writeUInt32LE(0x4144_4154, at: 0)
+check(AudioOptimizer.optimizeAWC(be, name: "c.awc", settings: AudioSettings.preset(.balanced)).notes.contains { $0.contains("big-endian") }, "console AWC: reported, preserved")
+// A large bank: 40 automatic-fire style streams of 2 s at 48 kHz.
+let bigBank = makeAWC((0..<40).map { TStream(id: 0x0B00_0000 + UInt32($0), rate: 48_000, samples: tone(150 + Double($0) * 10, rate: 48_000, seconds: 2, amp: 14_000, noise: 5_000, seed: UInt64($0) + 20)) })
+let bigStart = Date()
+let bigRes = AudioOptimizer.optimizeAWC(bigBank, name: "big.awc", settings: AudioSettings.preset(.high))
+check(bigRes.data != nil && Double(bigRes.bytesAfter) < Double(bigBank.count) * 0.27 && bigRes.verification.count == 40,
+      "large weapon bank: \(GraphicsBudget.mb(bigBank.count)) → \(GraphicsBudget.mb(bigRes.bytesAfter)) (High: ADPCM, 48 kHz kept), 40 streams decoded and checked in \(String(format: "%.1f", Date().timeIntervalSince(bigStart))) s")
+
+print("== Audio optimisation: WAV, weapon audio inspector, RPF and OIV")
+func wav24(rate: Int, seconds: Double, channels: Int) -> Data {
+    let n = Int(Double(rate) * seconds)
+    var d = Data("RIFF".utf8); d.append(Data(count: 4)); d.append(Data("WAVEfmt ".utf8))
+    var h = Data(count: 20); h.writeUInt32LE(16, at: 0); h.writeUInt16LE(1, at: 4); h.writeUInt16LE(UInt16(channels), at: 6); h.writeUInt32LE(UInt32(rate), at: 8)
+    h.writeUInt32LE(UInt32(rate * 3 * channels), at: 12); h.writeUInt16LE(UInt16(3 * channels), at: 16); h.writeUInt16LE(24, at: 18); d.append(h)
+    d.append(Data("data".utf8)); var l = Data(count: 4); l.writeUInt32LE(UInt32(n * 3 * channels), at: 0); d.append(l)
+    let t = tone(700, rate: rate, seconds: seconds)
+    for i in 0..<n { for _ in 0..<channels { let v = Int32(t[i]) << 8; d.append(UInt8(v & 0xFF)); d.append(UInt8((v >> 8) & 0xFF)); d.append(UInt8((v >> 16) & 0xFF)) } }
+    return d
+}
+let w24 = wav24(rate: 96_000, seconds: 0.25, channels: 2)
+let wr24 = AudioOptimizer.optimizeWAV(w24, name: "shot.wav", settings: AudioSettings.preset(.high))
+let wBack = AudioEngine.wav(wr24.data ?? Data())
+check(wr24.data != nil && wBack.channels == 2 && wBack.sampleRate == 48_000 && abs((wBack.durationSeconds ?? 0) - 0.25) < 0.0001 && wr24.bytesAfter < w24.count / 2,
+      "WAV 24-bit 96 kHz stereo → 16-bit 48 kHz stereo: channels and duration kept, re-read")
+check(AudioOptimizer.optimizeWAV(wav(rate: 32_000, seconds: 0.2), name: "ok.wav", settings: AudioSettings.preset(.balanced)).data == nil, "WAV already within the settings: untouched")
+let audDir = file("weapon-audio-mod"); try fmS.createDirectory(at: audDir.appendingPathComponent("x64/audio/sfx"), withIntermediateDirectories: true)
+let dupBank = makeAWC([gunshot, TStream(id: gunshot.id, rate: 48_000, samples: tone(200, rate: 48_000, seconds: 0.1))])
+var truncated = makeAWC([shell]); truncated.removeLast(200)
+try bank.write(to: audDir.appendingPathComponent("x64/audio/sfx/weapons_player_pistol.awc"))
+try dupBank.write(to: audDir.appendingPathComponent("x64/audio/sfx/weapons_dup.awc"))
+try truncated.write(to: audDir.appendingPathComponent("x64/audio/sfx/weapons_trunc.awc"))
+try enc.write(to: audDir.appendingPathComponent("x64/audio/sfx/vanilla_encrypted.awc"))
+var skippedAudio: [String] = []
+let collected = WeaponAudioInspector.collect(audDir, work: file("aud-work"), skipped: &skippedAudio)
+let war = WeaponAudioInspector.inspect(collected)
+check(war.files.count == 4 && war.files.filter(\.weapon).count == 3 && war.decodedBytes > 0, "weapon audio inspector: 4 containers found, 3 weapon-related, decoded PCM estimated")
+check(war.findings.contains { $0.severity == .problem && $0.message.contains("appears twice") }, "inspector: duplicate stream id (invalid resource ID) is a problem")
+check(war.findings.contains { $0.severity == .problem && $0.message.contains("truncated") }, "inspector: truncated ADPCM data is a problem")
+check(war.findings.contains { $0.path.contains("vanilla_encrypted") && $0.message.contains("encrypted") }, "inspector: encrypted container identified, not guessed")
+check(war.findings.contains { $0.message.contains("more than one container") }, "inspector: the same stream id in two containers is reported")
+check(WeaponAudioInspector.markdown(war).contains("Nothing here was tested in game"), "inspector report states what was not tested")
+// Gun-sound mod as it ships: an RPF of AWCs inside an OIV, with a REL sound-definition file.
+let sfxRPF = file("WEAPONS_PLAYER.rpf")
+let awcFile = file("weapons_player_pistol.awc"); try bank.write(to: awcFile)
+let relFile = file("weapons_game.dat151.rel"); try Data((0..<300).map { UInt8($0 % 251) }).write(to: relFile)
+try RPF7ArchiveWriter.write(files: [RPF7WriteFile(path: "weapons_player_pistol.awc", sourceURL: awcFile), RPF7WriteFile(path: "weapons_ar.awc", sourceURL: awcFile)], to: sfxRPF)
+let gunAssembly = """
+<?xml version="1.0" encoding="utf-8"?>
+<package version="2.2" id="{00000000-0000-0000-0000-000000000001}" target="Five">
+  <metadata><name>Synthetic Gun Sounds</name><version><major>1</major><minor>0</minor></version><author><displayName>test</displayName></author></metadata>
+  <content>
+    <add source="WEAPONS_PLAYER.rpf">x64\\audio\\sfx\\WEAPONS_PLAYER.rpf</add>
+    <add source="weapons_game.dat151.rel">update\\x64\\dlcpacks\\patchday1ng\\dlc.rpf\\x64\\audio\\weapons_game.dat151.rel</add>
+  </content>
+</package>
+"""
+let gunOIV = file("Synthetic Gun Sounds.oiv")
+do { let w = try ZipArchiveWriter(creating: gunOIV); try w.add(path: "assembly.xml", data: Data(gunAssembly.utf8)); try w.add(path: "content/WEAPONS_PLAYER.rpf", file: sfxRPF, compress: true); try w.add(path: "content/weapons_game.dat151.rel", file: relFile, compress: true); _ = try w.finish() }
+let gunSHA = try StudioHash.sha256Hex(of: gunOIV)
+var gunOpts = UniversalModEngine.Options(); gunOpts.audio = AudioSettings.preset(.balanced); gunOpts.verifyExport = false
+let gunRes = try UniversalModEngine.optimize(gunOIV, outputDirectory: file("gun-out"), options: gunOpts)
+check(try StudioHash.sha256Hex(of: gunOIV) == gunSHA, "gun-sound OIV: the original is never modified")
+if let gout = gunRes.outputURL {
+    let gz = try ZipArchiveReader(url: gout)
+    check(try gz.data(gz.entry("assembly.xml")!) == Data(gunAssembly.utf8) && (try gz.data(gz.entry("content/weapons_game.dat151.rel")!)) == (try Data(contentsOf: relFile)),
+          "gun-sound OIV: assembly.xml and the REL sound definitions byte-identical")
+    let rpfOut = file("gun-rebuilt.rpf"); try gz.data(gz.entry("content/WEAPONS_PLAYER.rpf")!).write(to: rpfOut)
+    check(RPF7ArchiveValidator.validate(rpfOut, allowSwappedMagic: true).isEmpty, "gun-sound OIV: rebuilt WEAPONS_PLAYER.rpf passes archive validation")
+    let ged = try RPF7ArchiveEditor(url: rpfOut, workDirectory: file("gun-ed"), allowSwappedMagic: true)
+    let members = ged.walk().filter { $0.name.hasSuffix(".awc") }
+    var allADPCM = members.count == 2
+    for m in members { let u = file("gm-" + m.name); try ged.extract(m, to: u); let c = try AWCContainer.parse(try Data(contentsOf: u)); allADPCM = allADPCM && fmtOf(c, gunshot.id)?.codec == 4 && c.streams.count == 5 }
+    ged.cleanup()
+    check(allADPCM && gunRes.outputBytes < gunRes.inputBytes, "gun-sound OIV: both AWCs inside the RPF rebuilt (ADPCM, 5 streams each), export smaller (\(gunRes.inputBytes) → \(gunRes.outputBytes) bytes)")
+    check(gunRes.log.contains { $0.contains("AWC audio container(s) rebuilt") }, "gun-sound OIV: the processing log names the rebuilt audio")
+} else { check(false, "gun-sound OIV produced an output: \(gunRes.log)") }
+var noAudio = UniversalModEngine.Options(); noAudio.verifyExport = false
+let untouched = try UniversalModEngine.optimize(gunOIV, outputDirectory: file("gun-out2"), options: noAudio)
+check(untouched.outputURL == nil, "default settings (audio Original Quality): the gun-sound OIV is not rewritten")
+let cancelAudio = CancelFlag(); cancelAudio.set()
+expectThrows("cancelling an audio optimisation stops it") { _ = try UniversalModEngine.optimize(gunOIV, outputDirectory: file("gun-out3"), options: gunOpts, cancel: cancelAudio) }
+
+print("== OIV installation preview, processing manifest, capability registry")
+let gunPreview = try OIVInstallPreview.make(gunOIV)
+check(gunPreview.name == "Synthetic Gun Sounds" && gunPreview.version.hasPrefix("1") && gunPreview.author == "test" && gunPreview.fileCount == 2 && gunPreview.additions.count == 2,
+      "OIV preview: name, version, author, 2 content files, 2 additions read from assembly.xml without extracting")
+check(!gunPreview.gameIndexUsed && gunPreview.markdown.contains("unknown without the game's file index") && gunPreview.estimatedPeakMemory > 0 && gunPreview.estimatedStorageBytes >= gunPreview.contentBytes,
+      "OIV preview: replace-vs-add stated as unknown without the game index; storage and processing memory estimated")
+let gunIndex = PortGameIndex.parse("# game file index v1\nx64/audio/sfx/weapons_player.rpf\n")
+check(try OIVInstallPreview.make(gunOIV, index: gunIndex).gameIndexUsed, "OIV preview with the port's game file index")
+let badAsm = gunAssembly.replacingOccurrences(of: "<add source=\"weapons_game.dat151.rel\">", with: "<add source=\"missing.rel\">")
+let badOIV = file("bad-gun.oiv")
+do { let w = try ZipArchiveWriter(creating: badOIV); try w.add(path: "assembly.xml", data: Data(badAsm.utf8)); try w.add(path: "content/WEAPONS_PLAYER.rpf", file: sfxRPF, compress: true); _ = try w.finish() }
+let badPreview = try OIVInstallPreview.make(badOIV)
+check(badPreview.missingSources.contains("missing.rel") && !badPreview.canInstallCompletely, "OIV preview: a missing content file is listed and the install is marked incomplete")
+let manifest = ProcessingManifest.markdown(gunRes, title: "gun")
+check(gunRes.items.allSatisfy { manifest.contains($0.path) } && manifest.contains("never set by YTD Studio"), "processing manifest lists every file the engine saw (\(gunRes.items.count)) and never claims Black Port testing")
+check(FormatSupport.table.allSatisfy { !$0.confirmedInBlackPort } && FormatSupport.table.first { $0.ext == "awc" }?.capabilities.contains(.rebuild) == true
+      && FormatSupport.table.first { $0.ext == "rel" }?.capabilities.contains(.modify) == false && FormatSupport.table.first { $0.ext == "ybn" }?.capabilities.contains(.modify) == false,
+      "capability registry: AWC rebuildable, REL and collision never modified, nothing marked confirmed in Black Port")
+
+print("== Port log: PC-only step, unencrypted audio archive, missing sound definitions; streamed DEFLATE")
+let pcLog = PortLogParser.parse("""
+Mods: x64/textures/fxdecal.ytd needs 300 MB of graphics memory. A smaller version can be made on a computer from the download's lower-resolution files (make_mod_rpf.py import-oiv --use)
+Mods: x64/audio/sfx/WEAPONS_PLAYER.rpf: Unencrypted archives no longer supported
+Failed to find addoncar_game.dat151
+""")
+check(pcLog.findings.contains { $0.kind == .pcOnlyStep } && PortLogParser.advice(pcLog.findings.first { $0.kind == .pcOnlyStep }!).contains("not needed"),
+      "port log: the make_mod_rpf.py suggestion is recognised and answered with the on-device step, not repeated to the user")
+check(pcLog.findings.contains { $0.kind == .unencryptedArchive && $0.file == "WEAPONS_PLAYER.rpf" } && pcLog.findings.contains { $0.kind == .soundDefinitionMissing },
+      "port log: an audio archive saved without encryption and a missing dat151 sound definition are told apart (neither is a bitrate problem)")
+let bigCompressible = file("compressible-8mb.bin")
+do { fmS.createFile(atPath: bigCompressible.path, contents: nil); let h = try FileHandle(forWritingTo: bigCompressible); for i in 0..<8 { try h.write(contentsOf: Data(repeating: UInt8(i), count: 1 << 20)) }; try h.close() }
+let szURL = file("streamed-deflate.zip")
+do { let w = try ZipArchiveWriter(creating: szURL); try w.add(path: "big.bin", file: bigCompressible, compress: true); _ = try w.finish() }
+let szr = try ZipArchiveReader(url: szURL)
+let szU = file("streamed-back.bin"); try szr.extract(szr.entry("big.bin")!, to: szU)
+let szSame = try StudioHash.sha256Hex(of: szU) == StudioHash.sha256Hex(of: bigCompressible)
+check(szr.entry("big.bin")!.method == 8 && StudioFiles.size(szURL) < 1 << 20 && szSame,
+      "ZIP: an 8 MB member is DEFLATE-compressed in bounded chunks (\(StudioFiles.size(szURL)) bytes) and extracts byte-identical (large members are no longer stored uncompressed)")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)
+
+extension Data { func le32Test(_ o: Int) -> UInt32 { UInt32(self[startIndex + o]) | UInt32(self[startIndex + o + 1]) << 8 | UInt32(self[startIndex + o + 2]) << 16 | UInt32(self[startIndex + o + 3]) << 24 } }

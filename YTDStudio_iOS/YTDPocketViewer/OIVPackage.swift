@@ -156,7 +156,7 @@ enum OIVInstaller {
         var result = Result()
         let fm = FileManager.default
         let work = try StudioFiles.makeWorkDirectory("OIVInstall")
-        defer { try? fm.removeItem(at: work) }
+        defer { StudioFiles.finishWorkDirectory(work) }
         let backupDir = gameRoot.appendingPathComponent(".ytdstudio-backup-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
 
         func local(_ p: String) throws -> URL {

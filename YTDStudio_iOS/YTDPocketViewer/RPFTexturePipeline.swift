@@ -82,6 +82,9 @@ struct PipelineReport {
     var outputURL: URL?
     var inputBytes: Int64 = 0, outputBytes: Int64 = 0
     var outputMagic: RPF7ArchiveEditor.MagicVariant = .standard
+    /// AWC members rebuilt by `AudioOptimizer` (path, bytes before, bytes after) and its notes.
+    var audioChanged: [(path: String, before: Int, after: Int)] = []
+    var audioNotes: [String] = []
     var reducedTextures: Int { results.reduce(0) { $0 + $1.entries.filter(\.reduced).count } }
     var textureBytesSaved: Int { results.reduce(0) { r, y in r + y.entries.filter(\.reduced).reduce(0) { $0 + $1.oldBytes - $1.newBytes } } }
     /// Declared graphics memory of every parsed dictionary, and how much the rebuilt ones no longer declare.
@@ -98,6 +101,8 @@ enum RPFTexturePipeline {
         var policy = TextureReductionPolicy(maxEdge: 1024)
         /// ytd path -> texture indices to touch. nil = every eligible texture.
         var selection: [String: Set<Int>]? = nil
+        /// Audio settings for AWC members (default: Original Quality = untouched).
+        var audio = AudioSettings()
         /// Also reduce textures embedded in drawables, fragments and particle resources.
         var includeEmbedded = true
         /// Per-dictionary policy (graphics-memory budget, category limits); nil = `policy` for every dictionary.
@@ -180,6 +185,8 @@ enum RPFTexturePipeline {
                 }
             } else if lower.hasSuffix(".ytd"), node.kind == .resource {
                 if try handleYTD(node, path: full, editor: editor, ctx: ctx, apply: apply) { changed = true }
+            } else if lower.hasSuffix(".awc"), node.kind == .binary, ctx.options.audio.enabled {
+                if try handleAWC(node, path: full, editor: editor, ctx: ctx, apply: apply) { changed = true }
             } else if ctx.options.includeEmbedded, node.kind == .resource,
                       embeddedExtensions.contains(where: { lower.hasSuffix($0) }) {
                 if try handleYTD(node, path: full, editor: editor, ctx: ctx, apply: apply, embedded: true) { changed = true }
@@ -244,6 +251,24 @@ enum RPFTexturePipeline {
                                                         declaredBefore: result.declaredGraphicsBefore, declaredAfter: result.declaredGraphicsAfter))
             return true
         }
+    }
+
+    /// Rebuilds one AWC member (unencrypted PC containers only); the member keeps its path and compression.
+    private static func handleAWC(_ node: RPF7ArchiveEditor.Node, path: String, editor: RPF7ArchiveEditor, ctx: Context, apply: Bool) throws -> Bool {
+        let file = ctx.tmp(node.name)
+        try editor.extract(node, to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        _ = try MemoryGovernor.shared.waitUntilAdmitted(AudioOptimizer.memoryEstimate(bytes: Int(StudioFiles.size(file)), label: path), cancel: ctx.cancel)
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let r = AudioOptimizer.optimize(data, name: path, settings: ctx.options.audio)
+        ctx.report.audioNotes += r.notes
+        guard apply, let out = r.data else { return false }
+        let newFile = ctx.tmp("audio-" + node.name)
+        try out.write(to: newFile, options: .atomic)
+        try editor.replace(node.path, with: newFile)
+        ctx.report.audioChanged.append((path, data.count, out.count))
+        ctx.report.audioNotes += r.verification.map { "\(path): \($0)" }
+        return true
     }
 
     static func sha256(_ url: URL) throws -> String { try StudioHash.sha256Hex(of: url) }

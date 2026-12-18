@@ -41,8 +41,11 @@ struct BlackPortRuntime: Codable, Equatable {
         let textures = limitMB > Self.gameReserveMB + 640 ? limitMB - Self.gameReserveMB : 640
         return max(640, gpuReadsBC ? textures : textures / 2)
     }
-    /// Memory above the rest of the game: the room every texture, including a mod's, shares.
-    var textureHeadroomMB: Int { max(0, limitMB - Self.gameReserveMB) }
+    /// Effective texture allocation ceiling after the port's BC-decode adjustment.
+    /// When BC is decoded to ASTC/RGBA, EngineHost halves the video-memory allowance; using the
+    /// unhalved process headroom here would make Balanced/Aggressive budgets up to 2× too generous.
+    /// This is the port's modeled texture ceiling, not free memory remaining after base-game textures.
+    var textureHeadroomMB: Int { engineVideoMemoryMB }
     var bcDecoded: Bool { !gpuReadsBC }
 
     /// From this device. The limit is an estimate: YTD Studio sees its own limit, not the game's (both run under
@@ -51,10 +54,11 @@ struct BlackPortRuntime: Codable, Equatable {
         let ram = Int(d.physicalMemory >> 20)
         // iOS gives one app roughly half to two thirds of RAM; with the increased-memory entitlement about 60–70 %.
         // Without a measurement, 60 % of RAM is used (stated as an estimate in the UI).
-        var limit = ram * 60 / 100
-        if let a = d.availableProcessMemory { limit = max(limit, Int(a >> 20)) }
+        // YTD Studio's own process headroom is deliberately NOT used here: it is not a
+        // measurement of Black Port's separate runtime or GPU allocation.
+        let limit = ram * 60 / 100
         return BlackPortRuntime(limitMB: max(1024, limit), gpuReadsBC: d.supportsBC ?? false,
-                                source: "estimated from \(d.displayName) (\(ram) MB RAM) — calibrate with a game log for exact values")
+                                source: "estimated at 60% of \(d.displayName)'s \(ram) MB physical RAM — calibrate from a Black Port log or set the limit manually")
     }
 }
 

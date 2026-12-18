@@ -168,6 +168,8 @@ enum UniversalModEngine {
         var fileMaxEdge: [String: Int] = [:]
         /// Per-texture overrides by item path, then lowercased texture name (0 = keep unchanged).
         var textureOverrides: [String: [String: Int]] = [:]
+        /// Audio (AWC/WAV, loose or inside packages and RPF archives). Default: Original Quality, untouched.
+        var audio = AudioSettings()
         /// Called with each processing stage as it starts.
         var onStage: ((ProcessingStage) -> Void)? = nil
         /// Called as soon as each file inside the mod has been processed and measured (live progress).
@@ -217,10 +219,11 @@ enum UniversalModEngine {
     // MARK: Analysis
 
     static func analyze(_ input: URL, options: Options = Options(), cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> ModAnalysisReport {
+        try StudioMemory.requireHeadroom(for: "starting analysis")
         let scoped = input.startAccessingSecurityScopedResource()
         defer { if scoped { input.stopAccessingSecurityScopedResource() } }
         let work = try StudioFiles.makeWorkDirectory("ModAnalysis")
-        defer { try? FileManager.default.removeItem(at: work) }
+        defer { StudioFiles.finishWorkDirectory(work) }
         var report = ModAnalysisReport(source: input.lastPathComponent)
         let files = try stage(input, work: work, options: options, cancel: cancel, progress: progress, notes: &report.notes)
         var options = options
@@ -233,6 +236,7 @@ enum UniversalModEngine {
         let allNames = Set(files.map { ($0.path as NSString).lastPathComponent.lowercased() })
         for f in files {
             if cancel.isSet { throw ZipError.cancelled }
+            try StudioMemory.requireHeadroom(for: "analysing \(f.path)")
             progress("Analysing \(f.path)")
             report.files += try studioAutoreleasepool { try analyzeFile(f, options: options, availableFiles: allNames, work: work, cancel: cancel, depth: 0, notes: &report.notes) }
         }
@@ -632,6 +636,7 @@ enum UniversalModEngine {
     }
 
     static func optimizeOnce(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
+        try StudioMemory.requireHeadroom(for: "starting optimization")
         let scoped = input.startAccessingSecurityScopedResource()
         defer { if scoped { input.stopAccessingSecurityScopedResource() } }
         let fm = FileManager.default
@@ -639,7 +644,7 @@ enum UniversalModEngine {
         _ = fm.fileExists(atPath: input.path, isDirectory: &isDir)
         let before = isDir.boolValue ? nil : try StudioHash.sha256Hex(of: input)
         let work = try StudioFiles.makeWorkDirectory("ModOptimize")
-        defer { try? fm.removeItem(at: work) }
+        defer { StudioFiles.finishWorkDirectory(work) }
         var result = OptimizeResult()
         var notes: [String] = []
         options.onStage?(.readingArchives)
@@ -881,6 +886,7 @@ enum UniversalModEngine {
             progress("Optimising archive \(f.path)")
             var o = RPFTexturePipeline.Options()
             o.allowSwappedMagic = options.allowSwappedMagic; o.policy = options.policy; o.includeEmbedded = options.includeEmbeddedTextures
+            o.audio = options.audio
             let archivePath = f.path, opts = options
             o.policyFor = { member, doc in
                 let path = archivePath + "/" + member
@@ -905,6 +911,12 @@ enum UniversalModEngine {
                 let kept = Set(rep.scan.ytds.flatMap { $0.textures.compactMap(\.keepReason) })
                 for y in rep.scan.ytds where y.parseError != nil { notes.append("\(y.path): kept — \(y.parseError!)") }
                 for sk in rep.scan.skipped.prefix(20) { notes.append(sk) }
+                notes += rep.audioNotes.prefix(40)
+                if !rep.audioChanged.isEmpty {
+                    let b = rep.audioChanged.reduce(0) { $0 + $1.before }, a = rep.audioChanged.reduce(0) { $0 + $1.after }
+                    notes.append("\(rep.audioChanged.count) AWC audio container(s) rebuilt: \(GraphicsBudget.mb(b)) → \(GraphicsBudget.mb(a))")
+                    method.append("AWC audio")
+                }
                 if let out = rep.outputURL {
                     try fm.moveItem(at: out, to: dst); replaced = true
                     status = rep.reducedTextures == seen ? .optimized : .partial
@@ -912,6 +924,24 @@ enum UniversalModEngine {
                     notes.append("\(rep.reducedTextures) of \(seen) texture(s) reduced, rebuilt \(rep.rebuilt.joined(separator: ", "))")
                 } else if !kept.isEmpty { notes.append("all \(seen) texture(s) kept: " + kept.sorted().joined(separator: "; ")) }
                 else if seen == 0 { notes.append("no texture dictionaries inside (or members encrypted)") }
+            } catch ZipError.cancelled { throw ZipError.cancelled }
+            catch { fail(error); notes.append("original kept") }
+        case .audio:
+            guard options.audio.enabled else { notes.append("audio kept (Audio quality: Original)"); break }
+            do {
+                _ = try MemoryGovernor.shared.waitUntilAdmitted(AudioOptimizer.memoryEstimate(bytes: Int(originalBytes), label: f.path), cancel: cancel)
+                let data = try Data(contentsOf: f.url, options: .mappedIfSafe)
+                let a = AudioOptimizer.optimize(data, name: f.path, settings: options.audio)
+                notes += a.notes
+                if let out = a.data {
+                    try out.write(to: dst, options: .atomic)
+                    replaced = true; status = .optimized; method.append(f.url.pathExtension.lowercased() == "awc" ? "AWC rebuild" : "WAV rebuild")
+                    for c in a.streams where c.changed {
+                        notes.append(String(format: "stream 0x%08X: %@ %d Hz → %@ %d Hz, %@ → %@", c.id, c.codecBefore, c.rateBefore, c.codecAfter, c.rateAfter,
+                                            GraphicsBudget.mb(c.bytesBefore), GraphicsBudget.mb(c.bytesAfter)))
+                    }
+                    notes += a.verification.prefix(20)
+                }
             } catch ZipError.cancelled { throw ZipError.cancelled }
             catch { fail(error); notes.append("original kept") }
         case .package where depth < maxPackageDepth:

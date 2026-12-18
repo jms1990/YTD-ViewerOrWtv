@@ -78,32 +78,59 @@ enum GTAModCategory: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-/// What this app can do with each GTA V format. Text describes implemented behaviour only.
-struct FormatSupport: Identifiable {
-    let ext: String
-    let name: String
-    let inspect: String
-    let optimise: String
-    var id: String { ext }
+/// What YTD Studio can do with each format. Every capability listed is implemented and covered by the regression
+/// suite; anything not listed is not done. "Confirmed in Black Port" is never claimed: nothing was tested in the game.
+enum FormatCapability: String, CaseIterable, Codable {
+    case read = "Read", inspect = "Inspect", modify = "Modify", optimize = "Optimise", rebuild = "Rebuild",
+         validate = "Validate", install = "Install", export = "Export"
+}
 
+struct FormatSupport: Identifiable {
+    var id: String { ext }
+    let ext: String, name: String, inspect: String, optimise: String
+    var capabilities: Set<FormatCapability> = [.read, .inspect, .export]
+    /// Always false: YTD Studio has no way to run Black Port; compatibility is estimated, never confirmed.
+    let confirmedInBlackPort = false
+
+    static let resourceCaps: Set<FormatCapability> = [.read, .inspect, .validate, .export]
     static let table: [FormatSupport] = [
         .init(ext: "ytd", name: "Texture dictionary", inspect: "Every texture: name, format, size, mips, decoded preview and alpha statistics; page flags and page map.",
-              optimise: "Mip drop, block resample of single-mip DXT1/DXT5/BC4/BC5/uncompressed, opaque DXT5→DXT1, graphics pages rebuilt so the declared memory drops; verified after export."),
+              optimise: "Mip drop, block resample of single-mip DXT1/DXT5/BC4/BC5/uncompressed, opaque DXT5→DXT1, graphics pages rebuilt so the declared memory drops; verified after export.",
+              capabilities: Set(FormatCapability.allCases)),
         .init(ext: "ydr", name: "Drawable", inspect: "RSC7 header, sizes, embedded texture dictionary, identifier strings (texture/shader names).",
-              optimise: "Embedded textures reduced in place; geometry, skeleton and shaders never changed."),
-        .init(ext: "ydd", name: "Drawable dictionary", inspect: "As drawable.", optimise: "As drawable."),
-        .init(ext: "yft", name: "Fragment", inspect: "As drawable.", optimise: "Embedded textures only; physics/fragment data never changed."),
+              optimise: "Embedded textures reduced in place; geometry, skeleton and shaders never changed.", capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "ydd", name: "Drawable dictionary", inspect: "As drawable.", optimise: "As drawable.", capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "yft", name: "Fragment", inspect: "As drawable.", optimise: "Embedded textures only; physics/fragment data never changed.", capabilities: Set(FormatCapability.allCases)),
         .init(ext: "ypt", name: "Particle effects", inspect: "Embedded texture dictionary and identifier strings (effect and texture names) used for dependency checks.",
-              optimise: "Embedded particle textures reduced in place; effect rules unchanged."),
-        .init(ext: "ymap", name: "Map placement", inspect: "RSC7 header and sizes, identifier strings.", optimise: "Preserved byte-for-byte (lossless re-deflate at most). Placements are never edited."),
-        .init(ext: "ybn", name: "Collision", inspect: "RSC7 header and sizes.", optimise: "Never modified (lossless re-deflate at most)."),
-        .init(ext: "ytyp", name: "Archetypes", inspect: "RSC7 header and sizes, identifier strings.", optimise: "Preserved byte-for-byte (lossless re-deflate at most)."),
-        .init(ext: "ycd", name: "Animation dictionary", inspect: "RSC7 header and sizes.", optimise: "Preserved byte-for-byte (lossless re-deflate at most)."),
-        .init(ext: "ynv", name: "Navigation mesh", inspect: "RSC7 header and sizes.", optimise: "Never modified (lossless re-deflate at most)."),
+              optimise: "Embedded particle textures reduced in place; effect rules unchanged.", capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "ymap", name: "Map placement", inspect: "RSC7 header and sizes, identifier strings.", optimise: "Preserved byte-for-byte (lossless re-deflate at most). Placements are never edited.",
+              capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "ybn", name: "Collision", inspect: "RSC7 header and sizes.", optimise: "Never modified (lossless re-deflate at most).", capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "ytyp", name: "Archetypes", inspect: "RSC7 header and sizes, identifier strings.", optimise: "Preserved byte-for-byte (lossless re-deflate at most).", capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "ycd", name: "Animation dictionary", inspect: "RSC7 header and sizes.", optimise: "Preserved byte-for-byte (lossless re-deflate at most).", capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "ynv", name: "Navigation mesh", inspect: "RSC7 header and sizes.", optimise: "Never modified (lossless re-deflate at most).", capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "ynd", name: "Path nodes", inspect: "RSC7 header and sizes.", optimise: "Never modified (lossless re-deflate at most).", capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "yld", name: "Cloth", inspect: "RSC7 header and sizes.", optimise: "Never modified (lossless re-deflate at most).", capabilities: resourceCaps.union([.optimize, .install])),
+        .init(ext: "awc", name: "Audio wave container", inspect: "Streams, codec (PCM / GTA ADPCM), sample rate, samples, duration, chunk table, decoded PCM size; encrypted and multichannel containers identified.",
+              optimise: "Unencrypted PC single-channel streams: PCM → GTA ADPCM and/or a lower sample rate with every timing field kept; rebuilt, re-opened and decoded before use. Encrypted / multichannel / console containers preserved.",
+              capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "rel", name: "Audio sound definitions (dat54/dat151…)", inspect: "Type and length fields only; references are hashed and not resolved.",
+              optimise: "Never modified: preserved byte-for-byte.", capabilities: [.read, .inspect, .install, .export]),
+        .init(ext: "wav", name: "PCM WAV", inspect: "Codec, channels, rate, bit depth, duration.",
+              optimise: "Lower sample rate and/or 24/32-bit/float → 16-bit; channels and duration kept; re-read before use.", capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "ogg", name: "Ogg Vorbis / Opus", inspect: "Codec, channels, rate, duration.", optimise: "Not re-encoded (no encoder included): preserved.", capabilities: [.read, .inspect, .install, .export]),
+        .init(ext: "mp3", name: "MP3", inspect: "First-frame header: rate, bitrate, channels.", optimise: "Not re-encoded (no encoder included): preserved.", capabilities: [.read, .inspect, .install, .export]),
+        .init(ext: "dds", name: "DirectDraw Surface", inspect: "Header, format, size, mips.", optimise: "Mip drop and block resample as for YTD textures.", capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "xml / meta / dat", name: "Configuration (handling, weapons, vehicles…)", inspect: "Parsed for well-formedness and for texture / effect / model names used in dependency checks.",
+              optimise: "Never rewritten.", capabilities: [.read, .inspect, .validate, .install, .export]),
+        .init(ext: "asi / dll", name: "Script plugins", inspect: "PE header, architecture, imports (static analysis; never executed).", optimise: "Never rewritten.", capabilities: [.read, .inspect, .install, .export]),
         .init(ext: "rpf", name: "RPF7 archive", inspect: "Unencrypted (OPEN/NONE) directory tree, member kinds, nested archives. AES/NG-encrypted members are listed but not read.",
-              optimise: "Members optimised and the archive rewritten as RPF7 OPEN with the same paths; encrypted members are kept as they are."),
-        .init(ext: "oiv", name: "OpenIV package", inspect: "assembly.xml operations, targets and content sources (scripts are never executed).",
-              optimise: "content/ files optimised, package rebuilt with the same assembly and paths; missing sources reported.")
+              optimise: "Members optimised (textures, audio, lossless resources) and the archive rewritten as RPF7 OPEN with the same paths; encrypted members are kept as they are.",
+              capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "oiv", name: "OpenIV package", inspect: "assembly.xml metadata, operations, targets and content sources (scripts are never executed).",
+              optimise: "content/ files optimised, package rebuilt with the same assembly and paths; missing sources reported. Installed on the iPhone into a game folder copy (supported operations) without any PC tool.",
+              capabilities: Set(FormatCapability.allCases)),
+        .init(ext: "zip", name: "ZIP download", inspect: "Members, nested packages and archives.", optimise: "Members optimised, rebuilt with the same layout.", capabilities: Set(FormatCapability.allCases).subtracting([.install]))
     ]
 }
 
@@ -176,7 +203,7 @@ struct ModIntelligenceReport {
     var externalNames: [String: [String]] = [:]
     var declaredGraphics = 0
 
-    var bloodFXPassed: Bool { !bloodFX.isEmpty && !bloodFX.contains { $0.status == .fail } }
+    var bloodFXPassed: Bool { !bloodFX.isEmpty && !bloodFX.contains { $0.status == .fail || $0.status == .warning } }
     var errors: Int { diagnostics.filter { $0.severity == .error }.count }
     var warnings: Int { diagnostics.filter { $0.severity == .warning }.count }
 }
@@ -452,11 +479,25 @@ enum ModIntelligence {
         let bloodTextures = all.flatMap { (mod, f) in (f.textures ?? []).filter { isDecalTexture(f.path, $0.name) && !isCompanionMap($0) }.map { (mod, f, $0) } }
         let bloodData = all.filter { isBloodData($0.1.path) }
         let ypt = all.filter { ($0.1.path as NSString).pathExtension.lowercased() == "ypt" }
-        guard !bloodTextures.isEmpty || !bloodData.isEmpty || profiles.contains(where: { $0.1.purpose == .blood }) else { return }
+        let groundDecals = bloodTextures.filter { item in
+            let path = item.1.path.lowercased(), name = item.2.name.lowercased()
+            return path.contains("decal") || ["splat", "pool", "ground", "impact", "fxdecal"].contains { name.contains($0) }
+        }
+        let bodyWounds = bloodTextures.filter { item in
+            let path = item.1.path.lowercased(), name = item.2.name.lowercased()
+            return ["wound", "bullet", "body", "hit"].contains { path.contains($0) || name.contains($0) }
+        }
+        guard !bloodTextures.isEmpty || !bloodData.isEmpty || !ypt.isEmpty || profiles.contains(where: { $0.1.purpose == .blood }) else { return }
         var c: [BloodFXCheck] = []
         c.append(bloodTextures.isEmpty
-            ? .init(name: "Blood / decal textures present", status: .warning, detail: "No decal texture in the import: the mod relies on the game's own textures (or on another mod).")
-            : .init(name: "Blood / decal textures present", status: .pass, detail: "\(bloodTextures.count) decal texture(s) in \(Set(bloodTextures.map { $0.1.path }).count) dictionary/ies."))
+            ? .init(name: "Blood / decal textures present", status: .warning, detail: "No blood/decal texture was identified in the import; the mod may depend on base-game assets or a companion mod.")
+            : .init(name: "Blood / decal textures present", status: .pass, detail: "\(bloodTextures.count) candidate texture(s) in \(Set(bloodTextures.map { $0.1.path }).count) dictionary/ies. Names are heuristic evidence, not proof the game draws them."))
+        c.append(groundDecals.isEmpty
+            ? .init(name: "Ground splatter / decal textures", status: .warning, detail: "No clearly named ground-decal or splatter texture was identified. Body-wound textures alone do not establish that ground decals are present.")
+            : .init(name: "Ground splatter / decal textures", status: .pass, detail: "\(groundDecals.count) candidate ground/decal texture(s): " + groundDecals.prefix(8).map { $0.2.name }.joined(separator: ", ")))
+        c.append(bodyWounds.isEmpty
+            ? .init(name: "Body wound textures", status: .warning, detail: "No clearly named body-wound texture was identified.")
+            : .init(name: "Body wound textures", status: .pass, detail: "\(bodyWounds.count) candidate wound texture(s)."))
         let broken = all.filter { $0.1.openError != nil && ([.textureDictionary, .modelWithTextures, .package, .archive].contains($0.1.category) || isBloodData($0.1.path)) }
         let missingSrc = all.reduce(0) { $0 + ($1.1.oivMissingSources ?? 0) }
         c.append(broken.isEmpty && missingSrc == 0
@@ -471,8 +512,11 @@ enum ModIntelligence {
         let dataTex = rep.edges.filter { $0.kind == .dataTexture }.count
         let dataFx = rep.edges.filter { $0.kind == .dataEffect }.count
         c.append(bloodData.isEmpty ? .init(name: "Data references resolve", status: .notApplicable, detail: "No blood/vfx data file (bloodfx.dat, decals.dat, vfx*.dat) in the import.")
-            : .init(name: "Data references resolve", status: .pass,
-                    detail: "\(dataTex) texture and \(dataFx) particle-effect reference(s) from \(bloodData.count) data file(s) resolve inside the import. \(rep.externalNames.count) other effect/decal name(s) refer to the game's own assets (not checkable here)."))
+            : .init(name: "Data references resolve", status: .pass, detail: "\(dataTex) texture and \(dataFx) particle-effect link(s) were found inside the imported files."))
+        // Names the data uses that the import does not supply: reported separately, never counted as resolved.
+        if !bloodData.isEmpty, !rep.externalNames.isEmpty {
+            c.append(.init(name: "External game-effect references", status: .warning, detail: "\(rep.externalNames.count) effect/decal name(s) are not supplied by this import and may rely on Black Port's base-game resource registry. They cannot be verified by static file inspection."))
+        }
         c.append(ypt.isEmpty ? .init(name: "Particle effects", status: .notApplicable, detail: "No .ypt particle file in the import; the game's own particles are used.")
             : .init(name: "Particle effects", status: ypt.allSatisfy { $0.1.openError == nil } ? .pass : .fail,
                     detail: "\(ypt.count) particle file(s): " + ypt.map { "\($0.1.path) (\(($0.1.textures ?? []).count) texture(s))" }.joined(separator: ", ")))

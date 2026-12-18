@@ -118,7 +118,7 @@ enum ModIntegrity {
     static func profile(_ input: URL, options: UniversalModEngine.Options, cancel: CancelFlag = CancelFlag(), singleFileName: String? = nil,
                         deep: Bool = false) throws -> ModFunctionalityProfile {
         let work = try StudioFiles.makeWorkDirectory("ModProfile")
-        defer { try? FileManager.default.removeItem(at: work) }
+        defer { StudioFiles.finishWorkDirectory(work) }
         var notes: [String] = []
         var files = try UniversalModEngine.stage(input, work: work, options: options, cancel: cancel, progress: { _ in }, notes: &notes)
         if let name = singleFileName, files.count == 1, files[0].path == input.lastPathComponent {

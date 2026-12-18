@@ -86,6 +86,7 @@ extension OptimizationSettings {
         o.policy.resample = textureMaxEdge != nil || shared.policy.scaleSteps > 0 || shared.policy.scalePercent < 100
         o.policy.convertOpaqueDXT5 = true
         o.recompressResources = intensity.recompressResources
+        o.audio = shared.audio
         return o
     }
 }
@@ -178,7 +179,8 @@ enum ModAnalyzer {
 
         // GTA formats handled by the universal engine are planned from a real dry run of that engine
         // (it opens nested OIV/ZIP/RPF and every texture; nothing is written).
-        let universal: Set<String> = ["ytd", "ydr", "ydd", "yft", "ypt", "rpf", "zip", "oiv", "dds"]
+        var universal: Set<String> = ["ytd", "ydr", "ydd", "yft", "ypt", "rpf", "zip", "oiv", "dds"]
+        if AudioSettings.current().enabled { universal.formUnion(["awc", "wav"]) }   // audio: Settings ▸ Processing ▸ Audio
         if universal.contains(ext) || (isRSC7 && settings.intensity.recompressResources) {
             if !(ext == "zip" || ext == "oiv") || settings.recompressArchives {
                 planWithEngine(&rec, item: item, settings: settings)
@@ -473,7 +475,7 @@ enum ModOptimizerEngine {
 
             case .contents:
                 let tmp = try StudioFiles.makeWorkDirectory("YTDStudio-Opt")
-                defer { try? fm.removeItem(at: tmp) }
+                defer { StudioFiles.finishWorkDirectory(tmp) }
                 let r = try UniversalModEngine.optimize(rec.url, outputDirectory: tmp, options: engineOptions(settings, record: rec.relativePath, live: live), cancel: cancel)
                 let details = r.items.flatMap(Self.detailLines)
                 func mb(_ b: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .memory) }
@@ -515,7 +517,7 @@ enum ModOptimizerEngine {
                 // optimise every file with the universal engine, export as ZIP (no writer exists for 7Z/RAR).
                 let ext = rec.url.pathExtension.lowercased()
                 let tmp = try StudioFiles.makeWorkDirectory("YTDStudio-Arc")
-                defer { try? fm.removeItem(at: tmp) }
+                defer { StudioFiles.finishWorkDirectory(tmp) }
                 let folder = tmp.appendingPathComponent(rec.url.deletingPathExtension().lastPathComponent, isDirectory: true)
                 try fm.createDirectory(at: folder, withIntermediateDirectories: true)
                 try ArchiveReader().extract(rec.url, to: folder, options: [.safeWrites, .noOverwrite], permissionMode: .normalized)

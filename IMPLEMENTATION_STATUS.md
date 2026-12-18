@@ -16,7 +16,7 @@ Builds through commit a27264b reached `IOS-BUILD` (GitHub Actions, verified IPA)
 - Engines are Foundation-only Swift files, compiled into the app AND into `Tests/test_engines_runtime.sh`
   (swiftc on Linux/macOS): `StudioPlatform`, `YTDCore`, `BlockResampler`, `YTDMipOptimizer`, `RPF7ArchiveEditor`,
   `RPFTexturePipeline`, `GTAResourceEngine`, `PluginScriptAnalyzer`, `ZipArchive`, `AudioEngine`, `OIVPackage`,
-  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`, `IOSPortCompatibility`, `BlackPortRuntime`, `BlackPortDiagnostics`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
+  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`, `IOSPortCompatibility`, `BlackPortRuntime`, `BlackPortDiagnostics`, `MemoryGovernor`, `MemoryFit`, `AudioOptimizer`, `StudioStorage`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
 - The compiler fixes that `ios.yml` used to patch into the extracted archive at build time are now in the
   source; the workflow only verifies they are present.
 
@@ -51,6 +51,160 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Universal import → analyse → optimise → export | folder, ZIP, OIV, RPF (nested), single files | textures only; others byte-identical | SWIFT-LINUX | duplicates by SHA-256, unresolved references listed |
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
+
+## Session 13 — memory crashes, export/storage, audio (gun sounds), OIV preview, capability registry
+
+**Merged, not overwritten.** While this session worked, 38 commits by jms1990 landed on the same branch, up to
+`eda9c91`. Their CI was failing. They were merged with a normal merge, without force-pushing. Three conflicts
+(ImportStager, the optimise loop, Storage Manager totals) were resolved keeping both sides:
+- content-addressed staging, plus reuse of the in-use registration;
+- `StudioMemory.requireHeadroom` at the start, then the `MemoryGovernor` safe pause per file;
+- RAM rows shown in the new Storage Manager.
+
+Root causes of their red CI:
+1. A fixed 64 MiB per-resource cap refused a valid 64 MiB resource ("too large to open safely").
+   - It is now based on physical RAM (max(64 MiB, min(256 MiB, RAM/28))).
+   - On iOS, live headroom narrows it, never below 16 MiB; the governor waits instead of refusing.
+2. The streaming ZIP writer stored every member above 4 MB uncompressed, so rebuilt OIVs grew and the optimiser
+   discarded them ("rebuilt file was not smaller").
+   - Members are now DEFLATE-compressed in bounded chunks through a temporary file.
+   - They are stored only when compression doesn't help.
+   - Test: an 8 MB member becomes < 1 MB and extracts byte-identical.
+3. "External game-effect references" replaced "Data references resolve".
+   - Both are now reported: the internal links pass, and the unverifiable external names are a warning.
+4. The Black Port texture ceiling now follows the port's video memory (halved when BC is decoded); the test was
+   updated to the new model from `ad2b921`.
+
+Contract tests that pinned exact old lines were updated to the stronger behaviour:
+- `test_milestone22`: "Saved" only after the size check; the home screen stages without retaining;
+- `test_engines_contract`: adaptive cap.
+
+**Crash paths found and fixed (P1).** No device was available, so the reported crash itself was not reproduced. The
+code paths that can exhaust memory near export were:
+- Storage Manager zipped folders on the main thread;
+- Save to Files copied on the main thread and left a copy per attempt;
+- MemoryFit held every YTD and every output in RAM;
+- several whole-file reads were unmapped;
+- "Saved" was shown without checking the destination.
+
+All of these are fixed:
+- `ExportPipeline`: hard-link stand-ins, background streaming ZIP with per-member admission, a size check of the
+  saved file (NSFileCoordinator), cleanup only after success.
+- `MemoryGovernor` and `StudioDiagnostics` (MemoryGovernor.swift):
+  - os_proc_available_memory, phys_footprint and the kernel peak;
+  - states Normal / Caution / Low / Critical / Safe pause / Recovery;
+  - adjustable headroom (default max(150 MB, 15 % of the implied limit));
+  - memory-warning purge;
+  - a JSONL journal, so the next launch can say whether the last run ended mid-stage;
+  - a jetsam (.ips bug_type 298) versus crash (309) parser that never invents a cause.
+- `MemoryFit` works one dictionary at a time and stages outputs on disk.
+- Swift-Linux: a 96 MB export zipped with resident growth < 48 MB; simulated low memory pauses and resumes
+  optimisation; repeated scans of 300 storage entries are stable.
+
+**Storage Manager (P2).**
+- 2×2 action grid (Delete / Export / Details / Re-optimise) with icons, one-line labels and 44 pt targets.
+- Cards show kind, In use and Possible duplicate.
+- Totals show "Not measured" rather than 0.
+- Search, sort, Select (bulk delete/export) and a temporary-file review that skips in-use and recent items.
+- The same file staged twice is reused; files are listed from metadata only.
+- SwiftUI layout was not run on a device: **unverified on iPhone**.
+
+**Black Port (P3/P4).**
+- Safety margin (default 10 %); Balanced plans to the budget minus the margin.
+- Category floors: blood decals, blood textures, particles, ground, alpha-heavy, other.
+- Post-export validation (texture lost, format change, mip chain, transparency) and "no runtime reduction" when
+  the estimate didn't drop.
+- Blood Effect Dependency Inspector in Mod Lab, with the 8 categories.
+- **Blood of the Fallen is diagnosed, not fixed:** splatter and ground decals were not tested in Black Port.
+
+**Gun sounds and audio (P8)** — `AudioOptimizer.swift`, new.
+- The AWC layout was read from the public CodeWalker source as format documentation. No code was copied: the
+  repository has no licence file.
+- GTA ADPCM is IMA ADPCM in 2048-byte blocks (4-byte header, then 4088 samples).
+- An unencrypted PC AWC is rebuilt stream by stream, loose, inside OIV/ZIP, or inside RPF archives (also nested):
+  - PCM → GTA ADPCM, about 4:1;
+  - and/or a lower sample rate (windowed-sinc, band-limited), keeping duration;
+  - marker sample offsets are scaled with the rate;
+  - peak tables are recomputed from the decoded output;
+  - every other chunk and every stream ID is kept;
+  - the chunk-index table and alignment are rebuilt.
+- These streams are kept byte-for-byte:
+  - loop / play-range fields set (meaning not documented);
+  - seek table or MIDI chunk;
+  - granular / animation / gesture timing (rate kept);
+  - encrypted (game key not shipped);
+  - multichannel streamed music;
+  - big-endian (console).
+- Each output is re-parsed by two readers and decoded. Duration and sample counts are checked, and SNR against the
+  original when the rate is unchanged. It is used only if it is smaller.
+- WAV: 24/32-bit and float → 16-bit and/or a lower rate, keeping the channels. OGG/MP3: inspected only (no
+  encoder). REL/dat54/dat151: never modified.
+- Presets: Original / Ultra / High / Balanced / Aggressive / Extreme / Custom (rate, codec, size target, decoded
+  budget). Set in Settings ▸ Processing ▸ Audio. The default is Original: nothing changes until chosen.
+- Weapon Audio Inspector (Mod Lab):
+  - codecs, rates, durations, decoded PCM;
+  - duplicate or shadowed stream IDs;
+  - truncated data;
+  - oversized and long streams;
+  - encrypted containers;
+  - REL/dat151 notes.
+- The port's own notes give two non-bitrate causes of audio errors: archives re-saved without encryption, and
+  add-on dat151 sounds. The log parser recognises both and says so.
+- Swift-Linux evidence:
+  - ADPCM round trip > 25 dB SNR;
+  - the resampler keeps pitch and suppresses aliasing;
+  - a 5-stream weapon bank (gunshot, reload with markers, automatic-fire loop, suppressed with granular data,
+    shell already ADPCM) gets the correct treatment per stream;
+  - a 40-stream 7.3 MB bank → < 27 %;
+  - a gun-sound OIV with WEAPONS_PLAYER.rpf and a dat151 REL: both AWCs rebuilt inside the RPF, archive
+    validated, REL and assembly byte-identical, original unchanged.
+- **Not tested in Black Port or GTA V.** Whether Black Port decodes ADPCM AWCs from Mods is inferred from the
+  port's docs (whole PC audio archives play from Mods), not measured.
+
+**make_mod_rpf.py (P9).**
+- YTD Studio never told users to run it. The text comes from the port's in-game graphics-memory warning.
+- The script's source isn't public; the forks don't contain it.
+- The same outcome (a smaller texture dictionary built from the download, then the mod rebuilt) is done on the
+  iPhone by Black Port ▸ Optimise (Session 6/12).
+- The log parser now turns that line into the on-device step.
+- OIV installation preview (Mod Lab), from assembly.xml and the ZIP directory only, without extracting:
+  - name, version and author;
+  - file count, additions, replacements (only with the port's game index; otherwise "unknown");
+  - deletions and text edits;
+  - left out by the port;
+  - conflicts, missing sources, unsupported operations;
+  - required archives;
+  - storage and processing-memory estimates.
+
+**Capability registry (P10).**
+- `FormatSupport.table` now carries Read / Inspect / Modify / Optimise / Rebuild / Validate / Install / Export per
+  format, including AWC, REL, WAV, OGG, MP3, YND, YLD, XML/meta and ASI/DLL.
+- "Confirmed in Black Port" is false for every format.
+- `ProcessingManifest` lists every file the engine saw and what happened to it.
+
+**Tests (SWIFT-LINUX, this commit).**
+- Engines **495 passed / 0 failed**.
+- RPF7 reader, RPF7 editor, BC4/BC5 resampler and DDS export suites pass.
+- Python contract tests: 132 OK.
+- Fixes found by the new tests:
+  - Linux Foundation's `replaceItemAt` fails, so `StudioFiles.replace` is used.
+  - The streaming ZIP writer stored large members; they are now DEFLATE-streamed.
+  - The Blood FX "Data references resolve" check is kept next to the new external-reference warning.
+  - The Blood inspector lists a decal dictionary under its own category.
+  - A truncated AWC is named as truncated.
+  - A mod's folder name no longer marks every file in it as a weapon sound.
+- Test fixtures corrected:
+  - an AWC stores its rate in 16 bits, so 64 kHz is the AWC case and 96 kHz is tested with WAV;
+  - the blood fixture has 8 textures, not 9.
+- iOS build: see the CI run for this commit (Xcode, unsigned IPA). Nothing was run on an iPhone or in Black Port.
+
+**Not done (honest scope).**
+- YDR/YDD/YFT geometry or LOD optimisation, YCD/YNV/YBN editing and REL hash resolution are not done. These formats
+  are inspected and kept, never rewritten.
+- Multichannel/streamed AWC rebuild and Vorbis/MP3 encoding are not done.
+- Applying OIV installs to a PC-style game folder (OIVInstaller exists, but the iOS workflow hands the optimised OIV
+  to the port's own installer).
+- Only 10 named processing stages exist, not 14.
 
 ## Session 12 — Black Port GTA V iOS runtime memory model; Blood of the Fallen dependency diagnostics
 
@@ -345,12 +499,19 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
 ## Blockers
 - **iOS build:** runs on GitHub Actions for every push to `claude/complete-ytd-studio` (PR #1).
 - **Not implemented (needs a full encoder or game keys):** BC1/BC3/BC7 encoding from raw pixels, BC7 resize,
-  mipmap generation for block formats beyond halving, AWC/audio rebuild, NG/AES-encrypted RPF members,
-  YDR/YFT geometry optimisation. These are reported, never claimed.
+  mipmap generation for block formats beyond halving, encrypted / multichannel AWC rebuild, Vorbis/MP3 encoding,
+  NG/AES-encrypted RPF members, YDR/YFT geometry optimisation. These are reported, never claimed.
 - **Device / game:** no iPhone or GTA V available; LiveContainer install/launch and in-game loading unverified.
 - No real AWC, real embedded-texture YDR/YFT, or the user's `_ios_car_textures.rpf` were available.
 
 ## Exact next task
+0000. Gun sounds: in Settings ▸ Processing ▸ Audio choose **High** (ADPCM, rates kept).
+      - Optimise the gun-sound mod and put the export in the port's Mods folder. Fire each weapon.
+      - If a sound is silent or the log shows an audio error, open Mod Lab ▸ Weapon Audio Inspector on the
+        original, and share the port's log lines.
+      - Check the log first for "Unencrypted archives no longer supported" or "Failed to find …dat151": both are
+        install/runtime causes, not bitrate.
+      - Then try Balanced (32 kHz) only if High works.
 000. Open "Black Port runtime", import the real Blood of the Fallen OIV, and read the blood chain and the install plan.
      - Look for any splatter or decal asset marked "Left out" or "Not loaded".
      - Choose Balanced, then optimise, save and install it.
