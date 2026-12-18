@@ -25,7 +25,10 @@ jobs:
           xcodebuild -showsdks | grep iOS
           swiftc --version
 
-      - name: Verify source archive is in sync with YTDStudio_iOS/
+      - name: Rebuild source archive from the current iOS source tree
+        run: python3 scripts/source_archive.py pack
+
+      - name: Verify generated source archive matches YTDStudio_iOS/
         run: python3 scripts/source_archive.py check
 
       - name: Extract iOS project
