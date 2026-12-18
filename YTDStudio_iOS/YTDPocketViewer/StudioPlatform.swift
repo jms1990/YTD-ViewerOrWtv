@@ -91,7 +91,7 @@ enum StudioMemory {
     static var physicalBytes: UInt64 { ProcessInfo.processInfo.physicalMemory }
 
     /// Additional bytes this process can currently allocate before reaching its OS process limit.
-    /// This is not the game's GPU budget or a measurement of another process.
+    /// This is not system-wide free RAM, another process's footprint, or the game's GPU allocation.
     static var availableProcessBytes: UInt64? {
         #if os(iOS)
         let value = os_proc_available_memory()
@@ -101,32 +101,46 @@ enum StudioMemory {
         #endif
     }
 
-    /// Conservative policy reserve; it reduces risk but cannot guarantee that iOS will not jetsam the app.
-    static let defaultSafetyReserveBytes: UInt64 = 600 * 1_048_576
+    /// Dynamic reserve: 6% of physical RAM, bounded to avoid a universal fixed threshold.
+    /// It is a conservative application policy, not an iOS jetsam guarantee.
+    static var safetyReserveBytes: UInt64 {
+        min(UInt64(768 << 20), max(UInt64(192 << 20), physicalBytes / 16))
+    }
 
-    static func safeAdditionalWorkBytes(reserveBytes: UInt64 = defaultSafetyReserveBytes) -> UInt64? {
+    static func safeAdditionalWorkBytes(reserveBytes: UInt64? = nil) -> UInt64? {
         guard let available = availableProcessBytes else { return nil }
-        return available > reserveBytes ? available - reserveBytes : 0
+        let reserve = reserveBytes ?? safetyReserveBytes
+        return available > reserve ? available - reserve : 0
     }
 
-    /// Largest resource allowed to inflate fully in RAM. Current pressure can lower this below 64 MiB.
+    /// Largest individual resource allowed to inflate fully in RAM; adapts to live headroom.
     static var maxInMemoryResourceBytes: Int {
-        let physicalCap = max(UInt64(8 << 20), min(UInt64(256 << 20), physicalBytes / 28))
-        guard let available = safeAdditionalWorkBytes() else { return Int(min(UInt64(32 << 20), physicalCap)) }
-        return Int(min(physicalCap, max(UInt64(1 << 20), available / 6)))
+        let physicalCap = max(UInt64(4 << 20), min(UInt64(128 << 20), physicalBytes / 48))
+        guard let available = safeAdditionalWorkBytes() else { return Int(min(UInt64(16 << 20), physicalCap)) }
+        return Int(min(physicalCap, max(UInt64(1 << 20), available / 8)))
     }
 
-    /// Bounded streaming chunks shrink as available headroom falls.
+    /// Chunk sizes shrink under pressure; archive/file paths should stream rather than aggregate chunks.
     static var ioChunkBytes: Int {
-        guard let available = safeAdditionalWorkBytes() else { return 1 << 20 }
-        if available < 32 << 20 { return 64 << 10 }
-        if available < 128 << 20 { return 256 << 10 }
+        guard let available = safeAdditionalWorkBytes() else { return 64 << 10 }
+        if available < 24 << 20 { return 32 << 10 }
+        if available < 64 << 20 { return 64 << 10 }
+        if available < 192 << 20 { return 256 << 10 }
         return 1 << 20
     }
 
     static var shouldDeferHeavyWork: Bool {
         guard let available = availableProcessBytes else { return false }
-        return available <= defaultSafetyReserveBytes
+        return available <= safetyReserveBytes
+    }
+
+    static var pressureDescription: String {
+        guard let available = availableProcessBytes else { return "Unavailable" }
+        let remaining = safeAdditionalWorkBytes() ?? 0
+        if remaining == 0 { return "Critical" }
+        if remaining < 32 << 20 { return "Low" }
+        if remaining < 128 << 20 { return "Caution" }
+        return "Normal"
     }
 }
 
