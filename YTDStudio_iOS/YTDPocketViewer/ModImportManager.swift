@@ -359,13 +359,16 @@ enum ImportStager {
                 let digest = try StudioHash.sha256Hex(of: readable)
                 let dir = inboxRoot.appendingPathComponent(digest, isDirectory: true)
                 let target = dir.appendingPathComponent(name)
-                if fm.fileExists(atPath: target.path),
-                   StudioFiles.size(target) == Int64(size),
-                   (try? StudioHash.sha256Hex(of: target)) == digest {
-                    result = target
-                    return
+                if fm.fileExists(atPath: target.path) {
+                    if StudioFiles.size(target) == Int64(size),
+                       (try? StudioHash.sha256Hex(of: target)) == digest {
+                        result = target
+                        return
+                    }
+                    try fm.removeItem(at: target)
                 }
-                if fm.fileExists(atPath: dir.path) { try fm.removeItem(at: dir) }
+                // The digest folder may contain another filename with identical bytes; never remove
+                // that sibling while staging this name.
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 do {
                     try fm.copyItem(at: readable, to: target)
