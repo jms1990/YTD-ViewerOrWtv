@@ -73,6 +73,8 @@ class EngineContract(unittest.TestCase):
     def test_memory_reserve_is_device_adaptive(self):
         src = (SRC / "StudioPlatform.swift").read_text()
         self.assertIn("os_proc_available_memory()", src)
+        self.assertIn("mach_task_basic_info()", src)
+        self.assertIn("sampledPeakResidentBytes", src)
         self.assertIn("physicalBytes / 16", src)
         self.assertIn("safetyReserveBytes", src)
         self.assertNotIn("defaultSafetyReserveBytes", src)
