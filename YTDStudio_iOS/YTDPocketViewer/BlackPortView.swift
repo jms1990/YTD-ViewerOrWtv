@@ -61,6 +61,12 @@ struct BlackPortView: View {
             .navigationTitle("Black Port Runtime")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); release(); dismiss() } } }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                if busy {
+                    cancel.set()
+                    status = "iOS memory warning — stopping Black Port optimization at the next safe checkpoint. Original mod preserved."
+                }
+            }
             .alert("Black Port", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
             } message: { Text(errorText ?? "") }
