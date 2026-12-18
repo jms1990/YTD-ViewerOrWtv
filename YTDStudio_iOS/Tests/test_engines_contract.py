@@ -63,6 +63,12 @@ class EngineContract(unittest.TestCase):
         self.assertIn("StudioMemory.ioChunkBytes", src)
         self.assertIn("streamFrom: h", src)
 
+    def test_black_port_budget_accounts_for_bc_decode_halving(self):
+        src = (SRC / "BlackPortRuntime.swift").read_text()
+        self.assertIn("gpuReadsBC ? textures : textures / 2", src)
+        self.assertIn("var textureHeadroomMB: Int { engineVideoMemoryMB }", src)
+        self.assertIn("not free memory", (SRC / "BlackPortView.swift").read_text())
+
     def test_staged_imports_are_content_addressed(self):
         src = (SRC / "ModImportManager.swift").read_text()
         stage = src[src.index("enum ImportStager {"):src.index("// MARK: -", src.index("enum ImportStager {") + 1)]
