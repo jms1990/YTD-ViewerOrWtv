@@ -190,6 +190,8 @@ enum StudioMemory {
     /// Fails safely before expensive work when iOS reports that the process is at its reserve.
     /// If the API is unavailable, callers continue with conservative per-resource limits instead.
     static func requireHeadroom(for stage: String) throws {
+        // Sample resident footprint at each operation boundary so the displayed peak reflects real work.
+        _ = currentResidentBytes
         guard let available = availableProcessBytes else { return }
         guard available > safetyReserveBytes else {
             let availableMB = available / (1 << 20)
