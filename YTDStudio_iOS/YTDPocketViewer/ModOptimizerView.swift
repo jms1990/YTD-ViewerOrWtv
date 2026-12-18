@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ZIPFoundation
 
 @MainActor
@@ -28,6 +29,8 @@ final class ModOptimizerModel: ObservableObject {
 
     func scan() {
         guard !isScanning, !importer.items.isEmpty else { return }
+        do { try StudioMemory.requireHeadroom(for: "scanning imported mods") }
+        catch { errorMessage = error.localizedDescription; return }
         isScanning = true
         let items = importer.items, settings = settings
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -53,6 +56,8 @@ final class ModOptimizerModel: ObservableObject {
 
     func start() {
         guard phase != .running else { return }
+        do { try StudioMemory.requireHeadroom(for: "starting mod optimization") }
+        catch { errorMessage = error.localizedDescription; return }
         phase = .running; results = []; done = 0; live = [:]; liveRecord = ""
         let recs = records, settings = settings
         total = recs.filter { !$0.excluded }.count
@@ -190,6 +195,9 @@ struct ModOptimizerView: View {
                 }
             }
             .navigationTitle("Mod Optimizer").navigationBarTitleDisplayMode(.inline)
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                if model.phase == .running { model.cancelRun() }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { close() }.disabled(model.phase == .running) }
                 ToolbarItem(placement: .primaryAction) { Button { showHistory = true } label: { Image(systemName: "clock.arrow.circlepath") }.accessibilityLabel("History") }
