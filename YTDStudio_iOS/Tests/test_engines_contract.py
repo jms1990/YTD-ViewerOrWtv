@@ -89,6 +89,7 @@ class EngineContract(unittest.TestCase):
         self.assertIn("mach_task_basic_info()", src)
         self.assertIn("sampledPeakResidentBytes", src)
         self.assertIn("physicalBytes / 16", src)
+        self.assertIn("return Int(min(UInt64(64 << 20), physicalCap))", src)
         self.assertIn("safetyReserveBytes", src)
         self.assertNotIn("defaultSafetyReserveBytes", src)
 
