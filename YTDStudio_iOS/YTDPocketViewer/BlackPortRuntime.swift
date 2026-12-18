@@ -54,10 +54,11 @@ struct BlackPortRuntime: Codable, Equatable {
         let ram = Int(d.physicalMemory >> 20)
         // iOS gives one app roughly half to two thirds of RAM; with the increased-memory entitlement about 60–70 %.
         // Without a measurement, 60 % of RAM is used (stated as an estimate in the UI).
-        var limit = ram * 60 / 100
-        if let a = d.availableProcessMemory { limit = max(limit, Int(a >> 20)) }
+        // YTD Studio's own process headroom is deliberately NOT used here: it is not a
+        // measurement of Black Port's separate runtime or GPU allocation.
+        let limit = ram * 60 / 100
         return BlackPortRuntime(limitMB: max(1024, limit), gpuReadsBC: d.supportsBC ?? false,
-                                source: "estimated from \(d.displayName) (\(ram) MB RAM) — calibrate with a game log for exact values")
+                                source: "estimated at 60% of \(d.displayName)'s \(ram) MB physical RAM — calibrate from a Black Port log or set the limit manually")
     }
 }
 
