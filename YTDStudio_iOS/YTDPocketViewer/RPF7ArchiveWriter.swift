@@ -206,9 +206,10 @@ enum RPF7ArchiveWriter {
                 let input = try FileHandle(forReadingFrom: file.input.sourceURL)
                 defer { try? input.close() }
                 var copied: UInt64 = 0
-                while true {
+                // One autorelease pool per chunk: on Darwin each FileHandle read is autoreleased.
+                while try rpfWriterPool({ () throws -> Bool in
                     var chunk = try input.read(upToCount: 1_048_576) ?? Data()
-                    if chunk.isEmpty { break }
+                    if chunk.isEmpty { return false }
                     if copied == 0, file.isResource, file.size >= 0xFF_FFFF {
                         // Large resources keep their real size in these header bytes.
                         for (index, shift) in [(7, 0), (14, 8), (5, 16), (2, 24)] { chunk[index] = UInt8(truncatingIfNeeded: file.size >> shift) }
@@ -216,7 +217,8 @@ enum RPF7ArchiveWriter {
                     copied += UInt64(chunk.count)
                     guard copied <= file.size else { throw WriterError.invalidFile("Source file changed while RPF7 was being built.") }
                     try output.write(contentsOf: chunk)
-                }
+                    return true
+                }) {}
                 guard copied == file.size else { throw WriterError.invalidFile("Source file changed size while RPF7 was being built.") }
                 let aligned = (output.offsetInFile + 511) & ~UInt64(511)
                 if aligned > output.offsetInFile {
@@ -267,4 +269,14 @@ private extension Data {
         guard count >= offset + 4 else { return 0 }
         return UInt32(self[offset]) | UInt32(self[offset+1]) << 8 | UInt32(self[offset+2]) << 16 | UInt32(self[offset+3]) << 24
     }
+}
+
+/// The writer is also built on its own (Tests/test_rpf7_reader_runtime.sh), so it keeps its own pool helper.
+@inline(__always)
+fileprivate func rpfWriterPool<T>(_ body: () throws -> T) rethrows -> T {
+    #if canImport(ObjectiveC)
+    return try autoreleasepool(invoking: body)
+    #else
+    return try body()
+    #endif
 }

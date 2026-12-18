@@ -290,10 +290,14 @@ final class ZipArchiveWriter {
             var packedBytes: UInt64 = 0
             do {
                 let s = try RawDeflateStream(deflating: true, level: 6)
-                while let c = try h.read(upToCount: chunkSize), !c.isEmpty {
+                // Each read is drained inside its own pool: on Darwin, FileHandle reads are autoreleased and would
+                // otherwise stay resident until the whole member is done (a 96 MB member grew the footprint by ~190 MB).
+                while try studioAutoreleasepool({ () throws -> Bool in
+                    guard let c = try h.read(upToCount: chunkSize), !c.isEmpty else { return false }
                     crc = ZipCRC.update(crc, c)
-                    try studioAutoreleasepool { try s.process(c, finish: false) { try t.write(contentsOf: $0); packedBytes += UInt64($0.count) } }
-                }
+                    try s.process(c, finish: false) { try t.write(contentsOf: $0); packedBytes += UInt64($0.count) }
+                    return true
+                }) {}
                 try s.process(Data(), finish: true) { try t.write(contentsOf: $0); packedBytes += UInt64($0.count) }
                 try t.close()
             } catch { try? t.close(); throw error }
@@ -303,7 +307,10 @@ final class ZipArchiveWriter {
             }
             try h.seek(toOffset: 0)
         } else {
-            while let c = try h.read(upToCount: chunkSize), !c.isEmpty { crc = ZipCRC.update(crc, c) }
+            while try studioAutoreleasepool({ () throws -> Bool in
+                guard let c = try h.read(upToCount: chunkSize), !c.isEmpty else { return false }
+                crc = ZipCRC.update(crc, c); return true
+            }) {}
             try h.seek(toOffset: 0)
         }
         try writeMember(path: path, method: 0, crc: crc, payload: nil, usize: UInt64(size), streamFrom: h)
@@ -320,7 +327,12 @@ final class ZipArchiveWriter {
         if zip64 { h += le16(1) + le16(16) + le64(usize) + le64(csize) }
         try put(h)
         if let payload { try put(payload) }
-        else if let src = streamFrom { while let c = try src.read(upToCount: 1 << 20), !c.isEmpty { try put(c) } }
+        else if let src = streamFrom {
+            while try studioAutoreleasepool({ () throws -> Bool in
+                guard let c = try src.read(upToCount: 1 << 20), !c.isEmpty else { return false }
+                try put(c); return true
+            }) {}
+        }
         records.append(Record(path: name, method: method, crc: crc, csize: csize, usize: usize, offset: offset))
     }
 

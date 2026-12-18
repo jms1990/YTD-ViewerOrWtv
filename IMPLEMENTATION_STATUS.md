@@ -193,6 +193,9 @@ All of these are fixed:
   - The Blood inspector lists a decal dictionary under its own category.
   - A truncated AWC is named as truncated.
   - A mod's folder name no longer marks every file in it as a weapon sound.
+  - The macOS CI run found that reads in the ZIP writer, RPF writer and SHA-256 fallback were autoreleased per member
+    on Darwin: a 96 MB export grew phys_footprint by about 190 MB. Each chunk is now read inside its own
+    autorelease pool. Linux has no autorelease, so it could not show this.
 - Test fixtures corrected:
   - an AWC stores its rate in 16 bits, so 64 kHz is the AWC case and 96 kHz is tested with WAV;
   - the blood fixture has 8 textures, not 9.

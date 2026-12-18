@@ -1570,8 +1570,13 @@ check(gov.currentState == .recovery && gov.warnings == 1 && purgedCaches >= 2, "
 Thread.sleep(forTimeInterval: 0.25)
 check(gov.currentState == .normal, "Recovery ends when the warning is old and memory is plentiful")
 let probe = MemoryProbe.snapshot()
+#if os(Linux)
 check(probe.physicalRAM > 0 && (probe.footprint ?? 0) > 0 && probe.availableToProcess == nil && probe.source.contains("Linux"),
       "real probe on Linux: resident set measured (\(MemoryGovernor.mb(probe.footprint ?? 0))), per-process availability reported as not measurable")
+#else
+check(probe.physicalRAM > 0 && (probe.footprint ?? 0) > 0 && probe.source.contains("phys_footprint"),
+      "real probe on Darwin: phys_footprint measured (\(MemoryGovernor.mb(probe.footprint ?? 0))), source \(probe.source)")
+#endif
 
 print("== Memory governor: simulated low memory during a real optimisation")
 MemoryGovernor.shared.setSampler { snap(limitMB: 2048, availMB: 120) }

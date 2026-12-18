@@ -51,7 +51,10 @@ enum StudioHash {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
         #else
         var h = PortableSHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { h.update(chunk) }
+        while try studioAutoreleasepool({ () throws -> Bool in
+            guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { return false }
+            h.update(chunk); return true
+        }) {}
         return h.hexDigest()
         #endif
     }
