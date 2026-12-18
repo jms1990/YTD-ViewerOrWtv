@@ -1,5 +1,5 @@
 import Foundation
-#if os(iOS)
+#if canImport(os)
 import os
 #endif
 #if canImport(CryptoKit)
