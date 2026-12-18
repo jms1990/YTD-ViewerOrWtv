@@ -452,11 +452,25 @@ enum ModIntelligence {
         let bloodTextures = all.flatMap { (mod, f) in (f.textures ?? []).filter { isDecalTexture(f.path, $0.name) && !isCompanionMap($0) }.map { (mod, f, $0) } }
         let bloodData = all.filter { isBloodData($0.1.path) }
         let ypt = all.filter { ($0.1.path as NSString).pathExtension.lowercased() == "ypt" }
-        guard !bloodTextures.isEmpty || !bloodData.isEmpty || profiles.contains(where: { $0.1.purpose == .blood }) else { return }
+        let groundDecals = bloodTextures.filter { item in
+            let path = item.1.path.lowercased(), name = item.2.name.lowercased()
+            return path.contains("decal") || ["splat", "pool", "ground", "impact", "fxdecal"].contains { name.contains($0) }
+        }
+        let bodyWounds = bloodTextures.filter { item in
+            let path = item.1.path.lowercased(), name = item.2.name.lowercased()
+            return ["wound", "bullet", "body", "hit"].contains { path.contains($0) || name.contains($0) }
+        }
+        guard !bloodTextures.isEmpty || !bloodData.isEmpty || !ypt.isEmpty || profiles.contains(where: { $0.1.purpose == .blood }) else { return }
         var c: [BloodFXCheck] = []
         c.append(bloodTextures.isEmpty
-            ? .init(name: "Blood / decal textures present", status: .warning, detail: "No decal texture in the import: the mod relies on the game's own textures (or on another mod).")
-            : .init(name: "Blood / decal textures present", status: .pass, detail: "\(bloodTextures.count) decal texture(s) in \(Set(bloodTextures.map { $0.1.path }).count) dictionary/ies."))
+            ? .init(name: "Blood / decal textures present", status: .warning, detail: "No blood/decal texture was identified in the import; the mod may depend on base-game assets or a companion mod.")
+            : .init(name: "Blood / decal textures present", status: .pass, detail: "\(bloodTextures.count) candidate texture(s) in \(Set(bloodTextures.map { $0.1.path }).count) dictionary/ies. Names are heuristic evidence, not proof the game draws them."))
+        c.append(groundDecals.isEmpty
+            ? .init(name: "Ground splatter / decal textures", status: .warning, detail: "No clearly named ground-decal or splatter texture was identified. Body-wound textures alone do not establish that ground decals are present.")
+            : .init(name: "Ground splatter / decal textures", status: .pass, detail: "\(groundDecals.count) candidate ground/decal texture(s): " + groundDecals.prefix(8).map { $0.2.name }.joined(separator: ", ")))
+        c.append(bodyWounds.isEmpty
+            ? .init(name: "Body wound textures", status: .warning, detail: "No clearly named body-wound texture was identified.")
+            : .init(name: "Body wound textures", status: .pass, detail: "\(bodyWounds.count) candidate wound texture(s)."))
         let broken = all.filter { $0.1.openError != nil && ([.textureDictionary, .modelWithTextures, .package, .archive].contains($0.1.category) || isBloodData($0.1.path)) }
         let missingSrc = all.reduce(0) { $0 + ($1.1.oivMissingSources ?? 0) }
         c.append(broken.isEmpty && missingSrc == 0
@@ -471,8 +485,9 @@ enum ModIntelligence {
         let dataTex = rep.edges.filter { $0.kind == .dataTexture }.count
         let dataFx = rep.edges.filter { $0.kind == .dataEffect }.count
         c.append(bloodData.isEmpty ? .init(name: "Data references resolve", status: .notApplicable, detail: "No blood/vfx data file (bloodfx.dat, decals.dat, vfx*.dat) in the import.")
-            : .init(name: "Data references resolve", status: .pass,
-                    detail: "\(dataTex) texture and \(dataFx) particle-effect reference(s) from \(bloodData.count) data file(s) resolve inside the import. \(rep.externalNames.count) other effect/decal name(s) refer to the game's own assets (not checkable here)."))
+            : (rep.externalNames.isEmpty
+               ? .init(name: "Data references resolve", status: .pass, detail: "\(dataTex) texture and \(dataFx) particle-effect link(s) were found inside the imported files.")
+               : .init(name: "External game-effect references", status: .warning, detail: "\(rep.externalNames.count) effect/decal name(s) are not supplied by this import and may rely on Black Port's base-game resource registry. They cannot be verified by static file inspection.")))
         c.append(ypt.isEmpty ? .init(name: "Particle effects", status: .notApplicable, detail: "No .ypt particle file in the import; the game's own particles are used.")
             : .init(name: "Particle effects", status: ypt.allSatisfy { $0.1.openError == nil } ? .pass : .fail,
                     detail: "\(ypt.count) particle file(s): " + ypt.map { "\($0.1.path) (\(($0.1.textures ?? []).count) texture(s))" }.joined(separator: ", ")))
