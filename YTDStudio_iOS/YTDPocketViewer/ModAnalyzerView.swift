@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// User-adjustable processing defaults, shared by the Mod Analyzer and the settings screen.
@@ -243,6 +244,12 @@ struct ModAnalyzerView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); releaseSource(); dismiss() } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                if busy {
+                    cancel.set()
+                    status = "iOS memory warning — stopping at the next safe checkpoint. Your original is unchanged."
+                }
             }
             .alert("Mod Analyzer", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
