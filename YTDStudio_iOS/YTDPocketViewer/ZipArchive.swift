@@ -268,15 +268,23 @@ final class ZipArchiveWriter {
         try writeMember(path: path, method: 0, crc: crc, payload: data, usize: UInt64(data.count))
     }
 
-    /// Adds a file from disk. Files over 64 MiB are stored (streamed) to keep memory bounded.
+    /// Adds files using a small, pressure-aware in-memory threshold. Larger files are CRC-scanned
+    /// and copied to the ZIP in bounded chunks; they are stored rather than DEFLATE-compressed because
+    /// the current streaming writer has no streaming compressor. This avoids mapping 10s of MiB per member.
     func add(path: String, file: URL, compress: Bool = true) throws {
         let size = StudioFiles.size(file)
         guard size >= 0 else { throw ZipError.invalid("cannot read \(file.lastPathComponent)") }
-        if size <= 64 << 20 { return try add(path: path, data: try Data(contentsOf: file, options: .mappedIfSafe), compress: compress) }
         guard StudioFiles.isSafeRelativePath(path) else { throw ZipError.unsafePath(path) }
+        let inMemoryLimit = min(4 << 20, max(64 << 10, StudioMemory.maxInMemoryResourceBytes))
+        if size <= inMemoryLimit {
+            return try add(path: path, data: try Data(contentsOf: file), compress: compress)
+        }
         let h = try FileHandle(forReadingFrom: file); defer { try? h.close() }
         var crc: UInt32 = 0
-        while let c = try h.read(upToCount: 1 << 20), !c.isEmpty { crc = ZipCRC.update(crc, c) }
+        let chunkSize = StudioMemory.ioChunkBytes
+        while let c = try h.read(upToCount: chunkSize), !c.isEmpty {
+            crc = ZipCRC.update(crc, c)
+        }
         try h.seek(toOffset: 0)
         try writeMember(path: path, method: 0, crc: crc, payload: nil, usize: UInt64(size), streamFrom: h)
     }
