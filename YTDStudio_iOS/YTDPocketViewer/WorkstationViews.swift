@@ -67,6 +67,10 @@ struct StorageManagerView: View {
     private var totalsSection: some View {
         Section {
             LabeledContent("Used by YTD Studio", value: fileSize(report.totalBytes))
+            if let resident = StudioMemory.currentResidentBytes {
+                LabeledContent("YTD Studio current RAM", value: fileSize(Int64(resident)))
+                LabeledContent("Sampled peak RAM", value: fileSize(Int64(StudioMemory.sampledPeakResidentBytes)))
+            }
             if let headroom = StudioMemory.availableProcessBytes {
                 LabeledContent("YTD Studio process headroom", value: fileSize(Int64(headroom)))
                 LabeledContent("Adaptive safety reserve", value: fileSize(Int64(StudioMemory.safetyReserveBytes)))
