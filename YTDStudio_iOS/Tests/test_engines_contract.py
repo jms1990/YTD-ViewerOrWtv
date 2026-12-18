@@ -63,6 +63,13 @@ class EngineContract(unittest.TestCase):
         self.assertIn("StudioMemory.ioChunkBytes", src)
         self.assertIn("streamFrom: h", src)
 
+    def test_blood_fx_warnings_cannot_be_reported_as_passed(self):
+        src = (SRC / "ModIntelligence.swift").read_text()
+        self.assertIn("$0.status == .fail || $0.status == .warning", src)
+        self.assertIn("Ground splatter / decal textures", src)
+        self.assertIn("Body wound textures", src)
+        self.assertIn("External game-effect references", src)
+
     def test_memory_warnings_stop_active_jobs_at_safe_checkpoints(self):
         for name in ["ModAnalyzerView.swift", "BlackPortView.swift"]:
             src = (SRC / name).read_text()
