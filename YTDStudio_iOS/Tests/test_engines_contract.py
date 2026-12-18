@@ -48,5 +48,27 @@ class EngineContract(unittest.TestCase):
         for bad in ["Process(", "NSTask", "system(", "posix_spawn"]:
             self.assertNotIn(bad, src)
 
+    def test_export_builder_uses_streaming_zip_writer(self):
+        src = (SRC / "ModOptimizerView.swift").read_text()
+        builder = src[src.index("enum ModExportBuilder {"):src.index("// MARK: History")]
+        self.assertIn("ZipArchiveWriter(creating: zip)", builder)
+        self.assertIn("writer.add(path: relative, file: file", builder)
+        self.assertIn("ZipArchiveReader(url: completed)", builder)
+        self.assertNotIn("zipItem(at:", builder)
+        self.assertIn("return only", builder)
+
+    def test_zip_file_writer_uses_bounded_adaptive_chunks(self):
+        src = (SRC / "ZipArchive.swift").read_text()
+        self.assertIn("StudioMemory.maxInMemoryResourceBytes", src)
+        self.assertIn("StudioMemory.ioChunkBytes", src)
+        self.assertIn("streamFrom: h", src)
+
+    def test_memory_reserve_is_device_adaptive(self):
+        src = (SRC / "StudioPlatform.swift").read_text()
+        self.assertIn("os_proc_available_memory()", src)
+        self.assertIn("physicalBytes / 16", src)
+        self.assertIn("safetyReserveBytes", src)
+        self.assertNotIn("defaultSafetyReserveBytes", src)
+
 if __name__ == "__main__":
     unittest.main()
