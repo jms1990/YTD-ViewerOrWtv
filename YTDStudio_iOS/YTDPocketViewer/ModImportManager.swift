@@ -357,7 +357,7 @@ enum ImportStager {
                 // Content-addressed staging: opening the same file repeatedly reuses its verified
                 // app-owned copy instead of creating another multi-GB Inbox/<UUID> duplicate.
                 let digest = try StudioHash.sha256Hex(of: readable)
-                let dir = inboxRoot.appendingPathComponent("\(digest)-\(name)", isDirectory: true)
+                let dir = inboxRoot.appendingPathComponent(digest, isDirectory: true)
                 let target = dir.appendingPathComponent(name)
                 if fm.fileExists(atPath: target.path),
                    StudioFiles.size(target) == Int64(size),
