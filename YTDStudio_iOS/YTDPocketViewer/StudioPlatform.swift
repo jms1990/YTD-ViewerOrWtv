@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 #if canImport(os)
 import os
 #endif
@@ -89,6 +92,38 @@ enum StudioFiles {
 /// Process-wide memory facts used to choose safe limits. Values come from the OS, nothing is invented.
 enum StudioMemory {
     static var physicalBytes: UInt64 { ProcessInfo.processInfo.physicalMemory }
+
+    private static let peakLock = NSLock()
+    private static var sampledPeakResident: UInt64 = 0
+
+    /// Current resident footprint of this process, when the Darwin task API is available.
+    static var currentResidentBytes: UInt64? {
+        #if canImport(Darwin)
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        let bytes = UInt64(info.resident_size)
+        peakLock.lock()
+        sampledPeakResident = max(sampledPeakResident, bytes)
+        peakLock.unlock()
+        return bytes
+        #else
+        return nil
+        #endif
+    }
+
+    /// Highest resident footprint sampled by YTD Studio during this process lifetime (not kernel-recorded peak).
+    static var sampledPeakResidentBytes: UInt64 {
+        _ = currentResidentBytes
+        peakLock.lock()
+        defer { peakLock.unlock() }
+        return sampledPeakResident
+    }
 
     /// Additional bytes this process can currently allocate before reaching its OS process limit.
     /// This is not system-wide free RAM, another process's footprint, or the game's GPU allocation.
