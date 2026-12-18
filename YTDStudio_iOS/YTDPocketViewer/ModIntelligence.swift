@@ -176,7 +176,7 @@ struct ModIntelligenceReport {
     var externalNames: [String: [String]] = [:]
     var declaredGraphics = 0
 
-    var bloodFXPassed: Bool { !bloodFX.isEmpty && !bloodFX.contains { $0.status == .fail } }
+    var bloodFXPassed: Bool { !bloodFX.isEmpty && !bloodFX.contains { $0.status == .fail || $0.status == .warning } }
     var errors: Int { diagnostics.filter { $0.severity == .error }.count }
     var warnings: Int { diagnostics.filter { $0.severity == .warning }.count }
 }
