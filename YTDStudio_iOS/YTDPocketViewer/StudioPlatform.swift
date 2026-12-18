@@ -142,6 +142,17 @@ enum StudioMemory {
         if remaining < 128 << 20 { return "Caution" }
         return "Normal"
     }
+
+    /// Fails safely before expensive work when iOS reports that the process is at its reserve.
+    /// If the API is unavailable, callers continue with conservative per-resource limits instead.
+    static func requireHeadroom(for stage: String) throws {
+        guard let available = availableProcessBytes else { return }
+        guard available > safetyReserveBytes else {
+            let availableMB = available / (1 << 20)
+            let reserveMB = safetyReserveBytes / (1 << 20)
+            throw YTDError("YTD Studio paused before \\(stage): iOS reports only \\(availableMB) MB of process headroom, below the adaptive \\(reserveMB) MB safety reserve. Close other apps or wait for memory pressure to clear, then retry. Your source files were not changed.")
+        }
+    }
 }
 
 /// `autoreleasepool` only exists where the Objective-C runtime does; elsewhere it is a no-op.
