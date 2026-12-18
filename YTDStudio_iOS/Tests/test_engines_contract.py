@@ -63,6 +63,12 @@ class EngineContract(unittest.TestCase):
         self.assertIn("StudioMemory.ioChunkBytes", src)
         self.assertIn("streamFrom: h", src)
 
+    def test_legacy_optimizer_checks_headroom_and_memory_warnings(self):
+        src = (SRC / "ModOptimizerView.swift").read_text()
+        self.assertIn('requireHeadroom(for: "starting mod optimization")', src)
+        self.assertIn("UIApplication.didReceiveMemoryWarningNotification", src)
+        self.assertIn("model.cancelRun()", src)
+
     def test_blood_fx_warnings_cannot_be_reported_as_passed(self):
         src = (SRC / "ModIntelligence.swift").read_text()
         self.assertIn("$0.status == .fail || $0.status == .warning", src)
