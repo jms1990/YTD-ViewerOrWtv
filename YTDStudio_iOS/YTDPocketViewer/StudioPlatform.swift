@@ -179,7 +179,7 @@ enum StudioMemory {
     }
 
     static var pressureDescription: String {
-        guard let available = availableProcessBytes else { return "Unavailable" }
+        guard availableProcessBytes != nil else { return "Unavailable" }
         let remaining = safeAdditionalWorkBytes() ?? 0
         if remaining == 0 { return "Critical" }
         if remaining < 32 << 20 { return "Low" }
@@ -194,7 +194,7 @@ enum StudioMemory {
         guard available > safetyReserveBytes else {
             let availableMB = available / (1 << 20)
             let reserveMB = safetyReserveBytes / (1 << 20)
-            throw YTDError("YTD Studio paused before \\(stage): iOS reports only \\(availableMB) MB of process headroom, below the adaptive \\(reserveMB) MB safety reserve. Close other apps or wait for memory pressure to clear, then retry. Your source files were not changed.")
+            throw YTDError("YTD Studio paused before \(stage): iOS reports only \(availableMB) MB of process headroom, below the adaptive \(reserveMB) MB safety reserve. Close other apps or wait for memory pressure to clear, then retry. Your source files were not changed.")
         }
     }
 }
