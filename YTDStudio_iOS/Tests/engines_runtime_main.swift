@@ -1452,6 +1452,11 @@ let bpPlanIdx = PortOIVResolver.plan(bpPkg, index: bpIndex)
 check(bpPlanIdx.contains { $0.gamePath.lowercased().hasSuffix("ptfx.rpf/ptfx_blood.ypt") && $0.status == .loads }
       && bpPlanIdx.contains { $0.gamePath.lowercased().hasSuffix("ped_damage_wounds.ytd") && $0.status == .ignored && $0.message.contains("new files") },
       "game file index: replacements confirmed, a brand-new file inside an archive reported as not loaded")
+// "@" lines in the port's index are files inside archives within archives: present in the game, but not replaceable.
+let atIndex = PortGameIndex.parse("# game file index v1 1.0.0\n@x64/data/effects/ptfx.rpf/ptfx_blood.ypt\n")
+check(atIndex.contains("x64/data/effects/ptfx.rpf/ptfx_blood.ypt") && atIndex.isNested("x64/data/effects/ptfx.rpf/ptfx_blood.ypt")
+      && PortOIVResolver.plan(bpPkg, index: atIndex).contains { $0.gamePath.lowercased().hasSuffix("ptfx.rpf/ptfx_blood.ypt") && $0.status == .ignored && $0.message.contains("archive within an archive") },
+      "game file index: an \"@\" entry (archive inside an archive) is reported as not replaceable, not as loading")
 let bpPortRep = try IOSPortCompatibility.check(bpOIV)
 check(bpPortRep.findings.contains { $0.level == .ignored && $0.path.contains("core_blood.ypt") }, "the iOS port check now includes the OIV operations it would leave out")
 let bpProfile = try ModIntegrity.profile(bpOIV, options: UniversalModEngine.Options(), deep: true)

@@ -23,17 +23,22 @@ struct OIVInstallItem: Identifiable, Codable {
 /// "# game file index v1 …" then one "archive/path/inside" per line.
 struct PortGameIndex {
     var paths: Set<String> = []
+    /// Lines starting with "@": files in archives inside other archives, which the port's mod loader can't change yet
+    /// (EngineHost.c, pg_index_walk). They exist in the game, but a mod can't replace them.
+    var nestedPaths: Set<String> = []
     var version = ""
     static func parse(_ text: String) -> PortGameIndex {
         var i = PortGameIndex()
         for line in text.split(whereSeparator: \.isNewline) {
             if line.hasPrefix("#") { if line.hasPrefix("# game file index") { i.version = String(line.dropFirst(18)) }; continue }
             let p = line.trimmingCharacters(in: .whitespaces).lowercased()
-            if !p.isEmpty { i.paths.insert(p.hasPrefix("@") ? String(p.dropFirst()) : p) }
+            guard !p.isEmpty else { continue }
+            if p.hasPrefix("@") { let q = String(p.dropFirst()); i.paths.insert(q); i.nestedPaths.insert(q) } else { i.paths.insert(p) }
         }
         return i
     }
     func contains(_ gamePath: String) -> Bool { paths.contains(gamePath.lowercased()) }
+    func isNested(_ gamePath: String) -> Bool { nestedPaths.contains(gamePath.lowercased()) }
 }
 
 enum PortOIVResolver {
@@ -58,7 +63,7 @@ enum PortOIVResolver {
             case .unsupported:
                 return item(.ignored, "Operation the port's installer doesn't apply: \(op.detail)")
             case .add:
-                if rpfLevels >= 2 { return item(.ignored, "Inside an archive within an archive (\(game)): the port doesn't load files there yet.") }
+                if rpfLevels >= 2 || index?.isNested(game) == true { return item(.ignored, "Inside an archive within an archive (\(game)): the port doesn't load files there yet.") }
                 if rpfLevels == 1 {
                     if let index {
                         return index.contains(game) ? item(.loads, "Replaces a file the game has (checked against the game's file index).")

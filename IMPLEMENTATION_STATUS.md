@@ -52,6 +52,27 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 14 — "fix Blood of the Fallen fully": what the port's source allows
+
+The port's mod loader (HoopersSkyy gta5-ios-port, MIT, `app/Source/NativeAssets.m`, `EngineHost.c`,
+`Scripts/prepare_mod_archives.py`) was read again for routes YTD Studio could use to make blocked blood files load.
+- A file inside an archive within an archive (for example a DLC pack's `ptfx.rpf/core_blood.ypt`) is skipped by the
+  loader ("inside an archive within an archive; not supported yet").
+- The only alternative is to replace the whole inner `ptfx.rpf` as one file inside the pack. That needs the game's own
+  `ptfx.rpf`, which is NG/AES-encrypted. YTD Studio has no key and doesn't bypass encryption, and a `ptfx.rpf`
+  containing only the mod's file would remove every other effect in it. **Not done.**
+- A brand-new file inside a game archive (for example a new `peddamage.rpf` texture) is not supported by the port.
+  **Can't be fixed from YTD Studio.**
+- OPEN archives (OpenIV's, and the ones YTD Studio writes) are read: the port's AES wrapper skips them.
+  Unencrypted (key 0) archives stop the game; YTD Studio never writes those.
+- The port's default graphics preset passes `-particleQuality=0`. This is a port setting, not a file setting.
+- Fixed: "@" lines in the port's game-file index (files in archives inside archives) were read as replaceable. They
+  are now reported as not loaded. Test added; engines 496/0.
+
+**Still not fixed: Blood of the Fallen.** Without the mod's own files and the port's log after installing it, the
+cause can't be confirmed. Exact next task: import the real OIV in Black Port runtime with the game-file index, and
+read which blood files the plan marks as not loaded.
+
 ## Session 13 — memory crashes, export/storage, audio (gun sounds), OIV preview, capability registry
 
 **Merged, not overwritten.** While this session worked, 38 commits by jms1990 landed on the same branch, up to
