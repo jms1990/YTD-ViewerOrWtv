@@ -554,34 +554,41 @@ enum ModExportBuilder {
         return out
     }
 
-    /// One optimized file → that file, same name and extension. Several → ZIP, re-opened to verify
-    /// every file was archived. Never returns an empty or partial file.
+    /// One optimized file is shared in place (no second full-size copy). Multiple files are
+    /// assembled by the bounded-memory ZIP writer, then reopened and CRC-verified before sharing.
     static func build(from optimizedRoot: URL, tag: String) throws -> URL {
         let fm = FileManager.default
         guard fm.fileExists(atPath: optimizedRoot.path) else { throw EngineError("There is no optimized output to export.") }
         let files = try regularFiles(under: optimizedRoot)
         guard !files.isEmpty else { throw EngineError("The optimized output folder is empty, so there is nothing to export.") }
-        let dir = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Export-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
         if files.count == 1, let only = files.first {
-            let dest = dir.appendingPathComponent(only.lastPathComponent)
-            try fm.copyItem(at: only, to: dest)
-            guard ModDocumentExporter.fileSize(dest) > 0 else { throw EngineError("The optimized file is empty. Nothing was exported.") }
-            return dest
+            guard ModDocumentExporter.fileSize(only) > 0 else { throw EngineError("The optimized file is empty. Nothing was exported.") }
+            return only
         }
 
-        let zip = dir.appendingPathComponent("YTDStudio-Optimized-\(tag).zip")
-        try fm.zipItem(at: optimizedRoot, to: zip, shouldKeepParent: false, compressionMethod: .deflate)
-        guard ModDocumentExporter.fileSize(zip) > 0 else { throw EngineError("The ZIP was created empty. Nothing was exported.") }
-        guard let archive = try? Archive(url: zip, accessMode: .read) else {
-            throw EngineError("The ZIP could not be re-opened for verification.")
+        let dir = fm.temporaryDirectory.appendingPathComponent("YTDStudio-Export-\\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let zip = dir.appendingPathComponent("YTDStudio-Optimized-\\(tag).zip")
+        do {
+            let writer = try ZipArchiveWriter(creating: zip)
+            for file in files {
+                let relative = String(file.path.dropFirst(optimizedRoot.path.hasSuffix("/") ? optimizedRoot.path.count : optimizedRoot.path.count + 1))
+                guard StudioFiles.isSafeRelativePath(relative) else { throw ZipError.unsafePath(relative) }
+                try writer.add(path: relative, file: file, compress: true)
+            }
+            let completed = try writer.finish()
+            guard ModDocumentExporter.fileSize(completed) > 0 else { throw EngineError("The ZIP was created empty. Nothing was exported.") }
+            let archive = try ZipArchiveReader(url: completed)
+            let archived = archive.entries.filter { !$0.isDirectory }
+            guard archived.count == files.count else {
+                throw EngineError("ZIP verification failed: \\(archived.count) of \\(files.count) files were archived.")
+            }
+            return completed
+        } catch {
+            try? fm.removeItem(at: dir)
+            throw error
         }
-        let archived = archive.filter { $0.type == .file }.count
-        guard archived == files.count else {
-            throw EngineError("ZIP verification failed: \(archived) of \(files.count) files were archived.")
-        }
-        return zip
     }
 }
 
