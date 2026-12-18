@@ -81,7 +81,8 @@ class ExportContract(unittest.TestCase):
 
     def test_single_output_keeps_name_and_extension(self):
         self.assertIn("if files.count == 1, let only = files.first", self.view)
-        self.assertIn("dir.appendingPathComponent(only.lastPathComponent)", self.view)
+        self.assertIn("ModDocumentExporter.fileSize(only) > 0", self.view)
+        self.assertIn("return only", self.view)
 
     def test_results_screen_offers_save_and_share(self):
         self.assertIn('SaveToFilesButton(title: "Save to Files…"', self.view)
