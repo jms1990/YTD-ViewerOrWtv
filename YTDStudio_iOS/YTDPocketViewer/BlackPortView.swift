@@ -84,7 +84,7 @@ struct BlackPortView: View {
             Stepper("Skip largest mip from \(runtime.bigMipSkipSide == 0 ? "off" : "\(runtime.bigMipSkipSide)²")", value: $runtime.bigMipSkipSide, in: 0...4096, step: 256).font(.footnote)
             Toggle("Lite build (skips the largest level above 128²)", isOn: $runtime.lite).font(.footnote)
             Stepper("Resources loading at once: \(runtime.concurrentLoads)", value: $runtime.concurrentLoads, in: 1...8).font(.footnote)
-            Text("Game reserve \(BlackPortRuntime.gameReserveMB) MB • engine video memory \(runtime.engineVideoMemoryMB) MB • texture headroom \(runtime.textureHeadroomMB) MB • \(runtime.source)")
+            Text("Game reserve \(BlackPortRuntime.gameReserveMB) MB • modeled texture ceiling \(runtime.engineVideoMemoryMB) MB (not free memory) • \(runtime.source)")
                 .font(.caption2).foregroundStyle(.secondary)
             Button("Estimate again from this device") { runtime = BlackPortRuntime.estimated() }.font(.footnote)
             Button { importIndex() } label: { Label(gameIndex == nil ? "Import the game's file index (optional)" : "Game file index: \(gameIndex!.paths.count) files", systemImage: "list.bullet.rectangle") }
