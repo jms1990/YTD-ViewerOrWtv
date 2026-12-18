@@ -63,6 +63,13 @@ class EngineContract(unittest.TestCase):
         self.assertIn("StudioMemory.ioChunkBytes", src)
         self.assertIn("streamFrom: h", src)
 
+    def test_staged_imports_are_content_addressed(self):
+        src = (SRC / "ModImportManager.swift").read_text()
+        stage = src[src.index("enum ImportStager {"):src.index("// MARK: -", src.index("enum ImportStager {") + 1)]
+        self.assertIn("StudioHash.sha256Hex(of: readable)", stage)
+        self.assertIn("appendingPathComponent(digest", stage)
+        self.assertIn("StudioHash.sha256Hex(of: target)", stage)
+
     def test_memory_reserve_is_device_adaptive(self):
         src = (SRC / "StudioPlatform.swift").read_text()
         self.assertIn("os_proc_available_memory()", src)
