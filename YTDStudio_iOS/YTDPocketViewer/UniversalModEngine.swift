@@ -217,6 +217,7 @@ enum UniversalModEngine {
     // MARK: Analysis
 
     static func analyze(_ input: URL, options: Options = Options(), cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> ModAnalysisReport {
+        try StudioMemory.requireHeadroom(for: "starting analysis")
         let scoped = input.startAccessingSecurityScopedResource()
         defer { if scoped { input.stopAccessingSecurityScopedResource() } }
         let work = try StudioFiles.makeWorkDirectory("ModAnalysis")
@@ -233,6 +234,7 @@ enum UniversalModEngine {
         let allNames = Set(files.map { ($0.path as NSString).lastPathComponent.lowercased() })
         for f in files {
             if cancel.isSet { throw ZipError.cancelled }
+            try StudioMemory.requireHeadroom(for: "analysing \(f.path)")
             progress("Analysing \(f.path)")
             report.files += try studioAutoreleasepool { try analyzeFile(f, options: options, availableFiles: allNames, work: work, cancel: cancel, depth: 0, notes: &report.notes) }
         }
@@ -616,6 +618,7 @@ enum UniversalModEngine {
     }
 
     static func optimizeOnce(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
+        try StudioMemory.requireHeadroom(for: "starting optimization")
         let scoped = input.startAccessingSecurityScopedResource()
         defer { if scoped { input.stopAccessingSecurityScopedResource() } }
         let fm = FileManager.default
@@ -642,6 +645,7 @@ enum UniversalModEngine {
         options.onStage?(.optimizing)
         for f in files {
             if cancel.isSet { throw ZipError.cancelled }
+            try StudioMemory.requireHeadroom(for: "optimising \(f.path)")
             let dst = staged.appendingPathComponent(f.path)
             try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             result.inputBytes += StudioFiles.size(f.url)
