@@ -21,8 +21,8 @@ class EngineContract(unittest.TestCase):
         for e in ENGINES:
             src = (SRC / f"{e}.swift").read_text()
             imports = set(re.findall(r"^import (\w+)", src, re.M))
-            self.assertTrue(imports <= {"Foundation", "FoundationXML", "CryptoKit", "UIKit"}, (e, imports))
-            if "UIKit" in imports or "CryptoKit" in imports:
+            self.assertTrue(imports <= {"Foundation", "FoundationXML", "CryptoKit", "UIKit", "os"}, (e, imports))
+            if "UIKit" in imports or "CryptoKit" in imports or "os" in imports:
                 self.assertIn("#if canImport(", src, e)
 
     def test_ui_reaches_engines(self):
