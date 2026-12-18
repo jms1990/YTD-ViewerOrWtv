@@ -151,7 +151,16 @@ enum StudioMemory {
     /// Largest individual resource allowed to inflate fully in RAM; adapts to live headroom.
     static var maxInMemoryResourceBytes: Int {
         let physicalCap = max(UInt64(4 << 20), min(UInt64(128 << 20), physicalBytes / 48))
-        guard let available = safeAdditionalWorkBytes() else { return Int(min(UInt64(16 << 20), physicalCap)) }
+        guard let available = safeAdditionalWorkBytes() else {
+            #if os(iOS)
+            // On iOS, if the process-headroom API is unavailable, stay deliberately small.
+            return Int(min(UInt64(16 << 20), physicalCap))
+            #else
+            // Desktop/Linux engine tests are not running under the iOS app limit. Keep a bounded
+            // 64 MiB cap so realistic synthetic resource fixtures can exercise the real parser.
+            return Int(min(UInt64(64 << 20), physicalCap))
+            #endif
+        }
         return Int(min(physicalCap, max(UInt64(1 << 20), available / 8)))
     }
 
