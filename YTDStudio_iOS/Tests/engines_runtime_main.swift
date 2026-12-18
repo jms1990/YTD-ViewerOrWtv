@@ -1521,5 +1521,242 @@ check(logCaps.matched.contains { $0.hasSuffix("fxdecal.ytd") } && logCaps.caps[w
       "log feedback: only the blamed files get smaller caps (never below the floor); working assets are left alone")
 check(PortLogParser.parse("EXC_RESOURCE RESOURCE_TYPE_MEMORY (limit=3072 MB)\nzstd: not enough memory").findings.filter { $0.kind == .outOfMemory }.count == 2, "log: out-of-memory crash lines recognised")
 
+// MARK: Memory controller, diagnostics, crash reports (synthetic measurements; no device)
+print("== Memory governor: states, headroom, admission, safe pause")
+func snap(limitMB: UInt64, availMB: UInt64) -> MemorySnapshot {
+    MemorySnapshot(physicalRAM: 8 << 30, availableToProcess: availMB << 20, footprint: (limitMB - availMB) << 20, kernelPeak: nil, source: "test")
+}
+let gov = MemoryGovernor(policy: MemoryPolicy())
+check(gov.policy.headroom(limit: 3072 << 20) == UInt64(Double(3072 << 20) * 0.15) && gov.policy.headroom(limit: 6144 << 20) == UInt64(Double(6144 << 20) * 0.15)
+      && gov.policy.headroom(limit: 600 << 20) == 150 << 20, "headroom scales with this device's limit (15 %, at least 150 MB), not a fixed 600 MB")
+check(gov.state(for: snap(limitMB: 3072, availMB: 2500)) == .normal && gov.state(for: snap(limitMB: 3072, availMB: 1300)) == .caution
+      && gov.state(for: snap(limitMB: 3072, availMB: 700)) == .low && gov.state(for: snap(limitMB: 3072, availMB: 200)) == .critical,
+      "states from measured availability: Normal → Caution → Low → Critical")
+check(MemoryState.normal.concurrency == 2 && MemoryState.low.concurrency == 1 && MemoryState.critical.concurrency == 0
+      && MemoryState.low.chunkBytes < MemoryState.normal.chunkBytes, "lower states reduce concurrency and chunk size")
+gov.setSampler { snap(limitMB: 3072, availMB: 2500) }
+check(gov.admit(.texture(width: 4096, height: 4096, storedBytes: 22 << 20)) == .proceed(concurrency: 2, chunkBytes: 8 << 20), "a 4096² texture is admitted when memory is plentiful")
+gov.setSampler { snap(limitMB: 3072, availMB: 500) }
+if case .wait = gov.admit(.resource(inflatedBytes: 300 << 20)) { check(true, "a 600 MB job waits when only 500 MB is available") } else { check(false, "a 600 MB job waits when only 500 MB is available") }
+if case .refuse = gov.admit(OperationEstimate(label: "huge", peakBytes: 4 << 30)) { check(true, "a job larger than the whole limit is refused with an explanation") } else { check(false, "huge job refused") }
+check(gov.admit(.streamed("copy", chunk: 1 << 20)) == .proceed(concurrency: 1, chunkBytes: 1 << 20), "streamed work still runs in Low memory, one at a time, with 1 MB chunks")
+// Safe pause: caches purged first, then the job continues when memory recovers.
+var purgedCaches = 0
+let recovering = AtomicFlag()
+gov.registerPurger("test") { purgedCaches += 1 }
+var calls = 0
+gov.setSampler { calls += 1; return calls < 6 ? snap(limitMB: 3072, availMB: 400) : snap(limitMB: 3072, availMB: 2400) }
+var pauses: [String] = []
+let resumed = try gov.waitUntilAdmitted(.resource(inflatedBytes: 200 << 20), timeout: 5, interval: 0.01) { pauses.append($0) }
+check(purgedCaches == 1 && !pauses.isEmpty && pauses[0].contains("Safe pause") && resumed.concurrency >= 1, "safe pause: caches released, work waits, then resumes when memory is back (\(pauses.count) pause sample(s))")
+_ = recovering
+gov.setSampler { snap(limitMB: 3072, availMB: 300) }
+expectThrows("safe pause stops safely after its timeout") { _ = try gov.waitUntilAdmitted(.resource(inflatedBytes: 200 << 20), timeout: 0.1, interval: 0.01) }
+let cancelledFlag = CancelFlag(); cancelledFlag.set()
+expectThrows("safe pause honours cancel") { _ = try gov.waitUntilAdmitted(.resource(inflatedBytes: 200 << 20), cancel: cancelledFlag, timeout: 5, interval: 0.01) }
+// Memory warning → Recovery, then back to Normal.
+gov.setSampler { snap(limitMB: 3072, availMB: 2500) }
+gov.recoveryInterval = 0.2
+gov.noteMemoryWarning(source: "test warning")
+check(gov.currentState == .recovery && gov.warnings == 1 && purgedCaches >= 2, "memory warning: caches released, Recovery state (one job at a time)")
+Thread.sleep(forTimeInterval: 0.25)
+check(gov.currentState == .normal, "Recovery ends when the warning is old and memory is plentiful")
+let probe = MemoryProbe.snapshot()
+check(probe.physicalRAM > 0 && (probe.footprint ?? 0) > 0 && probe.availableToProcess == nil && probe.source.contains("Linux"),
+      "real probe on Linux: resident set measured (\(MemoryGovernor.mb(probe.footprint ?? 0))), per-process availability reported as not measurable")
+
+print("== Memory governor: simulated low memory during a real optimisation")
+MemoryGovernor.shared.setSampler { snap(limitMB: 2048, availMB: 120) }
+MemoryGovernor.shared.pauseTimeout = 0.2
+let lowSHA = try StudioHash.sha256Hex(of: bpOIV)
+var lowErr = ""
+do { _ = try UniversalModEngine.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("lowmem"), options: bpBase) } catch { lowErr = error.localizedDescription }
+let lowSHA2 = try StudioHash.sha256Hex(of: bpOIV)
+check(lowErr.contains("waiting for memory") && lowSHA2 == lowSHA
+      && ((try? FileManager.default.contentsOfDirectory(atPath: tmp.appendingPathComponent("lowmem").path)) ?? []).isEmpty,
+      "critical memory: the job pauses, then stops safely — no partial export, original untouched (\(lowErr.prefix(90))…)")
+MemoryGovernor.shared.setSampler(MemoryProbe.snapshot)
+MemoryGovernor.shared.pauseTimeout = 60
+check(UniversalModEngine.memoryEstimate(UniversalModEngine.StagedFile(path: "update/update.rpf", url: outerURL)).chunked, "archives are planned as streamed work, not as whole-file loads")
+
+print("== Diagnostics journal: stages, interrupted runs, unfinished exports")
+let jURL = file("diag/journal.jsonl")
+let journal = StudioDiagnostics(url: jURL)
+journal.record(.launch)
+journal.record(.stageBegin, stage: "Optimise a.oiv: Rebuilding", snapshot: snap(limitMB: 3072, availMB: 2000))
+journal.record(.stageEnd, stage: "Optimise a.oiv: Rebuilding")
+journal.record(.background)
+journal.record(.launch)
+check(journal.previousRun()?.endedCleanly == true && journal.previousRun()?.summary.contains("background") == true, "previous run with no open work: reported as ended cleanly")
+journal.record(.stageBegin, stage: "Optimise big.oiv: Rebuilding", snapshot: snap(limitMB: 3072, availMB: 90))
+journal.record(.exportBegin, detail: "big_optimized.oiv")
+journal.record(.launch)
+let prevRun = journal.previousRun()
+check(prevRun?.endedCleanly == false && prevRun?.openStage == "Optimise big.oiv: Rebuilding" && prevRun?.unfinishedExport == "big_optimized.oiv"
+      && prevRun?.summary.contains("consistent with iOS ending the app for memory") == true && prevRun?.summary.contains("confirm") == true,
+      "interrupted run: open stage, unfinished export and low memory reported — as 'consistent with', not as a proven cause")
+journal.maxBytes = 4096
+for i in 0..<200 { journal.record(.note, detail: "line \(i)") }
+check(StudioFiles.size(jURL) < 8192 && journal.entries().last?.detail == "line 199", "journal stays bounded and keeps the newest lines")
+
+print("== Crash and JetsamEvent reports")
+let jetsam = """
+{"bug_type":"298","timestamp":"2026-12-17 21:04:11.00 +0000","os_version":"iPhone OS 18.2"}
+{"pageSize":16384,"largestProcess":"YTDPocketViewer","processes":[{"name":"SpringBoard","rpages":9000},{"name":"YTDPocketViewer","rpages":180000,"reason":"per-process-limit"}]}
+"""
+let ja = CrashReportParser.parse(jetsam)
+check(ja.kind == .jetsam && ja.reason == "per-process-limit" && ja.footprintBytes == 180000 * 16384 && ja.summary.contains("its own memory limit"),
+      "jetsam report: YTD Studio went over its per-process limit (\(MemoryGovernor.mb(ja.footprintBytes ?? 0)))")
+let pressure = CrashReportParser.parse("{\"bug_type\":\"298\"}\n{\"largestProcess\":\"GTA5\",\"processes\":[{\"name\":\"YTDPocketViewer\",\"rpages\":1000,\"reason\":\"vm-pageshortage\"}]}")
+check(pressure.reason == "vm-pageshortage" && pressure.summary.contains("GTA5"), "jetsam report: system-wide shortage, largest process named")
+let trap = CrashReportParser.parse("{\"bug_type\":\"309\",\"app_name\":\"YTDPocketViewer\"}\n{\"procName\":\"YTDPocketViewer\",\"exception\":{\"type\":\"EXC_BREAKPOINT\",\"signal\":\"SIGTRAP\"}}")
+check(trap.kind == .swiftTrap && trap.summary.contains("not memory"), "crash report: Swift runtime trap distinguished from a memory termination")
+let dog = CrashReportParser.parse("{\"bug_type\":\"309\"}\n{\"procName\":\"YTDPocketViewer\",\"exception\":{\"type\":\"EXC_CRASH\",\"signal\":\"SIGKILL\"},\"termination\":{\"namespace\":\"FRONTBOARD\",\"code\":2343432205}}")
+check(dog.kind == .watchdog, "crash report: watchdog (0x8badf00d) — main thread blocked")
+check(CrashReportParser.parse("Process: YTDPocketViewer [123]\nException Type:  EXC_BAD_ACCESS (SIGSEGV)\n").kind == .badAccess
+      && CrashReportParser.parse("hello").kind == .unknown, "legacy text crash report read; unrelated text not guessed at")
+
+print("== Storage: hundreds of entries, repeated refresh, duplicates, in-use protection")
+let many = file("storage-many")
+let mroots = StudioStorage.Roots(projects: many.appendingPathComponent("Projects"), inbox: many.appendingPathComponent("Inbox"),
+                                 exports: many.appendingPathComponent("Exports"), temporary: many.appendingPathComponent("tmp"))
+for i in 0..<300 {
+    let d = mroots.inbox.appendingPathComponent(UUID().uuidString); try fmS.createDirectory(at: d, withIntermediateDirectories: true)
+    try Data(repeating: UInt8(i % 7), count: 1000 + i).write(to: d.appendingPathComponent("mod\(i).ytd"))
+}
+let dupA = mroots.exports.appendingPathComponent(UUID().uuidString), dupB = mroots.exports.appendingPathComponent(UUID().uuidString)
+try fmS.createDirectory(at: dupA, withIntermediateDirectories: true); try fmS.createDirectory(at: dupB, withIntermediateDirectories: true)
+try fxdecal.write(to: dupA.appendingPathComponent("fxdecal_optimized.ytd")); try fxdecal.write(to: dupB.appendingPathComponent("fxdecal_optimized.ytd"))
+let t0 = Date()
+let scan1 = StudioStorage.scan(mroots)
+let scanTime = Date().timeIntervalSince(t0)
+let scan2 = StudioStorage.scan(mroots), scan3 = StudioStorage.scan(mroots)
+check(scan1.items(.staged).count == 300 && scan2.items.count == scan1.items.count && scan3.items.count == scan1.items.count,
+      "300 staged entries listed; refreshing twice lists exactly the same \(scan1.items.count) items (scan \(String(format: "%.2f", scanTime)) s)")
+check(scan1.items(.staged).allSatisfy { $0.primaryFile != nil && $0.fileType == "YTD" } && scan1.items(.export).count == 2, "cards get file type and the file inside each folder from metadata")
+let dups = StudioStorage.possibleDuplicates(scan1.items)
+check(dups.count == 1 && dups[0].count == 2 && StudioStorage.confirmDuplicate(dups[0][0].primaryFile!, dups[0][1].primaryFile!), "duplicate detection: the two identical exports found and confirmed byte for byte")
+// Re-staging the same file reuses the staged copy.
+let anyStaged = scan1.items(.staged)[0].primaryFile!
+let print0 = StudioStorage.quickFingerprint(anyStaged)!
+check(StudioStorage.existingStagedCopy(name: anyStaged.lastPathComponent, fingerprint: print0, roots: mroots) == anyStaged
+      && StudioStorage.scan(mroots).items(.staged).count == 300 && StudioStorage.isStagedCopy(anyStaged, roots: mroots)
+      && !StudioStorage.isStagedCopy(dupA.appendingPathComponent("fxdecal_optimized.ytd"), roots: mroots),
+      "importing the same file again reuses its staged copy (no duplicate entry); exports are never treated as staged copies")
+// Delete while another operation uses it.
+let busyTemp = mroots.temporary.appendingPathComponent("ModOptimize-running"); try fmS.createDirectory(at: busyTemp.appendingPathComponent("x"), withIntermediateDirectories: true)
+try Data(repeating: 3, count: 5000).write(to: busyTemp.appendingPathComponent("x/member.ytd"))
+ActiveWorkRegistry.shared.add(busyTemp.appendingPathComponent("x"))
+let busyItem = StudioStorage.scan(mroots).items(.temporary).first { $0.name == "ModOptimize-running" }
+check(busyItem?.inUse == true, "a temporary folder with a running job inside is listed as in use")
+expectThrows("deleting a temporary folder another operation is using is refused") { _ = try StudioStorage.delete(busyItem!, roots: mroots) }
+check(StudioStorage.deleteTemporary(mroots, minimumAge: 0).count == 0 && fmS.fileExists(atPath: busyTemp.path), "bulk temporary cleanup skips work in use")
+ActiveWorkRegistry.shared.remove(busyTemp.appendingPathComponent("x"))
+check(StudioStorage.deleteTemporary(mroots, minimumAge: 0).count == 1, "after the job ends, its temporary folder can be removed")
+// Two screens holding the same staged copy.
+let shared = scan1.items(.staged)[1].primaryFile!
+ActiveWorkRegistry.shared.add(shared); ActiveWorkRegistry.shared.add(shared)
+check(StudioStorage.release(importedCopy: shared, policy: .temporaryOnly, roots: mroots) == 0 && fmS.fileExists(atPath: shared.path), "a staged copy another screen still uses is kept on release")
+check(StudioStorage.release(importedCopy: shared, policy: .temporaryOnly, roots: mroots) > 0 && !fmS.fileExists(atPath: shared.path), "released by the last screen: removed")
+
+print("== Export: no extra copies, verification, cancel, bounded memory")
+let expSrc = dupA.appendingPathComponent("fxdecal_optimized.ytd")
+let st = try ExportPipeline.stageForPicker(expSrc, filename: "fxdecal.ytd")
+let inodeA = (try fmS.attributesOfItem(atPath: expSrc.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+let inodeB = (try fmS.attributesOfItem(atPath: st.url.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+check(st.temporary && inodeA != nil && inodeA == inodeB, "renamed export handed to the sheet as a hard link: no data copied")
+check(try ExportPipeline.stageForPicker(expSrc, filename: "fxdecal_optimized.ytd").temporary == false, "same name: the export itself, no stand-in")
+ExportPipeline.discardStandIn(st.url)
+check(!fmS.fileExists(atPath: st.url.path) && fmS.fileExists(atPath: expSrc.path), "stand-in removed after the sheet; the export stays")
+let savedOK = file("saved-ok.ytd"); try fxdecal.write(to: savedOK)
+let savedBad = file("saved-bad.ytd"); try fxdecal.prefix(1000).write(to: savedBad)
+check(ExportPipeline.verify(saved: savedOK, expected: expSrc, fullHash: true) == .verified(Int64(fxdecal.count))
+      && ExportPipeline.verify(saved: savedBad, expected: expSrc) == .sizeMismatch(expected: Int64(fxdecal.count), found: 1000)
+      && ExportPipeline.verify(saved: file("never-written.ytd"), expected: expSrc) == .unreadable,
+      "a save is reported as successful only when the destination has the export's exact size")
+// A large export: 96 MB member streamed; resident memory sampled while zipping.
+let bigMember = file("big/levels.rpf"); try fmS.createDirectory(at: bigMember.deletingLastPathComponent(), withIntermediateDirectories: true)
+do { fmS.createFile(atPath: bigMember.path, contents: nil); let h = try FileHandle(forWritingTo: bigMember); let block = Data(repeating: 0x5A, count: 1 << 20); for _ in 0..<96 { try h.write(contentsOf: block) }; try h.close() }
+let rss0 = MemoryProbe.snapshot().footprint ?? 0
+final class PeakBox: @unchecked Sendable { var peak: UInt64 = 0; var stop = false }
+let peakBox = PeakBox()
+let sampler = Thread { while !peakBox.stop { peakBox.peak = max(peakBox.peak, MemoryProbe.snapshot().footprint ?? 0); Thread.sleep(forTimeInterval: 0.005) } }
+sampler.start()
+let bigExportZip = try ExportPipeline.zipItems([bigMember.deletingLastPathComponent(), expSrc], into: file("bigzip"), name: "big.zip")
+peakBox.stop = true; Thread.sleep(forTimeInterval: 0.02)
+let grew = peakBox.peak > rss0 ? peakBox.peak - rss0 : 0
+let bigEntries = try ZipArchiveReader(url: bigExportZip).entries.count
+check(StudioFiles.size(bigExportZip) > 96 << 20 && bigEntries == 2 && grew < 48 << 20,
+      "96 MB export zipped with bounded memory: resident set grew \(MemoryGovernor.mb(grew)) (not a full copy), ZIP reopened and checked")
+let cancelZip = CancelFlag(); cancelZip.set()
+expectThrows("cancelling an export stops it") { _ = try ExportPipeline.zipItems([expSrc], into: file("bigzip"), name: "cancelled.zip", cancel: cancelZip) }
+check(!fmS.fileExists(atPath: file("bigzip/cancelled.zip").path), "a cancelled export leaves no partial file")
+
+print("== Fit to memory budget: one dictionary in memory at a time")
+let fitDir = file("fit"); try fmS.createDirectory(at: fitDir, withIntermediateDirectories: true)
+try fxdecal.write(to: fitDir.appendingPathComponent("fxdecal.ytd")); try woundYTD.write(to: fitDir.appendingPathComponent("wounds.ytd"))
+let fitSHA = try StudioHash.sha256Hex(of: fitDir.appendingPathComponent("fxdecal.ytd"))
+let preview = try MemoryFit.run(folder: fitDir, budget: 8 << 20, maxEdge: 4096, minEdge: 256, resample: true, apply: false)
+let fitSHA2 = try StudioHash.sha256Hex(of: fitDir.appendingPathComponent("fxdecal.ytd"))
+check(preview.hasPrefix("Preview") && fitSHA2 == fitSHA, "preview plans without touching files")
+let applied = try MemoryFit.run(folder: fitDir, budget: 8 << 20, maxEdge: 4096, minEdge: 256, resample: true, apply: true)
+let fitDoc = try YTDDocument.open(url: fitDir.appendingPathComponent("fxdecal.ytd"), data: Data(contentsOf: fitDir.appendingPathComponent("fxdecal.ytd")))
+check(applied.hasPrefix("Applied") && !applied.contains("STILL OVER") && fitDoc.textures.count == 6 && fitDoc.textures.allSatisfy { max($0.width, $0.height) >= 256 },
+      "applied: both dictionaries within 8 MB, every texture kept, none below 256 px (\(applied.split(separator: "\n").first ?? ""))")
+
+print("== Black Port: safety margin, per-category floors, re-read validation")
+var prot = BlackPortProtection(); prot.safetyMarginPercent = 20
+let marg = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-margin"), runtime: rtDecoded, preset: .balanced, base: bpBase, protection: prot)
+check(marg.planningTarget == Int(Double(marg.budget) * 0.8) && marg.withinSafetyMargin && (marg.after?.peak ?? .max) <= marg.planningTarget,
+      "20 % safety margin: planned to \(GraphicsBudget.mb(marg.planningTarget)), estimated peak \(GraphicsBudget.mb(marg.after?.peak ?? 0))")
+check(marg.validation?.passed == true && (marg.validation?.texturesChecked ?? 0) >= 9, "export re-read: \(marg.validation?.texturesChecked ?? 0) textures keep format, mips, alpha and size (\(marg.validation?.issues ?? []))")
+var strict = BlackPortProtection(); strict.bloodDecals = 1024; strict.bloodTextures = 0
+let strictRes = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-strict"), runtime: rtDecoded, preset: .aggressive, base: bpBase, protection: strict)
+let strictProfile = try ModIntegrity.profile(strictRes.outputURL!, options: UniversalModEngine.Options())
+let sDecal = strictProfile.files.first { $0.key.hasSuffix("fxdecal.ytd") }?.value.textures ?? []
+let sWound = strictProfile.files.first { $0.key.hasSuffix("ped_damage_wounds.ytd") }?.value.textures ?? []
+check(sDecal.allSatisfy { max($0.width, $0.height) >= min(1024, 4096) || max($0.width, $0.height) == 512 && $0.name == "bullet_hole_decal" } && sWound.first?.width == 1024,
+      "per-category floors: decals kept ≥ 1024 px (bullet_hole_decal is 512 originally), wound textures never reduced (\(sDecal.map { "\($0.name) \($0.width)" }))")
+check(!strictRes.withinBudget ? !strictRes.overBudgetResponsible.isEmpty : true, "if the protected set can't fit, the result says so with the responsible files")
+check(strictRes.steps.allSatisfy { !$0.texture.contains("wound") }, "never-reduce category is never planned")
+// No runtime reduction although the file got smaller.
+let fakeBefore = ModRuntimeEstimate(runtime: rtDecoded, files: [FileRuntimeCost(path: "a.ytd", role: nil, archiveBytes: 10 << 20, engineSystemBytes: 0, engineGraphicsBytes: 0, gpuBytes: 8 << 20, loadTransientBytes: 0, textures: [])])
+let fakeAfter = ModRuntimeEstimate(runtime: rtDecoded, files: [FileRuntimeCost(path: "a.ytd", role: nil, archiveBytes: 6 << 20, engineSystemBytes: 0, engineGraphicsBytes: 0, gpuBytes: 8 << 20, loadTransientBytes: 0, textures: [])])
+let noRed = BlackPortValidation.check(original: ModFunctionalityProfile(), exported: ModFunctionalityProfile(), before: fakeBefore, after: fakeAfter)
+check(noRed.noRuntimeReduction.first?.contains("smaller") == true && noRed.noRuntimeReduction.first?.contains("unchanged") == true,
+      "a smaller file whose GPU memory didn't drop is reported as NOT reducing the runtime allocation")
+
+print("== Blood Effect Dependency Inspector")
+let insp = BloodEffectInspector.inspect(original: bpProfile, estimate: bpEst, install: bpPlan, portReport: bpPortRep)
+func cat(_ c: BloodEffectCategory, in e: [BloodInspectorEntry]) -> BloodInspectorEntry { e.first { $0.category == c }! }
+check(BloodEffectCategory.allCases.count == 8 && !cat(.bodyWounds, in: insp).found.isEmpty && !cat(.groundDecals, in: insp).found.isEmpty
+      && !cat(.bloodSplatter, in: insp).found.isEmpty && !cat(.bloodPools, in: insp).found.isEmpty && !cat(.surfaceImpacts, in: insp).found.isEmpty
+      && !cat(.particleEffects, in: insp).found.isEmpty, "inspector separates wounds, splatter, ground decals, impacts, particles and pools")
+check(cat(.particleEffects, in: insp).blockers.contains { $0.contains("core_blood.ypt") } && cat(.bloodSplatter, in: insp).blockers.contains { $0.contains("core_blood.ypt") }
+      && cat(.bodyWounds, in: insp).blockers.isEmpty == false,
+      "the exact blockers are named: DLC particles left out by the port (splatter), a new file inside peddamage.rpf (wounds)")
+check(cat(.textureDependencies, in: insp).required.contains("blood_pool_decal") && cat(.bloodPools, in: insp).required.contains("blood_pool_decal")
+      && cat(.shaderMaterial, in: insp).notes.first?.contains("hash") == true, "data references listed as requirements; shader links reported as not checkable (not guessed)")
+// Missing dependency and broken reference.
+let brokenDat = bloodDat + "BLOOD_MIST blood_mist_decal 0.4 30\n"
+let brokenOIV = file("broken_blood.oiv")
+do { let w = try ZipArchiveWriter(creating: brokenOIV)
+     try w.add(path: "assembly.xml", data: Data(botfOIVAssembly.utf8)); try w.add(path: "content/fxdecal.ytd", data: fxdecal)
+     try w.add(path: "content/bloodfx.dat", data: Data(brokenDat.utf8)); try w.add(path: "content/ptfx_blood.ypt", data: ypt); _ = try w.finish() }
+let brokenProfile = try ModIntegrity.profile(brokenOIV, options: UniversalModEngine.Options(), deep: true)
+let brokenEst = BlackPortEstimator.estimate(brokenProfile, runtime: rtDecoded)
+var lostPool = brokenProfile
+if let k = lostPool.files.keys.first(where: { $0.hasSuffix("fxdecal.ytd") }) { lostPool.files[k]?.textures?.removeAll { $0.name == "blood_pool_decal" } }
+let inspB = BloodEffectInspector.inspect(original: brokenProfile, estimate: brokenEst, exported: lostPool)
+check(cat(.textureDependencies, in: inspB).missing.contains("blood_mist_decal"), "missing dependency: blood_mist_decal is referenced but no dictionary in the mod has it")
+check(cat(.textureDependencies, in: inspB).brokenReferences == ["blood_pool_decal"] && cat(.groundDecals, in: inspB).status == "Blocked",
+      "broken reference: blood_pool_decal lost in an export blocks the ground decals")
+// Balanced keeps the blood chain whole.
+let balInsp = BloodEffectInspector.inspect(original: bpProfile, estimate: bpBal.after!, install: [], exported: balProfile)
+check(cat(.groundDecals, in: balInsp).blockers.isEmpty && cat(.groundDecals, in: balInsp).structurallyValid == true
+      && cat(.textureDependencies, in: balInsp).brokenReferences.isEmpty && !cat(.groundDecals, in: balInsp).changedByOptimization.isEmpty,
+      "Balanced export: ground decals changed (reduced) but structurally valid, no reference broken, nothing removed")
+check(BloodEffectInspector.markdown(insp).contains("Not tested in Black Port"), "inspector report says what was not tested")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

@@ -326,7 +326,9 @@ enum ImportStager {
     }
 
     /// Blocking: call off the main thread. Returns the app-owned copy (same file name and extension).
-    static func stage(_ source: URL) throws -> URL {
+    /// `retain`: the copy is marked in use until the screen calls `StudioStorage.release(importedCopy:)`, so
+    /// the Storage Manager can't delete it meanwhile. Screens that never release it pass false.
+    static func stage(_ source: URL, retain: Bool = true) throws -> URL {
         let fm = FileManager.default
         guard source.isFileURL else {
             throw StageError(message: "YTD Studio can only import local document URLs. Save the shared item to Files first, then open it again.")
@@ -335,8 +337,15 @@ enum ImportStager {
         guard !name.isEmpty, name != "/" else { throw StageError(message: "The selected item has no file name.") }
 
         purgeStale()
+        // Already a staged copy (e.g. picked again from the app's own storage): use it as it is.
+        if StudioStorage.isStagedCopy(source) { if retain { ActiveWorkRegistry.shared.add(source) }; return source }
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+        // The same file staged before (same name, size and first/last 64 KB): reuse it, no duplicate entry.
+        if let print = StudioStorage.quickFingerprint(source), let existing = StudioStorage.existingStagedCopy(name: name, fingerprint: print) {
+            if retain { ActiveWorkRegistry.shared.add(existing) }
+            return existing
+        }
 
         let dir = inboxRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -368,6 +377,7 @@ enum ImportStager {
         if let coordError { try? fm.removeItem(at: dir); throw coordError }
         if let copyError { try? fm.removeItem(at: dir); throw copyError }
         if isInsideTemporaryDirectory(source) { try? fm.removeItem(at: source) }
+        if retain { ActiveWorkRegistry.shared.add(target) }   // in use until the screen releases it
         return target
     }
 
@@ -378,7 +388,7 @@ enum ImportStager {
         let dirs = (try? fm.contentsOfDirectory(at: inboxRoot, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         for dir in dirs {
             let modified = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-            if modified < cutoff { try? fm.removeItem(at: dir) }
+            if modified < cutoff, !ActiveWorkRegistry.shared.contains(dir) { try? fm.removeItem(at: dir) }
         }
     }
 }
@@ -491,21 +501,28 @@ enum ModDocumentExporter {
     }
 }
 
-/// Reusable "Save to Files…" button with an honest status line (success only after iOS confirms the save).
+/// Reusable "Save to Files…" button with an honest status line. The export is handed to the system sheet as it
+/// is (or as a hard link when its name must change): it is never copied into memory, staging runs off the main
+/// thread, and "Saved" appears only after the destination was checked to have exactly the export's size. The
+/// app's copy is removed (by policy) only after that check. Every step is journalled for diagnostics.
 struct SaveToFilesButton: View {
     let title: String
     let filename: String
     let source: ExportSource
-    /// Called after a successful save; returns true when the app's own copy was then removed (storage policy).
+    /// Called after a verified save; returns true when the app's own copy was then removed (storage policy).
     var onSaved: ((URL) -> Bool)? = nil
     @State private var status: String?
     @State private var failure: String?
+    @State private var working = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button { run() } label: {
-                Label(title, systemImage: "folder.badge.plus").frame(maxWidth: .infinity).padding(.vertical, 14)
-            }.buttonStyle(.borderedProminent)
+                HStack {
+                    if working { ProgressView() }
+                    Label(working ? "Preparing…" : title, systemImage: "folder.badge.plus").lineLimit(2)
+                }.frame(maxWidth: .infinity).padding(.vertical, 14)
+            }.buttonStyle(.borderedProminent).disabled(working)
             if let status {
                 Label(status, systemImage: "checkmark.circle.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(.green)
             }
@@ -516,28 +533,65 @@ struct SaveToFilesButton: View {
     }
 
     private func run() {
-        status = nil
-        failure = nil
-        do {
-            let url = try ModDocumentExporter.stage(source: source, filename: filename)
-            ModDocumentExporter.present(fileURL: url) { result in
-                switch result {
-                case .success(let saved):
-                    if let saved { status = "Saved \(saved.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: ModDocumentExporter.fileSize(url), countStyle: .file)))"
-                        // The staging copy made for the picker (never the source itself).
-                        if url.deletingLastPathComponent().lastPathComponent.hasPrefix("YTDStudio-Export-"), case .file(let src) = source, src != url {
-                            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
-                        }
-                        if case .file(let original) = source, onSaved?(original) == true {
-                            status! += " — the app's copy was deleted (storage policy: temporary processing)"
+        status = nil; failure = nil; working = true
+        let source = source, filename = filename, onSaved = onSaved
+        Task.detached(priority: .userInitiated) {
+            do {
+                let original: URL
+                var standIn: URL?
+                let toPresent: URL
+                switch source {
+                case .data:
+                    toPresent = try ModDocumentExporter.stage(source: source, filename: filename); standIn = toPresent; original = toPresent
+                case .file(let src):
+                    let staged = try ExportPipeline.stageForPicker(src, filename: filename)
+                    toPresent = staged.url; original = src
+                    if staged.temporary { standIn = staged.url }
+                }
+                ActiveWorkRegistry.shared.add(original)
+                StudioDiagnostics.shared.record(.exportBegin, detail: toPresent.lastPathComponent, bytes: StudioFiles.size(toPresent))
+                await MainActor.run {
+                    working = false
+                    ModDocumentExporter.present(fileURL: toPresent) { result in
+                        Task.detached(priority: .userInitiated) {
+                            var ok: String?, bad: String?, verified = false
+                            switch result {
+                            case .success(let saved?):
+                                switch ExportPipeline.verify(saved: saved, expected: toPresent) {
+                                case .verified(let n):
+                                    verified = true
+                                    StudioDiagnostics.shared.record(.exportVerified, detail: saved.lastPathComponent, bytes: n)
+                                    ok = "Saved \(saved.lastPathComponent) (\(ByteCountFormatter.string(fromByteCount: n, countStyle: .file)), size checked)"
+                                case .sizeMismatch(let e, let f):
+                                    StudioDiagnostics.shared.record(.exportFailed, detail: "size \(f) of \(e)", bytes: f)
+                                    bad = "The saved file has \(f) of \(e) bytes. The export is kept in the app (Storage Manager); save it again."
+                                case .unreadable:
+                                    // Some providers (e.g. cloud folders still uploading) can't be read back yet.
+                                    StudioDiagnostics.shared.record(.exportWritten, detail: "not readable back: " + saved.lastPathComponent)
+                                    ok = "Saved \(saved.lastPathComponent). Its size couldn't be read back from that location, so the app's copy is kept."
+                                }
+                            case .success(nil):
+                                StudioDiagnostics.shared.record(.exportCancelled, detail: toPresent.lastPathComponent)
+                            case .failure(let e):
+                                StudioDiagnostics.shared.record(.exportFailed, detail: e.localizedDescription)
+                                bad = e.localizedDescription + " The export is kept in the app (Storage Manager)."
+                            }
+                            if let standIn { ExportPipeline.discardStandIn(standIn) }
+                            ActiveWorkRegistry.shared.remove(original)
+                            let isVerified = verified, okText = ok, problem = bad
+                            await MainActor.run {
+                                // Storage policy runs on the main actor (callers may touch their models).
+                                let removed = isVerified && (onSaved?(original) ?? false)
+                                failure = problem
+                                status = okText.map { removed ? $0 + " — the app's copy was deleted (storage policy: temporary processing)" : $0 }
+                            }
                         }
                     }
-                case .failure(let error):
-                    failure = error.localizedDescription
                 }
+            } catch {
+                StudioDiagnostics.shared.record(.exportFailed, detail: error.localizedDescription)
+                await MainActor.run { working = false; failure = error.localizedDescription }
             }
-        } catch {
-            failure = error.localizedDescription
         }
     }
 }

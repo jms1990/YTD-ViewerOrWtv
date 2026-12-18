@@ -190,9 +190,20 @@ extension URL {
 final class ActiveWorkRegistry: @unchecked Sendable {
     static let shared = ActiveWorkRegistry()
     private let lock = NSLock()
-    private var paths = Set<String>()
-    func add(_ url: URL) { lock.lock(); paths.insert(url.standardizedFileURL.path); lock.unlock() }
-    func remove(_ url: URL) { lock.lock(); paths.remove(url.standardizedFileURL.path); lock.unlock() }
-    func contains(_ url: URL) -> Bool { lock.lock(); defer { lock.unlock() }; return paths.contains(url.standardizedFileURL.path) }
+    /// Counted: two screens using the same staged copy each add it; it stays in use until both have removed it.
+    private var paths: [String: Int] = [:]
+    func add(_ url: URL) { lock.lock(); paths[url.standardizedFileURL.path, default: 0] += 1; lock.unlock() }
+    func remove(_ url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        let k = url.standardizedFileURL.path
+        if let n = paths[k] { paths[k] = n > 1 ? n - 1 : nil }
+    }
+    /// True for the path itself or anything inside a registered folder, or a registered path inside `url`.
+    func contains(_ url: URL) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let p = url.standardizedFileURL.path
+        return paths.keys.contains { $0 == p || p.hasPrefix($0 + "/") || $0.hasPrefix(p + "/") }
+    }
+    var count: Int { lock.lock(); defer { lock.unlock() }; return paths.count }
 }
 

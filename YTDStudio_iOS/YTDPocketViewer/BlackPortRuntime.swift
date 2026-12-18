@@ -75,6 +75,8 @@ struct TextureRuntimeCost: Codable, Equatable {
     let transientBytes: Int
     /// GPU bytes per texel of the runtime format (ASTC 4×4 = 1, BC1 native = 0.5, RGBA8 = 4…).
     let runtimeBytesPerTexel: Double
+    /// Largest measured share of transparent texels (0 when not measured). Set by the estimator from the profile.
+    var transparency: Double = 0
     var gpuToStored: Double { storedBytes > 0 ? Double(gpuBytes) / Double(storedBytes) : 0 }
 }
 
@@ -188,7 +190,11 @@ enum BlackPortEstimator {
     static func estimate(_ p: ModFunctionalityProfile, runtime rt: BlackPortRuntime) -> ModRuntimeEstimate {
         var e = ModRuntimeEstimate(runtime: rt)
         for f in p.files.values.sorted(by: { $0.path < $1.path }) {
-            let texs = (f.textures ?? []).map { BlackPortMemoryModel.cost(name: $0.name, format: $0.format, width: $0.width, height: $0.height, mips: $0.mips, rt: rt) }
+            let texs = (f.textures ?? []).map { t -> TextureRuntimeCost in
+                var c = BlackPortMemoryModel.cost(name: t.name, format: t.format, width: t.width, height: t.height, mips: t.mips, rt: rt)
+                c.transparency = t.stats.values.map(\.transparent).max() ?? 0
+                return c
+            }
             let sys = f.declaredSystem ?? 0, gfx = f.declaredGraphics ?? 0
             guard !texs.isEmpty || sys + gfx > 0 else { continue }
             let role = BloodRole.classify(path: f.path, textureNames: (f.textures ?? []).map { $0.name.lowercased() })
@@ -219,25 +225,59 @@ enum BlackPortPreset: String, CaseIterable, Codable, Identifiable {
 
 // MARK: Budget planning
 
+/// What a texture is for, so each kind gets its own floor and reduction priority.
+enum TextureCategory: String, CaseIterable, Codable {
+    case bloodDecals = "Blood decals", bloodTextures = "Blood & wound textures", particles = "Particle effects",
+         groundEffects = "Ground & surface effects", alphaHeavy = "Alpha-heavy textures", other = "Other mod textures"
+    /// Reduced in this order: other textures first, blood decals last.
+    var tier: Int { [TextureCategory.other, .alphaHeavy, .groundEffects, .particles, .bloodTextures, .bloodDecals].firstIndex(of: self)! }
+    static func classify(role: BloodRole?, name: String, transparency: Double) -> TextureCategory {
+        let t = name.lowercased()
+        if role == .groundDecals || t.contains("decal") || t.contains("splat") { return .bloodDecals }
+        if role == .bodyWounds || t.contains("blood") || t.contains("wound") || t.contains("gore") { return .bloodTextures }
+        if role == .splatterParticles { return .particles }
+        if ["ground", "puddle", "pool", "surface", "impact", "bullet_hole"].contains(where: t.contains) { return .groundEffects }
+        if transparency > 0.3 { return .alphaHeavy }
+        return .other
+    }
+}
+
+/// The user's per-category limits and the planning margin (Black Port screen). Floors are the smallest longest
+/// edge a texture of that kind may be given; 0 means "never reduce".
+struct BlackPortProtection: Codable, Equatable {
+    var bloodDecals = 256, bloodTextures = 256, particles = 128, groundEffects = 256, alphaHeavy = 128, other = 64
+    /// The plan aims this far below the budget (estimates have error); the result is still judged against the budget.
+    var safetyMarginPercent = 10.0
+    static let key = "blackport.protection"
+    func floor(_ c: TextureCategory) -> Int {
+        let v: Int
+        switch c { case .bloodDecals: v = bloodDecals; case .bloodTextures: v = bloodTextures; case .particles: v = particles
+                   case .groundEffects: v = groundEffects; case .alphaHeavy: v = alphaHeavy; case .other: v = other }
+        return v <= 0 ? Int.max : v
+    }
+    static func current(_ d: UserDefaults = .standard) -> BlackPortProtection {
+        d.data(forKey: key).flatMap { try? JSONDecoder().decode(BlackPortProtection.self, from: $0) } ?? BlackPortProtection()
+    }
+    func save(_ d: UserDefaults = .standard) { if let data = try? JSONEncoder().encode(self) { d.set(data, forKey: Self.key) } }
+}
+
 struct BudgetPlanStep: Codable, Equatable { let path: String; let texture: String; let fromEdge: Int; let toEdge: Int; let savedBytes: Int }
 
 enum BlackPortPlanner {
     /// Smallest longest edge per role. Decal and wound edges keep their shape and alpha detail; particle sheets
     /// keep enough cells; others can go lower. Mip chains are never removed (reduction drops top levels only).
-    static func floorEdge(role: BloodRole?, texture: String) -> Int {
-        let t = texture.lowercased()
-        if role == .groundDecals || role == .bodyWounds || t.contains("decal") || t.contains("blood") || t.contains("wound") || t.contains("splat") { return 256 }
-        if role == .splatterParticles { return 128 }
-        return 64
+    static func floorEdge(role: BloodRole?, texture: String, transparency: Double = 0, protection: BlackPortProtection = BlackPortProtection()) -> Int {
+        protection.floor(TextureCategory.classify(role: role, name: texture, transparency: transparency))
     }
 
     /// Caps (path → texture → longest edge) that bring the estimated peak within `budget`, halving the texture with the
     /// largest GPU cost first. Blood and decal textures are only reduced when nothing else can be, and never below
     /// their floor. `existing` caps are kept (iterations only tighten). Returns the caps, the steps and the
     /// estimated peak after them.
-    static func plan(_ e: ModRuntimeEstimate, budget: Int, existing: [String: [String: Int]] = [:], protectBlood: Bool = true)
+    static func plan(_ e: ModRuntimeEstimate, budget: Int, existing: [String: [String: Int]] = [:], protectBlood: Bool = true,
+                     protection: BlackPortProtection = BlackPortProtection())
         -> (caps: [String: [String: Int]], steps: [BudgetPlanStep], peak: Int) {
-        struct Item { let file: Int; let tex: Int; var edge: Int; let floor: Int; let blood: Bool }
+        struct Item { let file: Int; let tex: Int; var edge: Int; let floor: Int; let tier: Int }
         var caps = existing
         var items: [Item] = []
         for (fi, f) in e.files.enumerated() {
@@ -245,9 +285,9 @@ enum BlackPortPlanner {
                 let longest = max(t.width, t.height)
                 let edge = min(longest, caps[f.path]?[t.name.lowercased()].flatMap { $0 > 0 ? $0 : nil } ?? longest)
                 // A cap of 0 is the user's "keep this texture": the planner never reduces it.
-                let floor = caps[f.path]?[t.name.lowercased()] == 0 ? Int.max : floorEdge(role: f.role, texture: t.name)
-                let blood = f.role != nil || floorEdge(role: nil, texture: t.name) > 64
-                items.append(Item(file: fi, tex: ti, edge: edge, floor: floor, blood: blood))
+                let cat = TextureCategory.classify(role: f.role, name: t.name, transparency: t.transparency)
+                let floor = caps[f.path]?[t.name.lowercased()] == 0 ? Int.max : protection.floor(cat)
+                items.append(Item(file: fi, tex: ti, edge: edge, floor: floor, tier: protectBlood ? cat.tier : 0))
             }
         }
         func cost(_ i: Item) -> TextureRuntimeCost {
@@ -275,14 +315,13 @@ enum BlackPortPlanner {
         var steps: [BudgetPlanStep] = []
         var current = peak()
         while current > budget {
-            func candidates(_ allowBlood: Bool) -> [Int] {
-                items.indices.filter { i in
-                    let it = items[i], t = e.files[it.file].textures[it.tex]
-                    return it.edge / 2 >= it.floor && (allowBlood || !it.blood || !protectBlood) && (t.mips > 1 || it.edge / 2 >= 8)
-                }
+            // Lowest tier first (other textures before alpha-heavy, ground, particles, blood, decals).
+            let open = items.indices.filter { i in
+                let it = items[i], t = e.files[it.file].textures[it.tex]
+                return it.floor != Int.max && it.edge / 2 >= it.floor && (t.mips > 1 || it.edge / 2 >= 8)
             }
-            var pool = candidates(false)
-            if pool.isEmpty { pool = candidates(true) }
+            guard let tier = open.map({ items[$0].tier }).min() else { break }
+            let pool = open.filter { items[$0].tier == tier }
             guard let pick = pool.max(by: { costs[$0].gpuBytes < costs[$1].gpuBytes }) else { break }
             let before = costs[pick].gpuBytes, from = items[pick].edge
             items[pick].edge = from / 2
@@ -308,7 +347,12 @@ struct BlackPortResult {
     var steps: [BudgetPlanStep] = []
     var passes = 0
     var log: [String] = []
+    /// The plan's target: the budget minus the safety margin.
+    var planningTarget = 0
+    /// Re-read export checks per texture (format, mips, alpha, size) and per file (runtime reduction).
+    var validation: BlackPortValidation?
     var outputURL: URL? { port?.outputURL }
+    var withinSafetyMargin: Bool { (after?.peak ?? Int.max) <= planningTarget }
     var withinBudget: Bool { (after?.peak ?? Int.max) <= budget }
     /// Structural: the export re-opened, passed ModIntegrity verification and the port check.
     var structurallyValid: Bool { port?.optimize?.integrity?.passed != false && port?.ready == true }
@@ -332,13 +376,17 @@ enum BlackPortOptimizer {
     /// 3 times. `extraCaps` (e.g. from a game log) are kept. The original is never changed.
     static func optimize(_ input: URL, outputDirectory: URL, runtime: BlackPortRuntime, preset: BlackPortPreset, customMB: Int = 256,
                          base: UniversalModEngine.Options, extraCaps: [String: [String: Int]] = [:],
+                         protection: BlackPortProtection = BlackPortProtection(),
                          cancel: CancelFlag = CancelFlag(), progress: @escaping UniversalModEngine.Progress = { _ in }) throws -> BlackPortResult {
         let budget = preset.budgetBytes(runtime, customMB: customMB)
+        let target = Int(Double(budget) * max(0, min(0.9, 1 - protection.safetyMarginPercent / 100)))
         var opts = budgetOptions(base)
         progress("Measuring the mod for the runtime")
         let original = try ModIntegrity.profile(input, options: opts, cancel: cancel)
         let before = BlackPortEstimator.estimate(original, runtime: runtime)
         var result = BlackPortResult(preset: preset, budget: budget, before: before)
+        result.planningTarget = target
+        var exportedProfile: ModFunctionalityProfile?
         var caps = extraCaps
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -346,7 +394,7 @@ enum BlackPortOptimizer {
         var current = before
         for pass in 0..<3 {
             if cancel.isSet { throw ZipError.cancelled }
-            let p = BlackPortPlanner.plan(current, budget: budget, existing: caps)
+            let p = BlackPortPlanner.plan(current, budget: target, existing: caps, protection: protection)
             caps.merge(p.caps) { old, new in old.merging(new) { min($0, $1) } }
             result.steps += p.steps
             opts.textureOverrides = caps
@@ -360,9 +408,10 @@ enum BlackPortOptimizer {
             guard let out = r.outputURL else { try? fm.removeItem(at: dir); result.after = before; break }
             let exported = try ModIntegrity.profile(out, options: opts, cancel: cancel, singleFileName: single ? input.lastPathComponent : nil)
             current = BlackPortEstimator.estimate(exported, runtime: runtime)
+            exportedProfile = exported
             result.after = current
             result.log.append("Pass \(pass + 1): estimated peak \(GraphicsBudget.mb(current.peak)) (budget \(GraphicsBudget.mb(budget))), GPU textures \(GraphicsBudget.mb(current.gpuTextures)).")
-            if current.peak <= budget || p.steps.isEmpty { break }
+            if current.peak <= target || p.steps.isEmpty { break }
         }
         result.caps = caps
         // Move the final export next to the other exports.
@@ -372,10 +421,69 @@ enum BlackPortOptimizer {
             try? fm.removeItem(at: out.deletingLastPathComponent())
             result.port?.outputURL = final
         }
+        if let ex = exportedProfile, let after = result.after {
+            let v = BlackPortValidation.check(original: original, exported: ex, before: before, after: after, planned: Set(result.steps.map(\.path)))
+            result.validation = v
+            result.log += v.issues.map { "❌ " + $0 } + v.noRuntimeReduction.map { "⚠️ " + $0 }
+        }
+        if result.withinBudget && !result.withinSafetyMargin {
+            result.log.append("Within the budget but inside the \(Int(protection.safetyMarginPercent)) % safety margin: estimates can be off; test in the game.")
+        }
         if !result.withinBudget {
             result.log.append("Still over the budget. Responsible: " + (result.after ?? before).responsible.prefix(5).map { "\($0.path) \(GraphicsBudget.mb($0.peakBytes))" }.joined(separator: ", ")
                               + ". Blood and decal textures were not reduced below their floor (256 px); choose a larger budget or a stronger preset.")
         }
         return result
+    }
+}
+
+
+// MARK: Runtime validation of the export
+
+/// Compares the re-read export with the original, per texture and per file. It reports facts only: a smaller
+/// archive with unchanged GPU memory is reported as NOT reducing the runtime allocation.
+struct BlackPortValidation: Codable {
+    var texturesChecked = 0
+    var issues: [String] = []
+    var noRuntimeReduction: [String] = []
+    var passed: Bool { issues.isEmpty }
+
+    /// `planned`: files the plan reduced (only those, and files that got smaller, are checked for a runtime reduction).
+    static func check(original: ModFunctionalityProfile, exported: ModFunctionalityProfile, before: ModRuntimeEstimate, after: ModRuntimeEstimate,
+                      planned: Set<String> = []) -> BlackPortValidation {
+        var v = BlackPortValidation()
+        func find(_ p: String) -> FileRequirement? { exported.files[p] ?? exported.files.first { $0.key.lowercased().hasSuffix(p.lowercased()) }?.value }
+        for f in original.files.values.sorted(by: { $0.path < $1.path }) {
+            guard let g = find(f.path) else { if f.textures?.isEmpty == false { v.issues.append("\(f.path): missing from the export") }; continue }
+            if let e = g.openError { v.issues.append("\(f.path): the exported file doesn't open (\(e))"); continue }
+            let newTex = Dictionary((g.textures ?? []).map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+            for o in f.textures ?? [] {
+                v.texturesChecked += 1
+                guard let n = newTex[o.name.lowercased()] else { v.issues.append("\(f.path)/\(o.name): texture lost"); continue }
+                let oAlpha = o.stats.values.map(\.transparent).max() ?? 0, nAlpha = n.stats.values.map(\.transparent).max() ?? 0
+                if n.format != o.format {
+                    // The only format change YTD Studio makes is opaque DXT5 → DXT1 (lossless for opaque texels).
+                    let allowed = o.format == BlackPortMemoryModel.dxt5 && n.format == BlackPortMemoryModel.dxt1 && oAlpha <= 0.0001
+                    if !allowed { v.issues.append("\(f.path)/\(o.name): format changed \(TextureFormatInfo.name(o.format)) → \(TextureFormatInfo.name(n.format))") }
+                }
+                if n.width > o.width || n.height > o.height { v.issues.append("\(f.path)/\(o.name): larger than the original") }
+                let maxMips = Int(log2(Double(max(1, max(n.width, n.height))))) + 1
+                if n.mips < 1 || n.mips > maxMips || (o.mips > 1 && n.mips == 1 && max(n.width, n.height) > 4) {
+                    v.issues.append("\(f.path)/\(o.name): mip chain \(n.mips) level(s) for \(n.width)×\(n.height) (original \(o.mips))")
+                }
+                if oAlpha > 0.01 && nAlpha <= 0.005 { v.issues.append("\(f.path)/\(o.name): transparency lost") }
+            }
+        }
+        let b = Dictionary(before.files.map { ($0.path.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        for a in after.files {
+            guard let o = b[a.path.lowercased()] ?? b.first(where: { a.path.lowercased().hasSuffix($0.key) || $0.key.hasSuffix(a.path.lowercased()) })?.value else { continue }
+            let wasPlanned = planned.contains(o.path) || planned.contains { a.path.lowercased().hasSuffix($0.lowercased()) }
+            if a.gpuBytes >= o.gpuBytes && o.gpuBytes > 0 && (wasPlanned || a.archiveBytes < o.archiveBytes) {
+                v.noRuntimeReduction.append(a.archiveBytes < o.archiveBytes
+                    ? "\(a.path): the file is smaller (\(GraphicsBudget.mb(o.archiveBytes)) → \(GraphicsBudget.mb(a.archiveBytes))) but its estimated GPU memory is unchanged (\(GraphicsBudget.mb(a.gpuBytes)))."
+                    : "\(a.path): estimated GPU memory not reduced (\(GraphicsBudget.mb(a.gpuBytes))).")
+            }
+        }
+        return v
     }
 }

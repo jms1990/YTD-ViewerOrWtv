@@ -4,20 +4,44 @@ import UIKit
 private func fileSize(_ b: Int64) -> String { ByteCountFormatter.string(fromByteCount: b, countStyle: .file) }
 
 // MARK: - Mod Storage Manager
+//
+// Lists what YTD Studio stores from file-system metadata only (names, sizes, dates): no file content is read to
+// show the list. Duplicate detection reads 128 KB per same-sized file, in the background. Exports and deletes
+// run off the main thread; nothing in use by a running job or an open screen can be deleted.
 
 struct StorageManagerView: View {
+    enum Sort: String, CaseIterable { case size = "Largest first", date = "Newest first", name = "Name" }
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage(StoragePolicy.key) private var policyRaw = StoragePolicy.temporaryOnly.rawValue
     @State private var report = StorageReport()
     @State private var scanning = false
-    @State private var pendingDelete: StorageItem?
-    @State private var confirmTemporary = false
+    @State private var scanned = false
+    @State private var duplicates: [String: String] = [:]
+    @State private var pendingDelete: [StorageItem] = []
     @State private var confirmAll = false
+    @State private var reviewTemporary = false
     @State private var details: StorageItem?
     @State private var reoptimize: URL?
     @State private var message: String?
-    @State private var exportURL: URL?
-    @State private var exportFor: String?
+    @State private var search = ""
+    @State private var sort: Sort = .size
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var exportJob: ExportJob?
+    @State private var showDiagnostics = false
+    @State private var standIn: URL?
+
+    struct ExportJob: Identifiable {
+        let id = UUID()
+        var title: String
+        var url: URL?
+        var standIn: Bool
+        var progress = ""
+        var error: String?
+        /// Only an export awaiting action may be removed after a verified save (storage policy).
+        var deleteAfterSave = false
+    }
 
     var body: some View {
         NavigationStack {
@@ -25,31 +49,47 @@ struct StorageManagerView: View {
                 totalsSection
                 policySection
                 ForEach(StorageItem.Kind.allCases, id: \.self) { kind in
-                    let items = report.items(kind)
+                    let items = visible(kind)
                     if !items.isEmpty { kindSection(kind, items) }
                 }
+                if scanned && report.items.isEmpty { Text("YTD Studio isn't storing any mod files.").font(.footnote).foregroundStyle(.secondary) }
                 cleanupSection
             }
+            .searchable(text: $search, prompt: "Search stored files")
             .navigationTitle("Mod Storage Manager")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .primaryAction) { Button { refresh() } label: { Image(systemName: "arrow.clockwise") }.disabled(scanning) }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Menu {
+                        Picker("Sort", selection: $sort) { ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+                    } label: { Image(systemName: "arrow.up.arrow.down") }
+                    Button(selecting ? "Done" : "Select") { selecting.toggle(); if !selecting { selected.removeAll() } }
+                    Button { refresh() } label: { Image(systemName: "arrow.clockwise") }.disabled(scanning)
+                }
+                if selecting {
+                    ToolbarItemGroup(placement: .bottomBar) {
+                        Button(role: .destructive) { pendingDelete = report.items.filter { selected.contains($0.id) } } label: { Label("Delete (\(selected.count))", systemImage: "trash") }
+                            .disabled(selected.isEmpty)
+                        Spacer()
+                        Button { exportSelected() } label: { Label("Export (\(selected.count))", systemImage: "square.and.arrow.up") }
+                            .disabled(selected.isEmpty)
+                    }
+                }
             }
             .onAppear { refresh() }
-            .confirmationDialog(deleteTitle, isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }), titleVisibility: .visible) {
-                Button("Delete", role: .destructive) { if let i = pendingDelete { delete(i) } }
-                Button("Cancel", role: .cancel) { pendingDelete = nil }
-            } message: { Text("This removes YTD Studio's copy only. Your original file in Files is not touched.") }
-            .confirmationDialog("Delete all temporary processing data?", isPresented: $confirmTemporary, titleVisibility: .visible) {
-                Button("Delete temporary data", role: .destructive) { cleanTemporary() }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text("Folders a running job is using, and anything changed in the last 2 minutes, are kept.") }
+            .confirmationDialog(deleteTitle, isPresented: Binding(get: { !pendingDelete.isEmpty }, set: { if !$0 { pendingDelete = [] } }), titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { delete(pendingDelete) }
+                Button("Cancel", role: .cancel) { pendingDelete = [] }
+            } message: { Text("This removes YTD Studio's copy only. Your original file in Files is not touched. Items in use are skipped.") }
             .confirmationDialog("Delete every imported mod, staged file and export stored in the app?", isPresented: $confirmAll, titleVisibility: .visible) {
-                Button("Delete all mod data", role: .destructive) { deleteAllMods() }
+                Button("Delete all mod data", role: .destructive) { delete(report.items.filter { $0.kind != .temporary }) }
                 Button("Cancel", role: .cancel) {}
-            } message: { Text("Exports you have not saved to Files will be lost. Optimisation history (small records) is kept.") }
+            } message: { Text("Exports you have not saved to Files will be lost. Items in use are skipped. Optimisation history (small records) is kept.") }
             .sheet(item: $details) { StorageDetailView(item: $0) }
+            .sheet(isPresented: $reviewTemporary) { TemporaryReviewView(items: report.items(.temporary)) { refresh() } }
+            .sheet(item: $exportJob, onDismiss: { if let u = standIn { ExportPipeline.discardStandIn(u); standIn = nil } }) { job in exportSheet(job) }
+            .sheet(isPresented: $showDiagnostics) { DiagnosticsView() }
             .fullScreenCover(isPresented: Binding(get: { reoptimize != nil }, set: { if !$0 { reoptimize = nil; refresh() } })) {
                 ModAnalyzerView(initialSource: reoptimize)
             }
@@ -59,21 +99,41 @@ struct StorageManagerView: View {
         }
     }
 
+    // MARK: Lists
+
+    private func visible(_ kind: StorageItem.Kind) -> [StorageItem] {
+        var items = report.items(kind)
+        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
+        if !q.isEmpty { items = items.filter { $0.name.lowercased().contains(q) || $0.fileType.lowercased().contains(q) } }
+        switch sort {
+        case .size: items.sort { $0.bytes > $1.bytes }
+        case .date: items.sort { $0.modified > $1.modified }
+        case .name: items.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+        return items
+    }
+
     private var deleteTitle: String {
-        guard let i = pendingDelete else { return "" }
-        return "Delete \(i.name) (\(fileSize(i.bytes)))?"
+        if pendingDelete.count == 1, let i = pendingDelete.first { return "Delete \(i.name) (\(fileSize(i.bytes)))?" }
+        return "Delete \(pendingDelete.count) items (\(fileSize(pendingDelete.reduce(0) { $0 + $1.bytes })))?"
+    }
+
+    private func figure(_ label: String, _ v: Int64?) -> some View {
+        LabeledContent(label, value: v.map(fileSize) ?? (scanned ? "None" : "Not measured"))
     }
 
     private var totalsSection: some View {
         Section {
-            LabeledContent("Used by YTD Studio", value: fileSize(report.totalBytes))
-            ForEach(StorageItem.Kind.allCases, id: \.self) { k in
-                if report.bytes(k) > 0 { LabeledContent(k.rawValue, value: fileSize(report.bytes(k))) }
-            }
-            if let free = report.availableBytes { LabeledContent("Available on this iPhone", value: fileSize(free)) }
-            if scanning { ProgressView() }
+            figure("Used by YTD Studio", scanned ? report.totalBytes : nil)
+            figure("Stored mods", scanned ? report.bytes(.importedMod) : nil)
+            figure("Staged files", scanned ? report.bytes(.staged) : nil)
+            figure("Temporary processing files", scanned ? report.bytes(.temporary) : nil)
+            figure("Exported files", scanned ? report.bytes(.export) : nil)
+            LabeledContent("Available on this iPhone", value: report.availableBytes.map(fileSize) ?? "Not measured")
+            if scanning { HStack { ProgressView(); Text("Measuring…").font(.caption) } }
+            Button { showDiagnostics = true } label: { Label("Memory & diagnostics", systemImage: "waveform.path.ecg") }
         } header: { Text("Storage") } footer: {
-            Text("Sizes are measured from the files on disk (allocated size). \"Available\" is what iOS reports for important data.")
+            Text("Sizes are measured from the files on disk (allocated size), without opening them. \"Available\" is what iOS reports for important data.")
         }
     }
 
@@ -89,116 +149,265 @@ struct StorageManagerView: View {
     private func kindSection(_ kind: StorageItem.Kind, _ items: [StorageItem]) -> some View {
         Section {
             ForEach(items) { item in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                        Spacer()
-                        Text(fileSize(item.bytes)).font(.subheadline.monospacedDigit())
+                HStack(alignment: .top, spacing: 10) {
+                    if selecting {
+                        Button { toggle(item) } label: {
+                            Image(systemName: selected.contains(item.id) ? "checkmark.circle.fill" : "circle").font(.title3)
+                        }.buttonStyle(.plain).disabled(item.inUse)
                     }
-                    Text("\(item.fileCount) file(s) • \(item.modified.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Button(role: .destructive) { pendingDelete = item } label: {
-                            Label(kind == .importedMod ? "Delete imported mod" : "Delete", systemImage: "trash")
-                        }
-                        Button { prepareExport(item) } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                        Button { details = item } label: { Label("Details", systemImage: "info.circle") }
-                        if kind == .importedMod || kind == .staged || kind == .export {
-                            Button { reoptimize = optimisable(item) } label: { Label("Re-optimise", systemImage: "bolt") }
-                        }
-                    }.buttonStyle(.bordered).font(.caption)
-                    if let exportURL, exportFor == item.id {
-                        SaveToFilesButton(title: "Save \(exportURL.lastPathComponent) to Files", filename: exportURL.lastPathComponent, source: .file(exportURL))
-                    }
+                    StorageCard(item: item, duplicateOf: duplicates[item.id], wide: sizeClass == .regular, showActions: !selecting,
+                                canReoptimise: kind == .importedMod || kind == .staged || kind == .export,
+                                onDelete: { pendingDelete = [item] }, onExport: { export(item) },
+                                onDetails: { details = item }, onReoptimise: { reoptimize = optimisable(item) })
                 }
+                .padding(.vertical, 4)
             }
-        } header: { Text(kind.rawValue) }
+        } header: { Text("\(kind.rawValue) (\(items.count))") }
     }
 
     private var cleanupSection: some View {
         Section {
-            Button(role: .destructive) { confirmTemporary = true } label: { Label("Delete all temporary data", systemImage: "trash.slash") }
+            Button { reviewTemporary = true } label: { Label("Review & delete temporary files", systemImage: "trash.slash") }
             Button(role: .destructive) { confirmAll = true } label: { Label("Delete all imported mods and exports", systemImage: "trash") }
         } header: { Text("Clean up") } footer: {
-            Text("Temporary data is also removed automatically after each job and at the next launch after a crash. Exports are never deleted automatically before you save them.")
+            Text("Temporary data is also removed automatically after each job and at the next launch after a crash. Exports are never deleted automatically before you save them, and nothing in use is deleted.")
+        }
+    }
+
+    private func exportSheet(_ job: ExportJob) -> some View {
+        NavigationStack {
+            List {
+                if let u = job.url {
+                    LabeledContent("File", value: u.lastPathComponent)
+                    LabeledContent("Size", value: fileSize(StudioFiles.size(u)))
+                    SaveToFilesButton(title: "Save to Files", filename: u.lastPathComponent, source: .file(u),
+                                      onSaved: { job.deleteAfterSave ? StudioStorage.exportSaved($0, policy: .current()) : false })
+                    ShareLink(item: u) { Label("Share…", systemImage: "square.and.arrow.up") }
+                } else if let e = job.error {
+                    Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.footnote)
+                } else {
+                    HStack { ProgressView(); Text(job.progress.isEmpty ? "Preparing…" : job.progress).font(.footnote) }
+                }
+            }
+            .navigationTitle(job.title).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { exportJob = nil; refresh() } } }
         }
     }
 
     // MARK: Actions
 
+    private func toggle(_ item: StorageItem) {
+        if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
+    }
+
     private func refresh() {
+        guard !scanning else { return }   // repeated taps never start overlapping scans
         scanning = true
         Task.detached(priority: .userInitiated) {
             let r = StudioStorage.scan()
-            await MainActor.run { report = r; scanning = false }
+            await MainActor.run { report = r; scanning = false; scanned = true; selected = selected.filter { id in r.items.contains { $0.id == id } } }
+            var map: [String: String] = [:]
+            for g in StudioStorage.possibleDuplicates(r.items) {
+                for i in g { map[i.id] = g.first { $0.id != i.id }?.name }
+            }
+            await MainActor.run { duplicates = map }
         }
     }
 
-    private func delete(_ item: StorageItem) {
-        pendingDelete = nil
-        do { let freed = try StudioStorage.delete(item); message = "Deleted \(item.name): \(fileSize(freed)) freed." }
-        catch { message = error.localizedDescription }
-        refresh()
+    private func delete(_ items: [StorageItem]) {
+        pendingDelete = []; selected.removeAll()
+        Task.detached(priority: .userInitiated) {
+            var freed: Int64 = 0, skipped: [String] = []
+            for i in items {
+                do { freed += try StudioStorage.delete(i) } catch { skipped.append("\(i.name): \(error.localizedDescription)") }
+            }
+            StudioDiagnostics.shared.record(.cleanup, detail: "storage manager deleted \(items.count - skipped.count) item(s)", bytes: freed)
+            let text = "Deleted \(items.count - skipped.count) item(s): \(fileSize(freed)) freed." + (skipped.isEmpty ? "" : "\nKept: " + skipped.joined(separator: "\n"))
+            await MainActor.run { message = text; refresh() }
+        }
     }
 
-    private func cleanTemporary() {
-        let r = StudioStorage.deleteTemporary(minimumAge: 120)
-        message = "Removed \(r.count) temporary item(s), \(fileSize(r.bytes))."
-        refresh()
+    /// A single file is exported as it is (no copy); a folder is zipped in the background (streamed, verified).
+    private func export(_ item: StorageItem) {
+        if let f = item.primaryFile { exportJob = ExportJob(title: item.name, url: f, standIn: false, deleteAfterSave: item.kind == .export); return }
+        zipAndExport([item], title: item.name, name: item.name.replacingOccurrences(of: "/", with: "_") + ".zip")
     }
 
-    private func deleteAllMods() {
-        var freed: Int64 = 0
-        for i in report.items where i.kind != .temporary { freed += (try? StudioStorage.delete(i)) ?? 0 }
-        message = "Deleted stored mods and exports: \(fileSize(freed)) freed."
-        refresh()
+    private func exportSelected() {
+        let items = report.items.filter { selected.contains($0.id) }
+        if items.count == 1, let f = items[0].primaryFile { exportJob = ExportJob(title: items[0].name, url: f, standIn: false, deleteAfterSave: items[0].kind == .export); return }
+        zipAndExport(items, title: "\(items.count) items", name: "YTDStudio-Selection.zip")
     }
 
-    /// A single file is exported as it is; a folder is zipped first (verified by ModExportBuilder).
-    private func prepareExport(_ item: StorageItem) {
-        exportFor = item.id
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: item.url.path, isDirectory: &isDir)
-        if !isDir.boolValue { exportURL = item.url; return }
-        let files = (try? FileManager.default.contentsOfDirectory(at: item.url, includingPropertiesForKeys: nil)) ?? []
-        if files.count == 1, let only = files.first, !((try? only.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) { exportURL = only; return }
-        do { exportURL = try ModExportBuilder.build(from: item.url, tag: String(UUID().uuidString.prefix(6))) }
-        catch { message = error.localizedDescription }
+    private func zipAndExport(_ items: [StorageItem], title: String, name: String) {
+        let job = ExportJob(title: title, url: nil, standIn: true)
+        exportJob = job
+        let jobID = job.id
+        Task.detached(priority: .userInitiated) {
+            do {
+                let dir = try StudioFiles.makeWorkDirectory("YTDStudio-Export")
+                let zip = try ExportPipeline.zipItems(items.map(\.url), into: dir, name: name) { done, total in
+                    Task { @MainActor in if exportJob?.id == jobID { exportJob?.progress = "Zipping \(done) of \(total) files" } }
+                }
+                ActiveWorkRegistry.shared.remove(dir)
+                await MainActor.run { if exportJob?.id == jobID { exportJob?.url = zip; standIn = zip } else { ExportPipeline.discardStandIn(zip) } }
+            } catch {
+                await MainActor.run { if exportJob?.id == jobID { exportJob?.error = error.localizedDescription } }
+            }
+        }
     }
 
     private func optimisable(_ item: StorageItem) -> URL {
-        let files = (try? FileManager.default.contentsOfDirectory(at: item.url, includingPropertiesForKeys: nil)) ?? []
-        return files.count == 1 && item.kind != .importedMod ? files[0] : item.url
+        item.kind != .importedMod ? (item.primaryFile ?? item.url) : item.url
+    }
+}
+
+/// One stored item: readable name and size, date, type and category, status, and an action area that stays
+/// readable on a narrow iPhone (2 × 2 grid; one row of four on wide screens). Labels never wrap per character.
+struct StorageCard: View {
+    let item: StorageItem
+    var duplicateOf: String?
+    var wide = false
+    var showActions = true
+    var canReoptimise = true
+    var onDelete: () -> Void = {}
+    var onExport: () -> Void = {}
+    var onDetails: () -> Void = {}
+    var onReoptimise: () -> Void = {}
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.name).font(.subheadline.weight(.semibold)).lineLimit(2).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(fileSize(item.bytes)).font(.subheadline.monospacedDigit()).fixedSize()
+            }
+            Text("\(item.fileType) • \(item.fileCount) file(s) • \(item.modified.formatted(date: .abbreviated, time: .shortened))")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            HStack(spacing: 6) {
+                badge(item.kind.rawValue, .gray)
+                if item.inUse { badge("In use", .orange) }
+                if let duplicateOf { badge("Possible duplicate of \(duplicateOf)", .yellow) }
+            }
+            if showActions {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: wide ? 4 : 2), spacing: 8) {
+                    action("Delete", "trash", role: .destructive, disabled: item.inUse, onDelete)
+                    action("Export", "square.and.arrow.up", onExport)
+                    action("Details", "info.circle", onDetails)
+                    if canReoptimise { action("Re-optimise", "bolt", disabled: item.inUse, onReoptimise) }
+                }
+            }
+        }
+    }
+
+    private func badge(_ text: String, _ color: Color) -> some View {
+        Text(text).font(.caption2.weight(.medium)).lineLimit(1).padding(.horizontal, 6).padding(.vertical, 2)
+            .background(color.opacity(0.18), in: Capsule())
+    }
+
+    private func action(_ title: String, _ icon: String, role: ButtonRole? = nil, disabled: Bool = false, _ run: @escaping () -> Void) -> some View {
+        Button(role: role, action: run) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                Text(title).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .font(.subheadline.weight(.medium))
+            .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .disabled(disabled)
+        .accessibilityLabel("\(title) \(item.name)")
+    }
+}
+
+/// Reviews temporary data before deleting it: entries in use or changed in the last 2 minutes are kept.
+private struct TemporaryReviewView: View {
+    let items: [StorageItem]
+    var onDone: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var chosen = Set<String>()
+    @State private var result: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if items.isEmpty { Text("No temporary files.").font(.footnote) }
+                ForEach(items) { i in
+                    let recent = Date().timeIntervalSince(i.modified) < 120
+                    Button { if chosen.contains(i.id) { chosen.remove(i.id) } else { chosen.insert(i.id) } } label: {
+                        HStack {
+                            Image(systemName: chosen.contains(i.id) ? "checkmark.circle.fill" : "circle")
+                            VStack(alignment: .leading) {
+                                Text(i.name).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                                Text("\(fileSize(i.bytes)) • \(i.modified.formatted(date: .omitted, time: .shortened))\(i.inUse ? " • in use" : recent ? " • changed just now" : "")")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }.disabled(i.inUse || recent)
+                }
+                if let result { Text(result).font(.footnote) }
+            }
+            .navigationTitle("Temporary files").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss(); onDone() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu("Select") {
+                        Button("All that can be deleted") { chosen = Set(items.filter { !$0.inUse && Date().timeIntervalSince($0.modified) >= 120 }.map(\.id)) }
+                        Button("None") { chosen.removeAll() }
+                    }
+                }
+                ToolbarItem(placement: .bottomBar) {
+                    Button(role: .destructive) { deleteChosen() } label: { Label("Delete \(chosen.count) item(s)", systemImage: "trash") }.disabled(chosen.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func deleteChosen() {
+        var freed: Int64 = 0, n = 0
+        for i in items where chosen.contains(i.id) { if let b = try? StudioStorage.delete(i) { freed += b; n += 1 } }
+        StudioDiagnostics.shared.record(.cleanup, detail: "temporary review deleted \(n) item(s)", bytes: freed)
+        result = "Deleted \(n) item(s), \(fileSize(freed)) freed."
+        chosen.removeAll()
     }
 }
 
 private struct StorageDetailView: View {
     let item: StorageItem
     @Environment(\.dismiss) private var dismiss
+    @State private var contents: [String]?
     var body: some View {
         NavigationStack {
             List {
                 LabeledContent("Kind", value: item.kind.rawValue)
+                LabeledContent("Type", value: item.fileType)
                 LabeledContent("Size", value: fileSize(item.bytes))
                 LabeledContent("Files", value: "\(item.fileCount)")
                 LabeledContent("Last changed", value: item.modified.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("In use", value: item.inUse ? "Yes" : "No")
                 Section("Location in the app") { Text(item.url.path).font(.caption.monospaced()).textSelection(.enabled) }
                 Section("Contents") {
-                    ForEach(contents, id: \.self) { Text($0).font(.caption.monospaced()) }
+                    if let contents { ForEach(contents, id: \.self) { Text($0).font(.caption.monospaced()) } }
+                    else { ProgressView() }
                 }
             }
             .navigationTitle(item.name).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task {
+                let url = item.url
+                let list = await Task.detached(priority: .userInitiated) { () -> [String] in
+                    guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return [url.lastPathComponent] }
+                    var out: [String] = []
+                    for case let f as URL in walker {
+                        let size = (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                        out.append(f.path.replacingOccurrences(of: url.path + "/", with: "") + "  " + fileSize(Int64(size)))
+                        if out.count >= 300 { out.append("…"); break }
+                    }
+                    return out.isEmpty ? [url.lastPathComponent] : out
+                }.value
+                contents = list
+            }
         }
-    }
-    private var contents: [String] {
-        guard let walker = FileManager.default.enumerator(at: item.url, includingPropertiesForKeys: [.fileSizeKey]) else { return [item.url.lastPathComponent] }
-        var out: [String] = []
-        for case let f as URL in walker {
-            let size = (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            out.append(f.path.replacingOccurrences(of: item.url.path + "/", with: "") + "  " + fileSize(Int64(size)))
-            if out.count >= 300 { out.append("…"); break }
-        }
-        return out.isEmpty ? [item.url.lastPathComponent] : out
     }
 }
 

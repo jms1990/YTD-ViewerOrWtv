@@ -289,3 +289,151 @@ enum PortLogParser {
         return (caps, matched)
     }
 }
+
+// MARK: - Blood Effect Dependency Inspector
+
+/// Splits the blood chain into the categories the effects use and names what blocks each one, when the data
+/// supports it. Wounds on bodies are ped-damage textures; splatter and pools come from particle effects and
+/// decals; they can fail independently, which is why wounds may work while splatter and ground decals don't.
+enum BloodEffectCategory: String, CaseIterable, Codable {
+    case bodyWounds = "Body wounds", bloodSplatter = "Blood splatter", groundDecals = "Ground decals", surfaceImpacts = "Surface impacts",
+         particleEffects = "Particle effects", bloodPools = "Blood pools", textureDependencies = "Texture dependencies",
+         shaderMaterial = "Shader / material dependencies"
+
+    /// The category of one texture inside a blood asset (nil: not specific to one category).
+    static func ofTexture(_ name: String, role: BloodRole) -> BloodEffectCategory? {
+        let t = name.lowercased()
+        if t.contains("pool") || t.contains("puddle") { return .bloodPools }
+        if t.contains("impact") || t.contains("bullet_hole") || t.contains("hole") { return .surfaceImpacts }
+        if t.contains("splat") || t.contains("spray") || t.contains("drip") { return .bloodSplatter }
+        switch role {
+        case .bodyWounds: return .bodyWounds
+        case .groundDecals: return .groundDecals
+        case .splatterParticles: return .particleEffects
+        case .effectData: return nil
+        }
+    }
+}
+
+struct BloodInspectorEntry: Identifiable, Codable {
+    var id: String { category.rawValue }
+    let category: BloodEffectCategory
+    var required: [String] = []
+    var found: [String] = []
+    var missing: [String] = []
+    var unsupported: [String] = []
+    var brokenReferences: [String] = []
+    var gpuBytes = 0, peakBytes = 0
+    var changedByOptimization: [String] = []
+    var structurallyValid: Bool?
+    /// The dependency that prevents the effect, when the data shows it.
+    var blockers: [String] = []
+    var notes: [String] = []
+    var status: String {
+        if !blockers.isEmpty { return "Blocked" }
+        if found.isEmpty && required.isEmpty { return "Not in this mod" }
+        if structurallyValid == false || !brokenReferences.isEmpty { return "Broken" }
+        if !missing.isEmpty { return "Depends on game files" }
+        return structurallyValid == true ? "Structurally valid" : "Found"
+    }
+}
+
+enum BloodEffectInspector {
+    /// `original` should be a deep profile (data-file words and resource identifiers are the references).
+    static func inspect(original: ModFunctionalityProfile, estimate: ModRuntimeEstimate, install: [OIVInstallItem] = [],
+                        exported: ModFunctionalityProfile? = nil, portReport: IOSPortReport? = nil) -> [BloodInspectorEntry] {
+        let chain = BloodChainAnalyzer.analyze(original: original, estimate: estimate, install: install, exported: exported, portReport: portReport)
+        var entries = Dictionary(uniqueKeysWithValues: BloodEffectCategory.allCases.map { ($0, BloodInspectorEntry(category: $0)) })
+        let allTextures = Set(original.files.values.flatMap { ($0.textures ?? []).map { $0.name.lowercased() } })
+        let costs = Dictionary(estimate.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        func exportedFile(_ p: String) -> FileRequirement? { exported.flatMap { $0.files[p] ?? $0.files.first { $0.key.lowercased().hasSuffix(p.lowercased()) }?.value } }
+
+        for a in chain.assets {
+            guard let f = original.files[a.path] else { continue }
+            let assetCat: BloodEffectCategory = a.role == .bodyWounds ? .bodyWounds : a.role == .groundDecals ? .groundDecals : a.role == .splatterParticles ? .particleEffects : .textureDependencies
+            var touched = Set<BloodEffectCategory>([assetCat])
+            for t in f.textures ?? [] {
+                let c = BloodEffectCategory.ofTexture(t.name, role: a.role) ?? assetCat
+                touched.insert(c)
+                entries[c]!.found.append("\(a.path)/\(t.name)")
+                if let cost = costs[a.path]?.textures.first(where: { $0.name == t.name }) { entries[c]!.gpuBytes += cost.gpuBytes }
+            }
+            if a.role == .splatterParticles { touched.insert(.bloodSplatter) }
+            if f.textures?.isEmpty ?? true { entries[assetCat]!.found.append(a.path) }
+            let changed: Bool? = exported == nil ? nil : (exportedFile(a.path).map { $0.sha256 != f.sha256 } ?? true)
+            for c in touched {
+                entries[c]!.peakBytes += a.peakBytes / max(1, touched.count)
+                if changed == true { entries[c]!.changedByOptimization.append(a.path) }
+                let ok = a.validation == .valid
+                entries[c]!.structurallyValid = (entries[c]!.structurallyValid ?? true) && ok
+                switch a.validation {
+                case .notLoaded: entries[c]!.unsupported.append(a.path); entries[c]!.blockers.append("\(a.path): \(a.notes.last ?? "not loaded by the port")")
+                case .missing: entries[c]!.blockers.append("\(a.path): \(a.notes.last ?? "missing from the export")")
+                case .invalid: entries[c]!.blockers.append("\(a.path): \(a.notes.last ?? "invalid")")
+                case .valid, .unknown: break
+                }
+                if a.installStatus == .mustReplace { entries[c]!.notes.append("\(a.path) loads only if the game already has \(a.gamePath ?? "that file").") }
+            }
+            // References from effect data: what the effects need by name.
+            if a.role == .effectData {
+                for r in a.references {
+                    let cat = BloodEffectCategory.ofTexture(r, role: .groundDecals) ?? .textureDependencies
+                    entries[.textureDependencies]!.required.append(r)
+                    if cat != .textureDependencies { entries[cat]!.required.append(r) }
+                }
+                // Names the data file uses that look like blood texture names but no dictionary of the mod has.
+                for tok in Set(f.tokens ?? []) where (tok.contains("decal") || tok.contains("blood") || tok.contains("splat")) && tok.count >= 6
+                    && !allTextures.contains(tok) && !tok.contains(".") {
+                    entries[.textureDependencies]!.missing.append(tok)
+                }
+            }
+        }
+        // Texture dependencies lost in the export are broken references.
+        if let ex = exported {
+            let after = Set(ex.files.values.flatMap { ($0.textures ?? []).map { $0.name.lowercased() } })
+            for r in Set(entries[.textureDependencies]!.required) where allTextures.contains(r) && !after.contains(r) {
+                entries[.textureDependencies]!.brokenReferences.append(r)
+                entries[.textureDependencies]!.blockers.append("\(r): referenced by the effect data but no longer in the export")
+            }
+        }
+        // Install operations the port leaves out, by category.
+        for i in install where i.status == .ignored {
+            let name = (i.gamePath as NSString).lastPathComponent.lowercased()
+            let cat: BloodEffectCategory = name.hasSuffix(".ypt") ? .particleEffects : name.contains("decal") ? .groundDecals : name.contains("wound") || name.contains("peddamage") ? .bodyWounds : .textureDependencies
+            let line = "\(i.operation) \(i.gamePath): \(i.message)"
+            if !entries[cat]!.blockers.contains(where: { $0.contains(i.gamePath) }) { entries[cat]!.blockers.append(line) }
+            if cat == .particleEffects { entries[.bloodSplatter]!.blockers.append(line) }
+        }
+        for c in [BloodEffectCategory.bloodSplatter, .particleEffects, .bloodPools] where !entries[c]!.found.isEmpty || !entries[c]!.required.isEmpty {
+            entries[c]!.notes.append(BloodChainAnalyzer.particleQualityNote)
+        }
+        entries[.shaderMaterial]!.notes.append("GTA V resources refer to shaders by hash, and YTD Studio has no verified table of shader names, so shader and material links can't be checked. Textures, alpha and names are checked instead; formats are never changed except opaque DXT5 → DXT1.")
+        for k in entries.keys {
+            entries[k]!.missing = Array(Set(entries[k]!.missing)).sorted()
+            entries[k]!.required = Array(Set(entries[k]!.required)).sorted()
+            entries[k]!.blockers = Array(Set(entries[k]!.blockers)).sorted()
+            if !entries[k]!.missing.isEmpty { entries[k]!.notes.append("Referenced but not in this mod: the game's own textures must provide them (not an error by itself).") }
+        }
+        return BloodEffectCategory.allCases.map { entries[$0]! }
+    }
+
+    static func markdown(_ entries: [BloodInspectorEntry]) -> String {
+        var s = "# Blood Effect Dependency Inspector\n\n"
+        for e in entries {
+            s += "## \(e.category.rawValue): \(e.status)\n\n"
+            if !e.required.isEmpty { s += "- Required (referenced): \(e.required.joined(separator: ", "))\n" }
+            if !e.found.isEmpty { s += "- Found: \(e.found.prefix(20).joined(separator: ", "))\n" }
+            if !e.missing.isEmpty { s += "- Not in the mod: \(e.missing.joined(separator: ", "))\n" }
+            if !e.unsupported.isEmpty { s += "- Not supported by the port: \(e.unsupported.joined(separator: ", "))\n" }
+            if !e.brokenReferences.isEmpty { s += "- Broken references: \(e.brokenReferences.joined(separator: ", "))\n" }
+            if e.gpuBytes > 0 { s += "- Estimated GPU memory: \(GraphicsBudget.mb(e.gpuBytes)); load peak share \(GraphicsBudget.mb(e.peakBytes))\n" }
+            if !e.changedByOptimization.isEmpty { s += "- Changed by optimisation: \(e.changedByOptimization.joined(separator: ", "))\n" }
+            if let v = e.structurallyValid { s += "- Structural validation: \(v ? "passed" : "failed")\n" }
+            for b in e.blockers { s += "- **Blocks the effect:** \(b)\n" }
+            for n in e.notes { s += "- \(n)\n" }
+            s += "\n"
+        }
+        s += "Parser and structural checks only. Not tested in Black Port / the GTA V iOS port.\n"
+        return s
+    }
+}

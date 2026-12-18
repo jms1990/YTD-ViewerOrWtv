@@ -20,6 +20,7 @@ struct ModLabView: View {
     @State private var reportFile: URL?
     @State private var repairResult: UniversalModEngine.OptimizeResult?
     @State private var repairTarget = ""
+    @State private var showInspector = false
 
     var body: some View {
         NavigationStack {
@@ -40,6 +41,7 @@ struct ModLabView: View {
             .navigationTitle("Mod Lab")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { cancel.set(); releaseSources(); dismiss() } } }
+            .sheet(isPresented: $showInspector) { BloodInspectorView(sources: sources) }
             .alert("Mod Lab", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
                 Button("OK", role: .cancel) { errorText = nil }
             } message: { Text(errorText ?? "") }
@@ -55,6 +57,7 @@ struct ModLabView: View {
             ForEach(sources, id: \.self) { Text($0.lastPathComponent).font(.footnote.monospaced()) }
             if !sources.isEmpty {
                 Button("Analyse again") { analyze() }.disabled(busy)
+                Button { showInspector = true } label: { Label("Blood Effect Dependency Inspector", systemImage: "drop.triangle") }.disabled(busy)
             }
         } header: { Text("Mods") } footer: {
             Text("Import several mods together to check them against each other (for example two blood mods). Every check is a static check of the files: nothing is executed and nothing is tested in the game.")

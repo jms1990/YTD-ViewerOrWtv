@@ -462,7 +462,7 @@ enum ModOptimizerEngine {
                 }
                 try out.write(to: target, options: .atomic)
                 // Re-read from disk: the written file must parse again.
-                let reread = try Data(contentsOf: target)
+                let reread = try Data(contentsOf: target, options: .mappedIfSafe)
                 var validation = Validation.unverified
                 if rec.url.pathExtension.lowercased() == "ytd" {
                     _ = try YTDDocument.open(url: target, data: reread); validation = .verified

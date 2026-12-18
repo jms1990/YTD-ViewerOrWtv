@@ -570,6 +570,12 @@ enum UniversalModEngine {
     /// Files whose optimised version breaks a requirement get their original restored and the mod is rebuilt and
     /// verified again (up to two repair passes). If it still fails, nothing is exported.
     static func optimize(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
+        // Every stage is journalled with this process's memory (diagnostics survive a termination).
+        let job = StudioJob("Optimise \(input.lastPathComponent)", cancel: cancel)
+        defer { job.finish() }
+        var options = options
+        let outerStage = options.onStage
+        options.onStage = { st in try? job.begin(st.title); outerStage?(st) }
         defer { options.onStage?(.cleaning) }
         guard options.verifyExport else { return try optimizeOnce(input, outputDirectory: outputDirectory, options: options, cancel: cancel, progress: progress) }
         options.onStage?(.inspecting)
@@ -615,6 +621,16 @@ enum UniversalModEngine {
         return result
     }
 
+    /// Memory one file needs while it is optimised: archives and packages stream member by member; a resource
+    /// is held inflated (twice: original + rebuilt) — sizes from its 16-byte header, never from reading it.
+    static func memoryEstimate(_ f: StagedFile) -> OperationEstimate {
+        let cat = ModFileCategory.classify(f.path)
+        if cat == .archive || cat == .package { return .streamed(f.path, chunk: 8 << 20) }
+        if let h = RSC7Header.read(url: f.url) { var e = OperationEstimate.resource(inflatedBytes: h.virtualSize); e.label = f.path; return e }
+        let n = StudioFiles.size(f.url)
+        return OperationEstimate(label: f.path, peakBytes: UInt64(max(0, min(n, 64 << 20))) * 2)
+    }
+
     static func optimizeOnce(_ input: URL, outputDirectory: URL, options: Options, cancel: CancelFlag = CancelFlag(), progress: @escaping Progress = { _ in }) throws -> OptimizeResult {
         let scoped = input.startAccessingSecurityScopedResource()
         defer { if scoped { input.stopAccessingSecurityScopedResource() } }
@@ -642,6 +658,8 @@ enum UniversalModEngine {
         options.onStage?(.optimizing)
         for f in files {
             if cancel.isSet { throw ZipError.cancelled }
+            // Waits in safe pause (caches released first) when this process is close to its memory limit.
+            _ = try MemoryGovernor.shared.waitUntilAdmitted(memoryEstimate(f), cancel: cancel, onPause: progress)
             let dst = staged.appendingPathComponent(f.path)
             try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
             result.inputBytes += StudioFiles.size(f.url)
@@ -911,7 +929,8 @@ enum UniversalModEngine {
         // Lossless RSC7 recompression: the new stream must inflate to the identical resource bytes.
         if options.recompressResources, status != .failed, cat != .archive, cat != .package {
             let source = replaced ? dst : f.url
-            if let data = try? Data(contentsOf: source), RSC7Header.read(data) != nil {
+            // Header first (16 bytes): only RSC7 resources are mapped, never read into memory whole.
+            if RSC7Header.read(url: source) != nil, let data = try? Data(contentsOf: source, options: .mappedIfSafe), RSC7Header.read(data) != nil {
                 if let smaller = RSC7Recompressor.recompress(data) {
                     do {
                         try smaller.write(to: dst, options: .atomic)

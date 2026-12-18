@@ -73,6 +73,9 @@ jobs:
             "YTDPocketViewer/BlackPortRuntime.swift" \
             "YTDPocketViewer/BlackPortDiagnostics.swift" \
             "YTDPocketViewer/BlackPortView.swift" \
+            "YTDPocketViewer/MemoryGovernor.swift" \
+            "YTDPocketViewer/MemoryFit.swift" \
+            "YTDPocketViewer/DiagnosticsView.swift" \
             "YTDPocketViewer/ModAnalyzerView.swift" \
             "Tests/test_engines_runtime.sh"; do
             if [ ! -f "$SOURCE_ROOT/$required" ]; then

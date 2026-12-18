@@ -14,6 +14,8 @@ struct BlackPortView: View {
     @State private var runtime = BlackPortView.loadRuntime()
     @State private var preset: BlackPortPreset = .balanced
     @State private var customMB: Double = 256
+    @State private var protection = BlackPortProtection.current()
+    @State private var inspector: [BloodInspectorEntry] = []
     @State private var source: URL?
     @State private var estimate: ModRuntimeEstimate?
     @State private var chain: BloodChainReport?
@@ -104,8 +106,28 @@ struct BlackPortView: View {
                 }
             }
             Text("Budget: \(GraphicsBudget.mb(preset.budgetBytes(runtime, customMB: Int(customMB)))) estimated peak for this mod").font(.caption)
+            VStack(alignment: .leading) {
+                Text("Safety margin: plan \(Int(protection.safetyMarginPercent)) % below the budget").font(.footnote)
+                Slider(value: $protection.safetyMarginPercent, in: 0...40, step: 1)
+            }
+            DisclosureGroup("Smallest size per kind of texture") {
+                floorStepper("Blood decals", $protection.bloodDecals)
+                floorStepper("Blood & wound textures", $protection.bloodTextures)
+                floorStepper("Particle effects", $protection.particles)
+                floorStepper("Ground & surface effects", $protection.groundEffects)
+                floorStepper("Alpha-heavy textures", $protection.alphaHeavy)
+                floorStepper("Other mod textures", $protection.other)
+                Text("Other textures are reduced first, then alpha-heavy, ground, particles, blood, and blood decals last. \"Never\" keeps that kind at full size.").font(.caption2).foregroundStyle(.secondary)
+            }.font(.footnote)
+            .onChange(of: protection) { p in p.save() }
         } header: { Text("Preset") } footer: {
             Text("Ultra/High/Balanced/Aggressive/Extreme take 40/25/15/8/4 % of the texture headroom left after the game's own 1800 MB (YTD Studio's choice, shown so you can check it). Custom sets the budget in MB. The budget is compared with the estimated peak (resident + loads at once), not the file size.")
+        }
+    }
+
+    private func floorStepper(_ label: String, _ v: Binding<Int>) -> some View {
+        Stepper(value: v, in: 0...4096, step: 32) {
+            Text("\(label): \(v.wrappedValue == 0 ? "never reduce" : "\(v.wrappedValue) px")").font(.footnote)
         }
     }
 
@@ -175,6 +197,10 @@ struct BlackPortView: View {
                 .foregroundStyle(r.withinBudget ? .green : .orange).font(.footnote)
             Text("Estimated peak \(GraphicsBudget.mb(r.before.peak)) → \(GraphicsBudget.mb(r.after?.peak ?? r.before.peak)) • GPU \(GraphicsBudget.mb(r.before.gpuTextures)) → \(GraphicsBudget.mb(r.after?.gpuTextures ?? r.before.gpuTextures)) • archive \(GraphicsBudget.mb(r.before.archiveStorage)) → \(GraphicsBudget.mb(r.after?.archiveStorage ?? r.before.archiveStorage)) • \(r.passes) pass(es)")
                 .font(.caption)
+            if let v = r.validation {
+                Label(v.passed ? "Re-read export: \(v.texturesChecked) textures keep format, mips, alpha and size limits" : "Re-read export: \(v.issues.count) problem(s)",
+                      systemImage: v.passed ? "checkmark.seal" : "xmark.seal").font(.caption).foregroundStyle(v.passed ? .green : .red)
+            }
             ForEach(r.log, id: \.self) { Text($0).font(.caption2).foregroundStyle(.secondary) }
             ForEach(r.overBudgetResponsible.prefix(6)) { f in
                 Text("Responsible: \(f.path) \(GraphicsBudget.mb(f.peakBytes))").font(.caption2.monospaced()).foregroundStyle(.orange)
@@ -195,6 +221,7 @@ struct BlackPortView: View {
         } header: { Text("Result") }
         if let after = r.after, r.outputURL != nil { figures(after, title: "Estimated runtime memory (export)") }
         if let resultChain { chainSections(resultChain, title: "Blood effect chain (export)") }
+        if !inspector.isEmpty { BloodInspectorSections(entries: inspector) }
     }
 
     private var compatibilitySection: some View {
@@ -308,7 +335,7 @@ struct BlackPortView: View {
 
     private func optimize(extraCaps: [String: [String: Int]]) {
         guard let input = source else { return }
-        let rt = runtime, pr = preset, mb = Int(customMB), plan = install, original = profileCache
+        let rt = runtime, pr = preset, mb = Int(customMB), plan = install, original = profileCache, prot = protection
         let base = StudioProcessingSettings.options()
         let flag = CancelFlag(); cancel = flag
         busy = true; status = "Starting…"; testedInGame = false; confirmedInGame = false
@@ -316,13 +343,16 @@ struct BlackPortView: View {
             do {
                 let dir = try StudioStorage.makeExportDirectory()
                 let r = try BlackPortOptimizer.optimize(input, outputDirectory: dir, runtime: rt, preset: pr, customMB: mb, base: base, extraCaps: extraCaps,
-                                                        cancel: flag) { s in Task { @MainActor in status = s } }
+                                                        protection: prot, cancel: flag) { s in Task { @MainActor in status = s } }
                 var c: BloodChainReport?
+                var insp: [BloodInspectorEntry] = []
                 if let out = r.outputURL, let original, let after = r.after {
                     let exported = try? ModIntegrity.profile(out, options: BlackPortOptimizer.budgetOptions(base), cancel: flag, deep: true)
                     c = BloodChainAnalyzer.analyze(original: original, estimate: after, install: plan, exported: exported, portReport: r.port?.after)
+                    insp = BloodEffectInspector.inspect(original: original, estimate: after, install: plan, exported: exported, portReport: r.port?.after)
                 }
-                await MainActor.run { result = r; resultChain = (c?.assets.isEmpty ?? true) ? nil : c; busy = false }
+                let inspected = insp
+                await MainActor.run { result = r; resultChain = (c?.assets.isEmpty ?? true) ? nil : c; inspector = inspected; busy = false }
             } catch {
                 await MainActor.run { busy = false; errorText = flag.isSet ? "Cancelled." : error.localizedDescription }
             }
@@ -405,5 +435,96 @@ struct BlackPortView: View {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("black_port_report.md")
         try? s.write(to: file, atomically: true, encoding: .utf8)
         reportFile = file
+    }
+}
+
+
+/// Shows the Blood Effect Dependency Inspector categories (used by Black Port and Mod Lab).
+struct BloodInspectorSections: View {
+    let entries: [BloodInspectorEntry]
+    var body: some View {
+        ForEach(entries) { e in
+            SwiftUI.Section {
+                if !e.required.isEmpty { line("Required", e.required) }
+                if !e.found.isEmpty { line("Found", e.found) }
+                if !e.missing.isEmpty { line("Not in the mod", e.missing) }
+                if !e.unsupported.isEmpty { line("Not supported by the port", e.unsupported) }
+                if !e.brokenReferences.isEmpty { line("Broken references", e.brokenReferences) }
+                if e.gpuBytes > 0 { Text("Estimated GPU memory \(GraphicsBudget.mb(e.gpuBytes))").font(.caption) }
+                if !e.changedByOptimization.isEmpty { line("Changed by optimisation", e.changedByOptimization) }
+                if let v = e.structurallyValid { Text("Structural validation: \(v ? "passed" : "failed")").font(.caption).foregroundStyle(v ? .green : .red) }
+                ForEach(e.blockers, id: \.self) { Label($0, systemImage: "exclamationmark.octagon").font(.caption).foregroundStyle(.red) }
+                ForEach(e.notes, id: \.self) { Text($0).font(.caption2).foregroundStyle(.secondary) }
+            } header: { Text("\(e.category.rawValue): \(e.status)") }
+        }
+    }
+    private func line(_ label: String, _ items: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption.bold())
+            Text(items.prefix(12).joined(separator: ", ") + (items.count > 12 ? " … (+\(items.count - 12))" : "")).font(.caption2.monospaced()).lineLimit(6)
+        }
+    }
+}
+
+/// Mod Lab ▸ Blood Effect Dependency Inspector: runs the inspector on the imported mods (static checks only).
+struct BloodInspectorView: View {
+    let sources: [URL]
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [BloodInspectorEntry] = []
+    @State private var busy = true
+    @State private var errorText: String?
+    @State private var reportFile: URL?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if busy { HStack { ProgressView(); Text("Reading resources and references…").font(.footnote) } }
+                if let errorText { Text(errorText).font(.footnote).foregroundStyle(.red) }
+                if !entries.isEmpty {
+                    SwiftUI.Section {
+                        Text("Parser and structural checks only. Nothing here was tested in Black Port / the GTA V iOS port.").font(.caption)
+                        if let reportFile { ShareLink(item: reportFile) { Label("Share report", systemImage: "doc.text") } }
+                    }
+                    BloodInspectorSections(entries: entries)
+                }
+            }
+            .navigationTitle("Blood Effect Dependencies").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .task { await run() }
+        }
+    }
+
+    private func run() async {
+        let srcs = sources, rt = BlackPortView.loadRuntime(), options = StudioProcessingSettings.options()
+        let r: Result<[BloodInspectorEntry], Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                var all: [BloodInspectorEntry] = []
+                for src in srcs {
+                    let profile = try ModIntegrity.profile(src, options: options, deep: true)
+                    let est = BlackPortEstimator.estimate(profile, runtime: rt)
+                    let plan = src.pathExtension.lowercased() == "oiv" ? ((try? OIVPackage.open(src).0).map { PortOIVResolver.plan($0) } ?? []) : []
+                    let rep = try? IOSPortCompatibility.check(src)
+                    let e = BloodEffectInspector.inspect(original: profile, estimate: est, install: plan, portReport: rep)
+                    all = all.isEmpty ? e : zip(all, e).map { a, b in
+                        var m = a
+                        m.required += b.required; m.found += b.found; m.missing += b.missing; m.unsupported += b.unsupported
+                        m.brokenReferences += b.brokenReferences; m.gpuBytes += b.gpuBytes; m.peakBytes += b.peakBytes; m.blockers += b.blockers
+                        m.structurallyValid = [a.structurallyValid, b.structurallyValid].compactMap { $0 }.isEmpty ? nil : !([a.structurallyValid, b.structurallyValid].contains(false))
+                        m.notes = Array(Set(a.notes + b.notes)).sorted()
+                        return m
+                    }
+                }
+                return .success(all)
+            } catch { return .failure(error) }
+        }.value
+        busy = false
+        switch r {
+        case .success(let e):
+            entries = e
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("blood_effect_dependencies.md")
+            try? BloodEffectInspector.markdown(e).write(to: file, atomically: true, encoding: .utf8)
+            reportFile = file
+        case .failure(let e): errorText = e.localizedDescription
+        }
     }
 }

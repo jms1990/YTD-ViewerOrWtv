@@ -11,9 +11,22 @@ extension UTType {
 @main
 struct YTDPocketViewerApp: App {
     @StateObject private var appearance = StudioAppearance.shared
+    @Environment(\.scenePhase) private var scenePhase
     init() {
+        // Memory: journal this launch (the previous run is summarised from the journal), watch system memory
+        // pressure and UIKit memory warnings, release caches when they arrive.
+        let governor = MemoryGovernor.shared
+        StudioDiagnostics.shared.record(.launch, detail: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, snapshot: governor.sample())
+        governor.startMonitoring()
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { _ in
+            MemoryGovernor.shared.noteMemoryWarning(source: "UIKit memory warning")
+        }
+        governor.registerPurger("URLCache") { URLCache.shared.removeAllCachedResponses() }
         // Scratch data left behind by an interrupted or crashed run (never exports or kept mods).
-        Task.detached(priority: .utility) { _ = StudioStorage.cleanAbandoned() }
+        Task.detached(priority: .utility) {
+            let r = StudioStorage.cleanAbandoned()
+            if r.count > 0 { StudioDiagnostics.shared.record(.cleanup, detail: "launch cleanup: \(r.count) item(s)", bytes: r.bytes) }
+        }
     }
     var body: some Scene {
         WindowGroup {
@@ -21,6 +34,13 @@ struct YTDPocketViewerApp: App {
                 .environmentObject(appearance)
                 .tint(appearance.accentColor)
                 .preferredColorScheme(appearance.colorScheme)
+        }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .background: StudioDiagnostics.shared.record(.background, snapshot: MemoryGovernor.shared.sample())
+            case .active: StudioDiagnostics.shared.record(.foreground, snapshot: MemoryGovernor.shared.sample())
+            default: break
+            }
         }
     }
 }
@@ -276,7 +296,7 @@ struct ContentView: View {
         isImporting = true
         Task {
             do {
-                let staged = try await Task.detached(priority: .userInitiated) { try ImportStager.stage(source) }.value
+                let staged = try await Task.detached(priority: .userInitiated) { try ImportStager.stage(source, retain: false) }.value
                 isImporting = false
                 routeImportedFile(staged)
             } catch {
