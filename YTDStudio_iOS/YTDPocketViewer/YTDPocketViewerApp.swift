@@ -257,6 +257,7 @@ struct ContentView: View {
     @State private var showModAnalyzer = false
     @State private var showModLab = false
     @State private var showIOSPort = false
+    @State private var showBlackPort = false
     @State private var showStorage = false
     @State private var showDevice = false
     @State private var showAdvanced = false
@@ -345,6 +346,7 @@ struct ContentView: View {
             .fullScreenCover(isPresented: $showModAnalyzer) { ModAnalyzerView() }
             .fullScreenCover(isPresented: $showModLab) { ModLabView() }
             .fullScreenCover(isPresented: $showIOSPort) { IOSPortView() }
+            .fullScreenCover(isPresented: $showBlackPort) { BlackPortView() }
             .sheet(isPresented: $showStorage) { StorageManagerView() }
             .sheet(isPresented: $showDevice) { DeviceCompatibilityView() }
             .fullScreenCover(isPresented: $showAdvanced) { AdvancedControlsView() }
@@ -408,6 +410,13 @@ struct ContentView: View {
             }
             Button { showIOSPort = true } label: {
                 Label("GTA V iOS Port: check & make port-ready", systemImage: "iphone.gen3.badge.play").font(.system(size: 15, weight: .bold))
+                    .frame(maxWidth: .infinity).padding(.vertical, 15)
+                    .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
+                    .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))
+                    .foregroundStyle(appearance.accentColor)
+            }
+            Button { showBlackPort = true } label: {
+                Label("Black Port runtime: memory budget & blood FX", systemImage: "memorychip").font(.system(size: 15, weight: .bold))
                     .frame(maxWidth: .infinity).padding(.vertical, 15)
                     .background(appearance.surfaceColor, in: RoundedRectangle(cornerRadius: appearance.cardRadius))
                     .overlay(RoundedRectangle(cornerRadius: appearance.cardRadius).stroke(appearance.accentColor, lineWidth: 1.5))

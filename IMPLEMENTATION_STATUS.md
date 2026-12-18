@@ -16,7 +16,7 @@ Builds through commit a27264b reached `IOS-BUILD` (GitHub Actions, verified IPA)
 - Engines are Foundation-only Swift files, compiled into the app AND into `Tests/test_engines_runtime.sh`
   (swiftc on Linux/macOS): `StudioPlatform`, `YTDCore`, `BlockResampler`, `YTDMipOptimizer`, `RPF7ArchiveEditor`,
   `RPFTexturePipeline`, `GTAResourceEngine`, `PluginScriptAnalyzer`, `ZipArchive`, `AudioEngine`, `OIVPackage`,
-  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
+  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`, `IOSPortCompatibility`, `BlackPortRuntime`, `BlackPortDiagnostics`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
 - The compiler fixes that `ios.yml` used to patch into the extracted archive at build time are now in the
   source; the workflow only verifies they are present.
 
@@ -51,6 +51,89 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Universal import → analyse → optimise → export | folder, ZIP, OIV, RPF (nested), single files | textures only; others byte-identical | SWIFT-LINUX | duplicates by SHA-256, unresolved references listed |
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
+
+## Session 12 — Black Port GTA V iOS runtime memory model; Blood of the Fallen dependency diagnostics
+
+**Naming.** No project called "Black Port" for GTA V could be found online (the only "black-ios" port found is
+of the 2006 game *Black*). The "Black Port GTA V — iOS Runtime" target therefore follows the GTA V iOS port's
+published MIT source (forks HoopersSkyy/Amiruddin9 of gta5-ios-port, read only). Every setting is adjustable
+and can be calibrated from the port's own log. If "Black Port" is a different build, its numbers must be
+checked against its log.
+
+Memory kept apart (`BlackPortRuntime.swift`):
+- device hardware: `DeviceProfile`;
+- the game's memory limit: `os_proc_available_memory + footprint`, or the port's Memory cap, editable by the user;
+- the game's own reserve: 1800 MB (`EngineHost.c`);
+- engine video memory: limit − 1800, halved when BC textures are decoded, minimum 640;
+- YTD Studio's own memory: not counted;
+- the mod's estimated memory, as five figures: archive storage, CPU conversion peak, GPU textures,
+  temporary load memory (N loads at once), and peak = resident + loads.
+
+The game's memory is never read. These are estimates from the port's rules, not measurements.
+
+| Port rule (port source) | Model | Evidence |
+|---|---|---|
+| GPU reads BC only on iOS 16.4+ with `supportsBCTextureCompression` (`MRShaders.mm`) | `gpuReadsBC` toggle (device default) | SWIFT-LINUX |
+| When BC isn't read natively: BC2/3/7 → RGBA8, BC4 → R8, BC5 → RG8, BC1 → ASTC 4×4 (16 B per block) | `BlackPortMemoryModel.cost` | SWIFT-LINUX (DXT5 4×, BC1 2×, BC4/5 2×) |
+| Largest mip skipped at ≥ 512² (≥ 2 mips, not A8) when decoded; Lite skips above 128² (`MRRenderer.mm`) | `bigMipSkipSide`, `lite` | SWIFT-LINUX |
+| Decode copy + upload copy of a level | transient = 2 × the largest level | model only |
+
+**Presets** (`BlackPortPreset`):
+- Ultra / High / Balanced / Aggressive / Extreme take 40 / 25 / 15 / 8 / 4 % of the texture headroom (limit − 1800 MB). These shares are YTD Studio's choice and are shown in the UI.
+- Custom sets the budget in MB.
+
+**Planner** (`BlackPortPlanner`):
+- Halves the texture with the largest GPU cost first.
+- Drops whole top mip levels; single-level textures are resampled.
+- Formats, alpha and mip chains are kept.
+- Non-blood textures are reduced first.
+- Blood, decal and wound textures never go below 256 px, particles below 128 px, others below 64 px.
+- A texture with a cap of 0 ("keep") is never reduced.
+
+**Optimizer** (`BlackPortOptimizer`):
+- Exports through `IOSPortCompatibility.makeReady` (verification, the 16 MB rule, header fixes).
+- Re-profiles the export, re-estimates it, and tightens again, up to 3 passes.
+- If the budget is still not met, it says so and lists the responsible files.
+
+Blood (`BlackPortDiagnostics.swift`):
+- `PortOIVResolver` reads how the port's installer (`NativeOIV.m`, `NativeAssets.m`) treats each OIV operation:
+  - left out: `<delete>`, edits inside archives, archive within an archive, and new files inside archives (when the game file index is imported);
+  - must replace an existing game file: files one archive deep;
+  - loads: loose files and add-on packs.
+- `IOSPortCompatibility.check` now includes these findings for .oiv files.
+- `BloodChainAnalyzer` sorts files into four roles: wounds (ped damage), splatter particles (.ypt), ground decals and effect data.
+  - For each asset it reports: its game path, install status, references in both directions, transparency, GPU and peak memory, and its validation state.
+  - Validation states: valid, missing, invalid, not loaded by the port (≥ 16 MB inside an archive, or left out).
+  - Against an export, a texture that has disappeared is reported as missing, and lost transparency as invalid.
+  - It also notes the port's `-particleQuality=0` presets as a hypothesis for wounds showing without splatter. **Not verified in the game.**
+- `PortLogParser` reads the port's log, a pasted error, or a screenshot (OCR with Vision on iOS):
+  - memory cap, video memory and BC support, which calibrate the runtime;
+  - files the log says were left out or are over 16 MB;
+  - version problems, "needs N MB" messages and out-of-memory lines.
+  - `caps(for:)` halves only the textures of the blamed files once more, never below their floor; every other file keeps its caps.
+
+**Blood of the Fallen is NOT marked fixed.** The user's mod files were not available. The likely causes are diagnosed with evidence from the port's source, but none is confirmed:
+- splatter `.ypt` files nested in archives or ≥ 16 MB;
+- new files inside archives;
+- particle quality 0.
+
+Run the new screen on the real OIV, then check the result in the game.
+
+UI: `BlackPortView` (hub button "Black Port runtime: memory budget & blood FX"):
+- runtime settings, preset, and the five figures (original and export);
+- the blood chain and the OIV install plan;
+- optimise; the compatibility checks (structurally validated / within budget by estimate / tested in game / confirmed working; the last two are set by the user only);
+- log, crash or screenshot import with targeted re-optimisation, and a shareable report.
+
+Not run on a device.
+
+Tests (SWIFT-LINUX): engines **392 passed / 0 failed** (+39). Fixture: an OIV with a 6-texture transparent fxdecal.ytd, a 1024² wound dictionary, a .ypt, bloodfx.dat, nested and DLC particles, and a delete.
+- Balanced brings the estimated peak from 121.2 MB to 59.4 MB (60 MB budget); Aggressive to 15.5 MB (32 MB budget). The exports differ.
+- GPU memory goes from 25.4 MB to 10.2 MB (DXT5 decoded), and the archive is smaller.
+- All decal textures are kept, at 256 px or more, with alpha formats.
+- With an impossible 2 MB budget, the result is reported as over budget, with the responsible files.
+- Covered: the resolver cases, the missing / invalid / 20 MB-particle validations, the log parser with targeted caps, and an estimate inside a nested RPF.
+- RPF7 reader, RPF7 editor, BC4/BC5 and DDS export pass; Python 124 OK.
 
 ## Session 11 — GTA V iOS port compatibility; RPF7 header byte-order correction
 
@@ -268,6 +351,12 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
 - No real AWC, real embedded-texture YDR/YFT, or the user's `_ios_car_textures.rpf` were available.
 
 ## Exact next task
+000. Open "Black Port runtime", import the real Blood of the Fallen OIV, and read the blood chain and the install plan.
+     - Look for any splatter or decal asset marked "Left out" or "Not loaded".
+     - Choose Balanced, then optimise, save and install it.
+     - Play until blood appears, then import the port's log (or a screenshot) and use "Re-optimise only the files the log blames" if it names files.
+     - Then test with the port's Quality preset (particleQuality=1) to confirm or rule out the particle-quality hypothesis.
+     - Record the outcome with the "Tested in game" / "Confirmed working" toggles.
 00. For the GTA V iOS port: open "GTA V iOS Port", import the mod, tap "Fix and optimise", save the .zip/.oiv and
    install it with the port's Settings › Mods › Install a mod…. Read the port's log (Settings › This device) for
    "Mods: … ignored" lines and report any that YTD Studio's check did not predict.

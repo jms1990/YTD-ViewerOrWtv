@@ -140,6 +140,7 @@ enum IOSPortCompatibility {
                                          message: "The port's installer can't open .7z yet; export as .zip (or .oiv) for it."))
         }
         if ext == "zip" || ext == "oiv" { report.findings += zipFindings(input, isOIV: ext == "oiv") }
+        if ext == "oiv" { report.findings += oivFindings(input, label: input.lastPathComponent) }
         let work = try StudioFiles.makeWorkDirectory("YTDStudio-Port")
         defer { try? FileManager.default.removeItem(at: work); ActiveWorkRegistry.shared.remove(work) }
         var notes: [String] = []
@@ -174,6 +175,7 @@ enum IOSPortCompatibility {
                 report.findings.append(.init(level: .ignored, path: f.path, message: "Inside an archive within an archive (\(game)); the port doesn't support that yet."))
             }
         }
+        if ext == "oiv" { report.findings += oivFindings(f.url, label: f.path) }
         guard let head = readHead(f.url) else { return }
         if head.magic == IOSPortRules.rsc7Magic {
             report.resourcesChecked += 1
@@ -204,6 +206,18 @@ enum IOSPortCompatibility {
         }
         if ext == "dll", !IOSPortRules.loaderFiles.contains(name) { return "C# script (ScriptHookVDotNet) DLL: the port can't run .NET." }
         return nil
+    }
+
+    /// OIV operations the port's installer would leave out (archive within archive, edits inside archives, <delete>).
+    static func oivFindings(_ url: URL, label: String, index: PortGameIndex? = nil) -> [IOSPortFinding] {
+        guard let (pkg, _) = try? OIVPackage.open(url) else { return [] }
+        return PortOIVResolver.plan(pkg, index: index).compactMap { i in
+            switch i.status {
+            case .ignored: return IOSPortFinding(level: .ignored, path: label + " ▸ " + i.gamePath, message: i.message)
+            case .mustReplace: return IOSPortFinding(level: .note, path: label + " ▸ " + i.gamePath, message: i.message)
+            case .loads: return nil
+            }
+        }
     }
 
     /// The .oiv / .zip container rules of the port's installer.

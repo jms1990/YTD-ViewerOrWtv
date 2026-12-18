@@ -1,0 +1,291 @@
+import Foundation
+
+// Diagnostics for the GTA V iOS port runtime ("Black Port" target): where each OIV operation ends up under the
+// port's installer rules, the blood/decal dependency chain with per-asset status and memory, and the port's own
+// log read back into actions. Rules: app/Source/NativeOIV.m (oivContent: <archive>/<add>/<text>/<xml> only; edits
+// only on loose files), app/Source/NativeAssets.m (paths, archive within archive, 16 MB), docs/MODS.md
+// ("Replacing files inside an archive that is inside another archive — Not yet"; "Adding a brand-new file to one of
+// the game's archives — Not yet"). MIT, GTA V iOS port contributors. Nothing here was run on the port.
+
+struct OIVInstallItem: Identifiable, Codable {
+    enum Status: String, Codable { case loads = "Loads", mustReplace = "Must replace an existing game file", ignored = "Left out by the port" }
+    var id: String { "\(operation)|\(gamePath)|\(source ?? "")" }
+    let operation: String
+    let source: String?
+    /// The staged path of the package content ("content/…"), to link it to the file profile.
+    let contentPath: String?
+    let gamePath: String
+    let status: Status
+    let message: String
+}
+
+/// The game's file index the port writes (Library/Caches/game-file-index.txt inside the port's data folder):
+/// "# game file index v1 …" then one "archive/path/inside" per line.
+struct PortGameIndex {
+    var paths: Set<String> = []
+    var version = ""
+    static func parse(_ text: String) -> PortGameIndex {
+        var i = PortGameIndex()
+        for line in text.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("#") { if line.hasPrefix("# game file index") { i.version = String(line.dropFirst(18)) }; continue }
+            let p = line.trimmingCharacters(in: .whitespaces).lowercased()
+            if !p.isEmpty { i.paths.insert(p.hasPrefix("@") ? String(p.dropFirst()) : p) }
+        }
+        return i
+    }
+    func contains(_ gamePath: String) -> Bool { paths.contains(gamePath.lowercased()) }
+}
+
+enum PortOIVResolver {
+    /// The operations of an .oiv as the port's installer would apply them.
+    static func plan(_ pkg: OIVPackage, index: PortGameIndex? = nil) -> [OIVInstallItem] {
+        pkg.operations.map { op in
+            let raw = (op.archiveChain + [op.target]).map { $0.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) }
+                .filter { !$0.isEmpty }.joined(separator: "/")
+            let game = IOSPortRules.translate(raw)
+            let lower = game.lowercased()
+            let rpfLevels = lower.components(separatedBy: ".rpf/").count - 1
+            let content = op.source.map { "content/" + $0.replacingOccurrences(of: "\\", with: "/") }
+            func item(_ s: OIVInstallItem.Status, _ m: String) -> OIVInstallItem {
+                OIVInstallItem(operation: op.action.rawValue, source: op.source, contentPath: content, gamePath: game, status: s, message: m)
+            }
+            switch op.action {
+            case .delete:
+                return item(.ignored, "<delete> is not an operation the port's installer applies (only <add>, <text> and <xml>).")
+            case .textAppend, .unsupported where op.detail.lowercased().contains("xml") || op.detail.lowercased().contains("text") || op.action == .textAppend:
+                if rpfLevels > 0 { return item(.ignored, "Edit of a file inside an archive: the port edits only loose files.") }
+                return item(.loads, "Edit of a loose game file.")
+            case .unsupported:
+                return item(.ignored, "Operation the port's installer doesn't apply: \(op.detail)")
+            case .add:
+                if rpfLevels >= 2 { return item(.ignored, "Inside an archive within an archive (\(game)): the port doesn't load files there yet.") }
+                if rpfLevels == 1 {
+                    if let index {
+                        return index.contains(game) ? item(.loads, "Replaces a file the game has (checked against the game's file index).")
+                                                    : item(.ignored, "The game has no \(game): new files inside the game's archives aren't supported by the port.")
+                    }
+                    return item(.mustReplace, "Goes inside \(game.components(separatedBy: ".rpf/")[0]).rpf: it loads only if the game already has this file there (import the game's file index to check).")
+                }
+                if lower.hasPrefix("x64/dlcpacks/") && lower.hasSuffix("/dlc.rpf") { return item(.loads, "Add-on pack: added to the game's pack list.") }
+                return item(.loads, "Loose game file: replaced whole.")
+            }
+        }
+    }
+}
+
+// MARK: Blood chain
+
+struct BloodAsset: Identifiable, Codable {
+    enum Validation: String, Codable { case valid = "Valid", missing = "Missing", invalid = "Invalid", notLoaded = "Not loaded by the port", unknown = "Not checked" }
+    var id: String { path }
+    let role: BloodRole
+    let path: String
+    /// Where the port puts it (OIV) or nil for loose / unknown installs.
+    var gamePath: String?
+    var installStatus: OIVInstallItem.Status?
+    var references: [String] = []
+    var referencedBy: [String] = []
+    var textures: Int = 0
+    var transparentTextures: Int = 0
+    var archiveBytes = 0, gpuBytes = 0, peakBytes = 0
+    var validation: Validation = .unknown
+    var notes: [String] = []
+}
+
+struct BloodChainReport: Codable {
+    var assets: [BloodAsset] = []
+    /// Roles with no asset in the mod (the game's own assets are then used for them).
+    var rolesMissing: [BloodRole] = []
+    /// Port settings that affect a role (evidence from the port's source), shown with the report.
+    var runtimeNotes: [String] = []
+    func assets(_ r: BloodRole) -> [BloodAsset] { assets.filter { $0.role == r } }
+    /// A role is complete when every asset of it is valid and loads.
+    func roleStatus(_ r: BloodRole) -> BloodAsset.Validation {
+        let a = assets(r)
+        if a.isEmpty { return .unknown }
+        if a.contains(where: { $0.validation == .missing }) { return .missing }
+        if a.contains(where: { $0.validation == .invalid }) { return .invalid }
+        if a.contains(where: { $0.validation == .notLoaded }) { return .notLoaded }
+        return a.allSatisfy { $0.validation == .valid } ? .valid : .unknown
+    }
+    var markdown: String {
+        var s = "# Blood effect dependency report\n\n"
+        for r in BloodRole.allCases {
+            s += "## \(r.rawValue): \(assets(r).isEmpty ? "not in this mod (the game's own assets are used)" : roleStatus(r).rawValue)\n\n"
+            for a in assets(r) {
+                s += "- `\(a.path)`" + (a.gamePath.map { " → `\($0)`" } ?? "") + ": \(a.validation.rawValue); \(a.textures) texture(s), \(a.transparentTextures) with transparency; "
+                s += "stored \(GraphicsBudget.mb(a.archiveBytes)), GPU \(GraphicsBudget.mb(a.gpuBytes)), peak \(GraphicsBudget.mb(a.peakBytes))"
+                if !a.references.isEmpty { s += "; refers to " + a.references.prefix(12).joined(separator: ", ") }
+                if !a.referencedBy.isEmpty { s += "; used by " + a.referencedBy.prefix(6).joined(separator: ", ") }
+                s += a.notes.isEmpty ? "\n" : "\n  - " + a.notes.joined(separator: "\n  - ") + "\n"
+            }
+            s += "\n"
+        }
+        if !runtimeNotes.isEmpty { s += "## Port settings that affect blood\n\n" + runtimeNotes.map { "- \($0)" }.joined(separator: "\n") + "\n" }
+        s += "\nStatic checks only: nothing was tested in the game.\n"
+        return s
+    }
+}
+
+enum BloodChainAnalyzer {
+    static let particleQualityNote = "The port starts the game with -particleQuality=0 (Low) on its Ultra Performance, Battery, Performance and Balanced presets, and particle quality can't be set apart from the preset (app/App/GraphicsOptions.swift). Blood splatter and the ground decals it leaves are particle effects; wounds on bodies are ped damage decals and don't depend on it. If wounds show but splatter doesn't, test with the port's Quality preset or higher (particleQuality=1). Not verified in the game."
+
+    /// Builds the chain from a profile (deep), its estimate and, for .oiv mods, the port install plan.
+    /// `exported` is the export's profile: assets present in the original must still be there and keep transparency.
+    static func analyze(original: ModFunctionalityProfile, estimate: ModRuntimeEstimate, install: [OIVInstallItem] = [],
+                        exported: ModFunctionalityProfile? = nil, portReport: IOSPortReport? = nil) -> BloodChainReport {
+        var rep = BloodChainReport()
+        let costs = Dictionary(estimate.files.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        let byContent = Dictionary(install.compactMap { i in i.contentPath.map { ($0.lowercased(), i) } }, uniquingKeysWith: { a, _ in a })
+        let textureNames = Set(original.files.values.flatMap { ($0.textures ?? []).map { $0.name.lowercased() } })
+        let effectNames = Set(original.files.values.filter { $0.path.lowercased().hasSuffix(".ypt") }.flatMap { $0.strings ?? [] })
+        let portProblems = Dictionary((portReport?.problems ?? []).map { ($0.path.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        for f in original.files.values.sorted(by: { $0.path < $1.path }) {
+            let names = (f.textures ?? []).map { $0.name.lowercased() }
+            guard let role = BloodRole.classify(path: f.path, textureNames: names) else { continue }
+            var a = BloodAsset(role: role, path: f.path)
+            a.textures = names.count
+            a.transparentTextures = (f.textures ?? []).filter { t in t.stats.values.contains { $0.transparent > 0.01 } }.count
+            if let c = costs[f.path] { a.archiveBytes = c.archiveBytes; a.gpuBytes = c.gpuBytes; a.peakBytes = c.peakBytes }
+            // References: words of data files that are texture or effect names of the mod; resources' identifiers.
+            if let toks = f.tokens { a.references = toks.filter { textureNames.contains($0) || effectNames.contains($0) }.sorted() }
+            if let strs = f.strings { a.references += strs.filter { textureNames.contains($0) && !names.contains($0) }.sorted() }
+            let own = Set(names)
+            a.referencedBy = original.files.values.filter { $0.path != f.path && !own.isDisjoint(with: Set($0.tokens ?? [])) }.map(\.path).sorted()
+            // Install under the port.
+            let key = f.path.lowercased()
+            let installKey = byContent.keys.first { key.hasSuffix($0) }
+            if let k = installKey, let i = byContent[k] { a.gamePath = i.gamePath; a.installStatus = i.status; if i.status != .loads { a.notes.append(i.message) } }
+            else if let g = IOSPortRules.gamePath(f.path) { a.gamePath = g }
+            // Validation.
+            if let err = f.openError { a.validation = .invalid; a.notes.append("Does not open: \(err)") }
+            else if let p = portProblems[key] { a.validation = p.level == .stops ? .invalid : .notLoaded; a.notes.append(p.message) }
+            else if a.installStatus == .ignored { a.validation = .notLoaded }
+            else { a.validation = .valid }
+            if a.installStatus == .mustReplace { a.notes.append("Loads only if the game already has this file at that path.") }
+            if let ex = exported {
+                if let g = ex.files[f.path] ?? ex.files.first(where: { $0.key.lowercased().hasSuffix(key) })?.value {
+                    let missing = Set(names).subtracting((g.textures ?? []).map { $0.name.lowercased() })
+                    if !missing.isEmpty { a.validation = .missing; a.notes.append("Export lost texture(s): " + missing.sorted().joined(separator: ", ")) }
+                    // Only textures still in the export: a lost texture is reported as missing above.
+                    let lostAlpha = (f.textures ?? []).filter { o in
+                        guard o.stats.values.contains(where: { $0.transparent > 0.01 }),
+                              let n = (g.textures ?? []).first(where: { $0.name.lowercased() == o.name.lowercased() }) else { return false }
+                        return !n.stats.values.contains { $0.transparent > 0.005 }
+                    }
+                    if !lostAlpha.isEmpty { a.validation = .invalid; a.notes.append("Transparency lost in the export: " + lostAlpha.map(\.name).joined(separator: ", ")) }
+                    if g.openError != nil { a.validation = .invalid; a.notes.append("Exported file does not open: \(g.openError!)") }
+                } else { a.validation = .missing; a.notes.append("Missing from the export.") }
+            }
+            if role == .splatterParticles, a.archiveBytes >= IOSPortRules.maxResourceInsideArchive, (a.gamePath ?? "").lowercased().contains(".rpf/") {
+                a.notes.append("\(GraphicsBudget.mb(a.archiveBytes)): the port leaves out resources of 16 MB or more inside archives — the splatter particles would not load.")
+                if a.validation == .valid { a.validation = .notLoaded }
+            }
+            rep.assets.append(a)
+        }
+        rep.rolesMissing = BloodRole.allCases.filter { rep.assets($0).isEmpty }
+        if !rep.assets.isEmpty { rep.runtimeNotes.append(particleQualityNote) }
+        return rep
+    }
+}
+
+// MARK: Port log feedback
+
+struct PortLogFinding: Identifiable, Codable {
+    enum Kind: String, Codable { case ignoredFile = "File left out", versionProblem = "Wrong resource version", tooLarge = "Over 16 MB inside an archive",
+                                 memoryLimit = "Memory limit", videoMemory = "Engine video memory", needsMemory = "Needs more memory",
+                                 outOfMemory = "Out of memory", modInstalled = "Mod installed", other = "Other" }
+    var id: String { kind.rawValue + "|" + line }
+    let kind: Kind
+    let line: String
+    /// The file the line names (last path component), when it names one.
+    var file: String?
+    var megabytes: Double?
+}
+
+struct PortLogAnalysis {
+    var findings: [PortLogFinding] = []
+    /// Values read from the log, to calibrate the runtime.
+    var limitMB: Int?
+    var videoMemoryMB: Int?
+    var gpuReadsBC: Bool?
+    func apply(to rt: BlackPortRuntime) -> BlackPortRuntime {
+        var r = rt
+        if let l = limitMB { r.limitMB = l }
+        if let b = gpuReadsBC { r.gpuReadsBC = b }
+        if limitMB != nil || gpuReadsBC != nil { r.source = "calibrated from the port's log" }
+        return r
+    }
+    /// Files the log blames, lower-cased names.
+    var failingFiles: Set<String> { Set(findings.filter { [.ignoredFile, .versionProblem, .tooLarge, .needsMemory].contains($0.kind) }.compactMap { $0.file?.lowercased() }) }
+}
+
+enum PortLogParser {
+    static func number(_ s: String, _ pattern: String) -> Double? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let m = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)), m.numberOfRanges > 1,
+              let r = Range(m.range(at: 1), in: s) else { return nil }
+        return Double(s[r].replacingOccurrences(of: ",", with: "."))
+    }
+    static func fileName(_ s: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: "([A-Za-z0-9_\\-./\\\\]+\\.(?:ytd|ypt|ydr|ydd|yft|ymt|rpf|dat|meta|xml))", options: .caseInsensitive) else { return nil }
+        let ms = re.matches(in: s, range: NSRange(s.startIndex..., in: s))
+        // The file a "Mods:" line is about comes first; a container name may follow.
+        guard let m = ms.first, let r = Range(m.range(at: 1), in: s) else { return nil }
+        return (String(s[r]).replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+    }
+
+    /// Reads the port's log (Settings › This device › Send log) or any pasted error text (including OCR of a screenshot).
+    static func parse(_ text: String) -> PortLogAnalysis {
+        var a = PortLogAnalysis()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            let l = line.lowercased()
+            guard !l.isEmpty else { continue }
+            var f: PortLogFinding?
+            if l.contains("memory cap:"), let cap = number(line, "memory cap:\\s*([0-9]+)\\s*mb") {
+                a.limitMB = Int(cap); f = PortLogFinding(kind: .memoryLimit, line: line, megabytes: cap)
+            } else if l.contains("video memory for the engine") {
+                if let v = number(line, "engine:\\s*([0-9]+)\\s*mb") { a.videoMemoryMB = Int(v) }
+                if let lim = number(line, "memory limit\\s*([0-9]+)\\s*mb"), a.limitMB == nil { a.limitMB = Int(lim) }
+                if l.contains("gpu reads bc") { a.gpuReadsBC = true } else if l.contains("bc textures decoded") { a.gpuReadsBC = false }
+                f = PortLogFinding(kind: .videoMemory, line: line, megabytes: number(line, "engine:\\s*([0-9]+)\\s*mb"))
+            } else if l.contains("over 16 mb") || l.contains("too large to hold") {
+                f = PortLogFinding(kind: .tooLarge, line: line, file: fileName(line))
+            } else if l.contains("made for gta v enhanced") || l.contains("made for another game version") || l.contains("expecting version") {
+                f = PortLogFinding(kind: .versionProblem, line: line, file: fileName(line))
+            } else if l.hasPrefix("mods:") && (l.contains("ignored") || l.contains("skipped") || l.contains("not supported")) {
+                f = PortLogFinding(kind: .ignoredFile, line: line, file: fileName(line))
+            } else if l.hasPrefix("mods: installed") {
+                f = PortLogFinding(kind: .modInstalled, line: line)
+            } else if l.contains("needs") && (l.contains(" mb") || l.contains("mb ")) && (l.contains("memory") || l.contains("switched off")) {
+                f = PortLogFinding(kind: .needsMemory, line: line, file: fileName(line), megabytes: number(line, "needs\\s*(?:about\\s*)?([0-9]+(?:[.,][0-9]+)?)\\s*mb"))
+            } else if l.contains("not enough memory") || l.contains("out of memory") || l.contains("jetsam") || l.contains("exc_resource") || l.contains("memory warning")
+                        || (l.contains("read request") && l.contains("null")) {
+                f = PortLogFinding(kind: .outOfMemory, line: line, file: fileName(line))
+            }
+            if let f { a.findings.append(f) }
+        }
+        return a
+    }
+
+    /// Smaller caps for the mod's files the log blames: one halving step below their current largest texture,
+    /// never below the role floor. Other files keep their caps ("re-optimise only what is necessary").
+    static func caps(for log: PortLogAnalysis, estimate: ModRuntimeEstimate, existing: [String: [String: Int]]) -> (caps: [String: [String: Int]], matched: [String]) {
+        var caps = existing, matched: [String] = []
+        let failing = log.failingFiles
+        let outOfMemory = log.findings.contains { $0.kind == .outOfMemory }
+        for f in estimate.files {
+            let name = (f.path.lowercased() as NSString).lastPathComponent
+            guard failing.contains(name) || (outOfMemory && failing.isEmpty && f.path == estimate.responsible.first?.path) else { continue }
+            matched.append(f.path)
+            for t in f.textures {
+                let floor = BlackPortPlanner.floorEdge(role: f.role, texture: t.name)
+                let current = caps[f.path]?[t.name.lowercased()].flatMap { $0 > 0 ? $0 : nil } ?? max(t.width, t.height)
+                let next = max(floor, current / 2)
+                if next < current { caps[f.path, default: [:]][t.name.lowercased()] = next }
+            }
+        }
+        return (caps, matched)
+    }
+}

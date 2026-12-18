@@ -1363,5 +1363,163 @@ if let out = bigReady.outputURL, let z = try? ZipArchiveReader(url: out), let e 
 } else { check(false, "port: shrunk dictionary found in the export") }
 check(try FileManager.default.contentsOfDirectory(atPath: tmp.appendingPathComponent("port-big").path).count == 1, "port: only the final export is left in the output folder")
 
+// MARK: Black Port runtime memory model (rules from the GTA V iOS port's MIT source; not measured in the game)
+print("== Black Port runtime: per-format texture costs")
+let rtDecoded = BlackPortRuntime(limitMB: 2200, gpuReadsBC: false, source: "test")
+let rtNative = BlackPortRuntime(limitMB: 2200, gpuReadsBC: true, source: "test")
+func chain(_ w: Int, _ mips: Int, from: Int = 0, _ f: (Int) -> Int) -> Int { (from..<mips).reduce(0) { $0 + f(max(1, w >> $1)) } }
+let c5d = BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 2048, height: 2048, mips: 12, rt: rtDecoded)
+check(c5d.path == .decoded && c5d.topLevelSkipped && c5d.gpuBytes == chain(2048, 12, from: 1) { $0 * $0 * 4 }
+      && c5d.storedBytes == chain(2048, 12) { max(1, ($0 + 3) / 4) * max(1, ($0 + 3) / 4) * 16 }, "DXT5 2048² decoded: RGBA8 from level 1 (largest level skipped ≥ 512²)")
+let c5n = BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 2048, height: 2048, mips: 12, rt: rtNative)
+check(c5n.path == .nativeBC && !c5n.topLevelSkipped && c5n.gpuBytes == c5n.storedBytes, "DXT5 where the GPU reads BC: blocks as stored, no skip")
+let c1 = BlackPortMemoryModel.cost(name: "a", format: 0x31545844, width: 256, height: 256, mips: 7, rt: rtDecoded)
+check(c1.path == .astc && !c1.topLevelSkipped && c1.gpuBytes == 2 * c1.storedBytes, "DXT1 256² (below the skip size) → ASTC 4×4: exactly twice the BC1 bytes")
+let c5s = BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 256, height: 256, mips: 7, rt: rtDecoded)
+check(c5s.gpuBytes == 4 * c5s.storedBytes && c5s.transientBytes == 2 * 256 * 256 * 4, "DXT5 256² decoded: 4× the stored bytes; conversion + upload copy of the top level as transient")
+let c4 = BlackPortMemoryModel.cost(name: "a", format: 0x31495441, width: 256, height: 256, mips: 7, rt: rtDecoded)
+let c55 = BlackPortMemoryModel.cost(name: "a", format: 0x32495441, width: 256, height: 256, mips: 7, rt: rtDecoded)
+check(c4.gpuBytes == 2 * c4.storedBytes && c55.gpuBytes == 2 * c55.storedBytes, "BC4 → R8 and BC5 → RG8: 2× the stored bytes")
+var rtLite = rtDecoded; rtLite.lite = true
+check(BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 256, height: 256, mips: 7, rt: rtLite).topLevelSkipped
+      && !BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 128, height: 128, mips: 6, rt: rtLite).topLevelSkipped, "Lite build: textures larger than 128×128 lose their largest level")
+check(!BlackPortMemoryModel.cost(name: "a", format: 0x35545844, width: 1024, height: 1024, mips: 1, rt: rtDecoded).topLevelSkipped, "a texture without mipmaps keeps its only level")
+check(rtDecoded.engineVideoMemoryMB == 640 && BlackPortRuntime(limitMB: 4096, gpuReadsBC: false).engineVideoMemoryMB == 1148
+      && BlackPortRuntime(limitMB: 4096, gpuReadsBC: true).engineVideoMemoryMB == 2296, "engine video memory as the port computes it (limit − 1800 MB, halved when BC is decoded, min 640)")
+check(BlackPortPreset.balanced.budgetBytes(rtDecoded, customMB: 0) == 60 << 20 && BlackPortPreset.aggressive.budgetBytes(rtDecoded, customMB: 0) == Int(Double(400 << 20) * 0.08)
+      && BlackPortPreset.custom.budgetBytes(rtDecoded, customMB: 77) == 77 << 20, "preset budgets: share of the texture headroom above the game's 1800 MB; custom in MB")
+
+print("== Black Port runtime: estimates of real resources (nested RPF included)")
+let nestedProfile = try ModIntegrity.profile(outerURL, options: UniversalModEngine.Options())
+let nestedEst = BlackPortEstimator.estimate(nestedProfile, runtime: rtDecoded)
+let bpVeh = nestedEst.files.first { $0.path.hasSuffix("vehshare.ytd") }
+let bpVehOK: Bool = {
+    guard let v = bpVeh, !v.textures.isEmpty, v.gpuBytes > 0 else { return false }
+    let sum = v.textures.reduce(0) { $0 + $1.gpuBytes }
+    return v.gpuBytes == sum && v.engineSystemBytes > 0 && v.engineGraphicsBytes > 0
+}()
+check(bpVehOK, "texture dictionary inside a nested RPF: \(bpVeh?.textures.count ?? 0) texture(s), GPU \(bpVeh?.gpuBytes ?? 0) bytes, engine segments read from its RSC7 header")
+check(nestedEst.peak == nestedEst.resident + nestedEst.loadPeak && nestedEst.peak > nestedEst.gpuTextures && nestedEst.archiveStorage > 0,
+      "five figures kept apart: archive \(nestedEst.archiveStorage), engine \(nestedEst.engineCounted), GPU \(nestedEst.gpuTextures), CPU conversion \(nestedEst.cpuDecodePeak), peak \(nestedEst.peak)")
+
+print("== Black Port: blood mod with wounds, splatter particles, ground decals and data")
+let woundYTD = try synthYTD([SynthTex(name: "wound_bullet_entry", w: 1024, h: 1024, format: 0x35545844, mips: 11, splat: true)])
+let bpAssembly = """
+<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.1" id="{BPT}" target="Five">
+  <metadata><name>Blood Port Test</name><version><major>1</major><minor>0</minor></version><author><displayName>YTD Studio tests</displayName></author></metadata>
+  <content>
+    <archive path="update\\update.rpf" createIfNotExist="False" type="RPF7">
+      <add source="fxdecal.ytd">x64\\textures\\fxdecal.ytd</add>
+      <add source="bloodfx.dat">common\\data\\effects\\bloodfx.dat</add>
+      <add source="ped_damage_wounds.ytd">x64\\models\\cdimages\\peddamage.rpf\\ped_damage_wounds.ytd</add>
+      <archive path="x64\\data\\effects\\ptfx.rpf" createIfNotExist="False" type="RPF7">
+        <add source="ptfx_blood.ypt">ptfx_blood.ypt</add>
+      </archive>
+      <archive path="x64\\dlcpacks\\patchday1ng\\dlc.rpf" createIfNotExist="False" type="RPF7">
+        <archive path="x64\\data\\effects\\ptfx.rpf" createIfNotExist="False" type="RPF7">
+          <add source="ptfx_blood.ypt">core_blood.ypt</add>
+        </archive>
+      </archive>
+    </archive>
+    <delete>x64\\old_blood.ytd</delete>
+  </content>
+</package>
+"""
+let bpOIV = file("blood_port_test.oiv")
+do { let w = try ZipArchiveWriter(creating: bpOIV)
+     try w.add(path: "assembly.xml", data: Data(bpAssembly.utf8)); try w.add(path: "content/fxdecal.ytd", data: fxdecal)
+     try w.add(path: "content/bloodfx.dat", data: Data(bloodDat.utf8)); try w.add(path: "content/ptfx_blood.ypt", data: ypt)
+     try w.add(path: "content/ped_damage_wounds.ytd", data: woundYTD); _ = try w.finish() }
+let bpPkg = try OIVPackage.open(bpOIV).0
+let bpPlan = PortOIVResolver.plan(bpPkg)
+check(bpPlan.contains { $0.gamePath.lowercased() == "x64/textures/fxdecal.ytd" && $0.status == .loads }
+      && bpPlan.contains { $0.gamePath.lowercased() == "common/data/effects/bloodfx.dat" && $0.status == .loads }, "OIV: update.rpf paths resolve to the port's loose game files (fxdecal.ytd, bloodfx.dat)")
+check(bpPlan.contains { $0.gamePath.lowercased().hasSuffix("dlc.rpf/x64/data/effects/ptfx.rpf/core_blood.ypt") && $0.status == .ignored && $0.message.contains("archive within an archive") },
+      "OIV: particles inside a DLC pack's ptfx.rpf are reported as left out by the port")
+check(bpPlan.contains { $0.gamePath.lowercased() == "x64/data/effects/ptfx.rpf/ptfx_blood.ypt" && $0.status == .mustReplace }, "OIV: a file inside one archive must replace an existing game file")
+check(bpPlan.contains { $0.operation == "delete" && $0.status == .ignored }, "OIV: <delete> reported as not applied by the port")
+let bpIndex = PortGameIndex.parse("# game file index v1 1.0.0\nx64/data/effects/ptfx.rpf/ptfx_blood.ypt\nx64/models/cdimages/peddamage.rpf/other.ytd\n")
+let bpPlanIdx = PortOIVResolver.plan(bpPkg, index: bpIndex)
+check(bpPlanIdx.contains { $0.gamePath.lowercased().hasSuffix("ptfx.rpf/ptfx_blood.ypt") && $0.status == .loads }
+      && bpPlanIdx.contains { $0.gamePath.lowercased().hasSuffix("ped_damage_wounds.ytd") && $0.status == .ignored && $0.message.contains("new files") },
+      "game file index: replacements confirmed, a brand-new file inside an archive reported as not loaded")
+let bpPortRep = try IOSPortCompatibility.check(bpOIV)
+check(bpPortRep.findings.contains { $0.level == .ignored && $0.path.contains("core_blood.ypt") }, "the iOS port check now includes the OIV operations it would leave out")
+let bpProfile = try ModIntegrity.profile(bpOIV, options: UniversalModEngine.Options(), deep: true)
+let bpEst = BlackPortEstimator.estimate(bpProfile, runtime: rtDecoded)
+let bpChain = BloodChainAnalyzer.analyze(original: bpProfile, estimate: bpEst, install: bpPlan, portReport: bpPortRep)
+check(!bpChain.assets(.groundDecals).isEmpty && !bpChain.assets(.bodyWounds).isEmpty && !bpChain.assets(.splatterParticles).isEmpty && !bpChain.assets(.effectData).isEmpty,
+      "blood chain: wounds, splatter particles, ground decals and effect data each found (\(bpChain.assets.map { "\($0.role.rawValue): \($0.path)" }))")
+check(bpChain.assets(.groundDecals).first.map { $0.transparentTextures >= 4 && $0.gpuBytes > 0 && $0.gamePath?.lowercased() == "x64/textures/fxdecal.ytd" && $0.validation == .valid } == true,
+      "blood chain: fxdecal.ytd listed with its game path, transparency, GPU memory and status")
+check(bpChain.assets(.effectData).first.map { $0.references.contains("blood_pool_decal") && $0.references.contains("blood_splatter_atlas") } == true
+      && bpChain.assets(.groundDecals).first?.referencedBy.contains { $0.hasSuffix("bloodfx.dat") } == true, "blood chain: data → decal texture references, both directions")
+check(bpChain.runtimeNotes.contains { $0.contains("particleQuality=0") }, "blood chain: the port's particle-quality setting is reported with the evidence")
+// Missing dependency and invalid resource in an export.
+var lostExport = bpProfile
+if let k = lostExport.files.keys.first(where: { $0.hasSuffix("fxdecal.ytd") }) { lostExport.files[k]?.textures?.removeAll { $0.name == "blood_pool_decal" } }
+if let k = lostExport.files.keys.first(where: { $0.hasSuffix("ped_damage_wounds.ytd") }) { lostExport.files[k]?.openError = "bad page map" }
+let lostChain = BloodChainAnalyzer.analyze(original: bpProfile, estimate: bpEst, install: bpPlan, exported: lostExport)
+check(lostChain.assets(.groundDecals).first?.validation == .missing && lostChain.roleStatus(.groundDecals) == .missing
+      && lostChain.assets(.bodyWounds).first?.validation == .invalid, "blood validation: a texture lost in an export → missing; an export that doesn't open → invalid")
+// Oversized particle dictionary inside an archive.
+var bigPt = bpProfile
+if let k = bigPt.files.keys.first(where: { $0.hasSuffix("ptfx_blood.ypt") }) {
+    let f = bigPt.files[k]!
+    bigPt.files[k] = FileRequirement(path: f.path, category: f.category, bytes: 20 << 20, sha256: f.sha256, textures: f.textures, declaredGraphics: f.declaredGraphics, declaredSystem: f.declaredSystem)
+}
+let bigChain = BloodChainAnalyzer.analyze(original: bigPt, estimate: BlackPortEstimator.estimate(bigPt, runtime: rtDecoded), install: bpPlan)
+check(bigChain.assets(.splatterParticles).contains { $0.validation == .notLoaded && $0.notes.contains { $0.contains("16 MB") } }, "blood validation: a 20 MB particle dictionary inside ptfx.rpf is reported as not loading")
+
+print("== Black Port presets: Balanced and Aggressive meet their own budgets")
+let bpBase = UniversalModEngine.Options()
+let bpBal = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-bpBal"), runtime: rtDecoded, preset: .balanced, base: bpBase)
+let bpAgg = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-bpAgg"), runtime: rtDecoded, preset: .aggressive, base: bpBase)
+check(bpBal.before.peak > bpBal.budget, "fixture is over the Balanced budget before (\(GraphicsBudget.mb(bpBal.before.peak)) > \(GraphicsBudget.mb(bpBal.budget)))")
+check(bpBal.withinBudget && bpBal.outputURL != nil, "Balanced: export within \(GraphicsBudget.mb(bpBal.budget)) (estimated peak \(GraphicsBudget.mb(bpBal.after?.peak ?? -1)), \(bpBal.passes) pass(es))")
+check(bpAgg.withinBudget && bpAgg.outputURL != nil, "Aggressive: export within \(GraphicsBudget.mb(bpAgg.budget)) (estimated peak \(GraphicsBudget.mb(bpAgg.after?.peak ?? -1)))")
+let bpDiffer = try StudioHash.sha256Hex(of: bpAgg.outputURL!) != StudioHash.sha256Hex(of: bpBal.outputURL!)
+check((bpAgg.after?.peak ?? 0) < (bpBal.after?.peak ?? 0) && (bpAgg.after?.gpuTextures ?? 0) < (bpBal.after?.gpuTextures ?? 0) && bpDiffer, "Aggressive produces a different, smaller-memory export than Balanced")
+check((bpBal.after?.gpuTextures ?? Int.max) < bpBal.before.gpuTextures && (bpBal.after?.archiveStorage ?? Int.max) < bpBal.before.archiveStorage,
+      "smaller archive AND lower decoded GPU memory: \(GraphicsBudget.mb(bpBal.before.gpuTextures)) → \(GraphicsBudget.mb(bpBal.after?.gpuTextures ?? 0))")
+check(bpBal.port?.optimize?.integrity?.passed == true, "Balanced export passes functionality verification")
+let balProfile = try ModIntegrity.profile(bpBal.outputURL!, options: UniversalModEngine.Options(), deep: true)
+let balChain = BloodChainAnalyzer.analyze(original: bpProfile, estimate: bpBal.after!, install: bpPlan, exported: balProfile)
+check([BloodRole.groundDecals, .bodyWounds, .effectData].allSatisfy { balChain.roleStatus($0) == .valid }, "Balanced export: wounds, ground decals and data still present, transparency kept")
+let aggProfile = try ModIntegrity.profile(bpAgg.outputURL!, options: UniversalModEngine.Options())
+let aggDecal = aggProfile.files.first { $0.key.hasSuffix("fxdecal.ytd") }?.value.textures ?? []
+check(aggDecal.count == 6 && aggDecal.allSatisfy { max($0.width, $0.height) >= 256 && ($0.mips > 1 || $0.width >= 256) }
+      && aggDecal.filter { $0.name.contains("blood") || $0.name.contains("decal") }.allSatisfy { TextureFormatInfo.hasAlpha($0.format) || $0.format == 0x31545844 || $0.format == 0x32495441 },
+      "Aggressive: every decal texture kept, none below 256 px, alpha formats kept (\(aggDecal.map { "\($0.name) \($0.width)" }))")
+check(bpAgg.steps.allSatisfy { $0.toEdge >= 256 || !($0.texture.contains("blood") || $0.texture.contains("decal") || $0.texture.contains("wound")) }, "planner never takes blood/decal/wound textures below their floor")
+let impossible = try BlackPortOptimizer.optimize(bpOIV, outputDirectory: tmp.appendingPathComponent("bp-imp"), runtime: rtDecoded, preset: .custom, customMB: 2, base: bpBase)
+check(!impossible.withinBudget && !impossible.overBudgetResponsible.isEmpty && impossible.log.contains { $0.contains("Still over the budget") },
+      "an impossible budget is reported with the responsible files, not called a success")
+
+let keepKey = bpEst.files.first { $0.path.hasSuffix("fxdecal.ytd") }!.path
+let keepPlan = BlackPortPlanner.plan(bpEst, budget: 1 << 20, existing: [keepKey: ["blood_splatter_atlas": 0]])
+check(!keepPlan.steps.contains { $0.texture == "blood_splatter_atlas" } && keepPlan.caps[keepKey]?["blood_splatter_atlas"] == 0, "planner: a texture the user marked 'keep' is never reduced")
+print("== Black Port: game log feedback")
+let portLog = """
+[12:00:01] Video memory for the engine: 1148 MB (memory limit 4096 MB, BC textures decoded).
+Mods: ptfx_blood.ypt is over 16 MB; not supported inside archives yet, ignored.
+Mods: x64/dlcPacks/patchday1ng/dlc.rpf/x64/data/effects/ptfx.rpf/core_blood.ypt is inside an archive within an archive; not supported yet, ignored.
+Realistic Blood FX is switched off: fxdecal.ytd needs 42.5 MB of graphics memory
+Mods: installed Blood Port Test (4 files, 0 edits) from blood_port_test.oiv.
+"""
+let la = PortLogParser.parse(portLog)
+check(la.limitMB == 4096 && la.gpuReadsBC == false && la.videoMemoryMB == 1148, "log: memory limit, BC decoding and engine video memory read")
+check(la.failingFiles.isSuperset(of: ["ptfx_blood.ypt", "core_blood.ypt", "fxdecal.ytd"]) && la.findings.contains { $0.kind == .needsMemory && $0.megabytes == 42.5 },
+      "log: the blamed files and the memory a message asks for are extracted")
+let calibrated = la.apply(to: rtDecoded)
+check(calibrated.limitMB == 4096 && calibrated.source.contains("log"), "log calibrates the runtime")
+let logCaps = PortLogParser.caps(for: la, estimate: bpEst, existing: [:])
+let wk = bpEst.files.first { $0.path.hasSuffix("ped_damage_wounds.ytd") }?.path ?? ""
+check(logCaps.matched.contains { $0.hasSuffix("fxdecal.ytd") } && logCaps.caps[wk] == nil
+      && (logCaps.caps.first { $0.key.hasSuffix("fxdecal.ytd") }?.value.values.allSatisfy { $0 >= 256 } ?? false),
+      "log feedback: only the blamed files get smaller caps (never below the floor); working assets are left alone")
+check(PortLogParser.parse("EXC_RESOURCE RESOURCE_TYPE_MEMORY (limit=3072 MB)\nzstd: not enough memory").findings.filter { $0.kind == .outOfMemory }.count == 2, "log: out-of-memory crash lines recognised")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

@@ -52,6 +52,8 @@ struct FileRequirement: Codable {
     var openError: String? = nil
     var textures: [TextureRequirement]? = nil
     var declaredGraphics: Int? = nil
+    /// System (virtual) segment the RSC7 header declares: the engine allocates it when the resource loads.
+    var declaredSystem: Int? = nil
     /// The resource's page map (root + 8) matches its page flags. nil when not recognised in either layout.
     var pageMapConsistent: Bool? = nil
     /// Inflated resource hash (RSC7), so a lossless re-deflate is accepted as unchanged.
@@ -135,6 +137,7 @@ enum ModIntegrity {
         let ext = url.pathExtension.lowercased()
         var r = FileRequirement(path: path, category: cat, bytes: StudioFiles.size(url), sha256: (try? StudioHash.sha256Hex(of: url)) ?? "")
         if r.bytes == 0 { r.openError = "empty file" }
+        if cat != .package, cat != .archive, let h = RSC7Header.read(url: url) { r.declaredSystem = h.systemSize; if r.declaredGraphics == nil { r.declaredGraphics = h.graphicsSize } }
         if textExtensions.contains(ext), r.bytes <= 8 << 20, let d = try? Data(contentsOf: url) {
             let text = String(decoding: d, as: UTF8.self).lowercased()
             var words = Set<String>()
