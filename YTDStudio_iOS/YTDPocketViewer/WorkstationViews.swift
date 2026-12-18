@@ -67,6 +67,13 @@ struct StorageManagerView: View {
     private var totalsSection: some View {
         Section {
             LabeledContent("Used by YTD Studio", value: fileSize(report.totalBytes))
+            if let headroom = StudioMemory.availableProcessBytes {
+                LabeledContent("YTD Studio process headroom", value: fileSize(Int64(headroom)))
+                LabeledContent("Adaptive safety reserve", value: fileSize(Int64(StudioMemory.safetyReserveBytes)))
+                LabeledContent("Memory pressure", value: StudioMemory.pressureDescription)
+            } else {
+                LabeledContent("YTD Studio process headroom", value: "Not available")
+            }
             ForEach(StorageItem.Kind.allCases, id: \.self) { k in
                 if report.bytes(k) > 0 { LabeledContent(k.rawValue, value: fileSize(report.bytes(k))) }
             }
