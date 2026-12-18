@@ -96,16 +96,37 @@ struct StorageManagerView: View {
                         Text(fileSize(item.bytes)).font(.subheadline.monospacedDigit())
                     }
                     Text("\(item.fileCount) file(s) • \(item.modified.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
+                    // A two-column grid prevents SwiftUI from compressing four actions
+                    // into narrow horizontal controls on iPhone-sized sheets.
+                    LazyVGrid(columns: [GridItem(.flexible(minimum: 120), spacing: 8),
+                                        GridItem(.flexible(minimum: 120), spacing: 8)],
+                              alignment: .leading, spacing: 8) {
                         Button(role: .destructive) { pendingDelete = item } label: {
-                            Label(kind == .importedMod ? "Delete imported mod" : "Delete", systemImage: "trash")
+                            Label("Delete", systemImage: "trash")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(1).minimumScaleFactor(0.85)
                         }
-                        Button { prepareExport(item) } label: { Label("Export", systemImage: "square.and.arrow.up") }
-                        Button { details = item } label: { Label("Details", systemImage: "info.circle") }
+                        .accessibilityLabel(kind == .importedMod ? "Delete imported mod" : "Delete")
+                        Button { prepareExport(item) } label: {
+                            Label("Export", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        }
+                        Button { details = item } label: {
+                            Label("Details", systemImage: "info.circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(1).minimumScaleFactor(0.85)
+                        }
                         if kind == .importedMod || kind == .staged || kind == .export {
-                            Button { reoptimize = optimisable(item) } label: { Label("Re-optimise", systemImage: "bolt") }
+                            Button { reoptimize = optimisable(item) } label: {
+                                Label("Re-optimise", systemImage: "bolt")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .lineLimit(1).minimumScaleFactor(0.85)
+                            }
                         }
-                    }.buttonStyle(.bordered).font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
                     if let exportURL, exportFor == item.id {
                         SaveToFilesButton(title: "Save \(exportURL.lastPathComponent) to Files", filename: exportURL.lastPathComponent, source: .file(exportURL))
                     }
