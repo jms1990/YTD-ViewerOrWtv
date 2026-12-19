@@ -52,6 +52,72 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
 
+## Session 15 — texture codec: decode → filter → encode, generated mip chains, reconstruction
+
+**Why.** Dropping top mip levels is lossless and stays the first choice. Textures stored without a chain (common
+in decal and blood mods) could only be halved by re-fitting each BC block, a crude encoder, and DXT3 not at all.
+Mip chains couldn't be generated, and nothing could be enlarged.
+
+**New: `TextureCodec.swift`.**
+- **Decode and encode:** BC1 (with punch-through), BC2, BC3, BC4 and BC5, plus A8R8G8B8, X8R8G8B8, A8B8G8R8, A8,
+  L8 and A8L8.
+  - The block layouts follow the public Direct3D BC1–BC5 definitions.
+  - The encoder is original: principal-axis endpoints, a bounding-box alternative, and least-squares endpoint
+    refinement. Colour error is weighted by luminance, and by alpha for BC2/BC3. BC3/BC4 alpha uses both the
+    8- and 6-interpolant modes.
+  - BC7 and 10-bit formats are refused (no encoder) and are kept unchanged.
+- **Filtering:**
+  - Colour is filtered in linear light with premultiplied alpha. Texels that end at alpha 0 keep their straight
+    colour, so packed alpha masks are not blackened.
+  - BC5 normal maps are unpacked, renormalised and repacked. Other normal maps are filtered as stored data,
+    because their swizzle isn't known.
+  - Integer reductions use an area (k×k) average; other ratios and enlargements use Lanczos-3. Rows are streamed,
+    so no full float copy is held.
+  - Alpha-test coverage is preserved for cut-out textures.
+- **Pipeline:** `TextureReencoder.rebuild` decodes, filters, builds the mip chain and encodes. Every level is
+  decoded again and checked (gross-failure gate: 20 dB at 32 px and above), and transparency is checked. If a check
+  fails, the old block refit is used.
+- **Wiring:**
+  - `YTDDocument.reduceTextures` for textures without mips (YTD, OIV, ZIP and RPF, nested included).
+  - `DDSTextureReducer` for loose DDS files.
+  - Settings ▸ Processing: "Re-encode resized textures with a quality filter" (on) and "Generate mipmaps for resized
+    textures that had none" (off; it adds ⅓ of the resized level).
+- **Reconstruction:** `TextureReconstruction.enlargedDDS` (deblock, Lanczos-3, halo-free sharpening, new chain, same
+  format), under a texture dictionary's "Export reconstructed 2× copies (DDS)". It is labelled as needing 4× the
+  memory. It is classical image processing: **no machine-learning model is shipped**, so there is no AI
+  super-resolution.
+
+**Measured (Swift-Linux, synthetic scene rendered with area sampling in linear light):**
+- 512 → 256 DXT5: the new path scores 40.82 dB colour / 49.57 dB alpha against the reference; the old block refit
+  scored 39.71 / 48.55.
+- Smooth gradient round trip: BC1 45.3 dB, BC3 45.3 dB, BC4 and BC5 exact.
+- Cut-out splat coverage at 32 px: 0.233 vs 0.233 at the top level.
+- Single-mip 1024² DXT5 decal → 256² with a 7-level chain: 44.0 dB, transparent area 0.697 → 0.697. Declared
+  graphics memory of the test dictionary 2.0 → 0.2 MB.
+- 2× enlargement against the 512 px original: reconstruction 37.35 dB, Lanczos alone 37.15 dB, pixel doubling
+  35.55 dB.
+- Upscale-then-downscale (512 → 1024 → 128) scores 44.16 dB vs 43.90 dB direct. That is under 1 dB for 4× the work,
+  so the optimiser resizes directly.
+- Engines **510 passed / 0 failed**; the other runtime suites and Python 132 OK.
+- One older expectation changed on purpose: an A8R8G8B8 DDS halved from sRGB 200/0 now averages to 146 (linear
+  light) instead of 100 (byte average).
+
+**fxdecal.ytd "needs 99 MB of graphics memory".**
+- A YTD declares, in its RSC7 header, the graphics pages the game must allocate before loading it (page flags; the
+  RPF table of contents copies them).
+- The port additionally converts BC textures it can't sample (iOS < 16.4 or a GPU without BC support) to RGBA8 /
+  ASTC: DXT5 needs 4× its stored size, BC1 2×. Its video memory is limit − 1800 MB, halved when BC is decoded, with
+  a 640 MB minimum.
+- So the figure follows dimensions, format and mip count, not the archive size. A smaller archive with the same
+  textures needs the same memory.
+- YTD Studio reduces what the game allocates (fewer, smaller levels, then a repacked page layout with new flags) and
+  re-reads the export to confirm the declared size dropped (Sessions 7 and 12).
+- Not measured: the port's exact formula for its message. The page-flag size is the only figure the game has before
+  loading; this is inferred from the format, not read from the message's code.
+
+**Still not done:** BC7 encoding; YMAP/YTYP/YBN/YCD/YNV/YND/YLD parsing beyond the RSC7 header and identifiers
+(inspected and kept, never rewritten); geometry/LOD reduction; anything tested in game.
+
 ## Session 14 — "fix Blood of the Fallen fully": what the port's source allows
 
 The port's mod loader (HoopersSkyy gta5-ios-port, MIT, `app/Source/NativeAssets.m`, `EngineHost.c`,

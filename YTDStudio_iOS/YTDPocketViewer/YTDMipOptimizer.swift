@@ -48,6 +48,14 @@ struct TextureReductionPolicy: Equatable {
     /// Per-texture overrides by lowercased texture name: a longest-edge limit, or 0 = keep unchanged.
     /// They win over every other limit, including the graphics-memory budget.
     var nameCaps: [String: Int] = [:]
+    /// Textures without a mip chain are resized by decoding, filtering (Lanczos-3, linear light, premultiplied
+    /// alpha, normal maps renormalised) and re-encoding in the same format (TextureCodec). Off: the older
+    /// block-by-block refit (BlockResampler), kept as the fallback.
+    var filteredResample = true
+    /// After resizing a texture that has no mip chain, generate a full chain (down to 4 px for block formats).
+    /// The texture then takes 4/3 of its resized level, still far below the original; distant surfaces stop
+    /// shimmering. Off by default because it adds memory compared with the single resized level.
+    var rebuildMips = false
 }
 
 struct TextureReductionEntry: Identifiable {
@@ -60,6 +68,8 @@ struct TextureReductionEntry: Identifiable {
     let reduced: Bool
     /// Why a texture was preserved; empty when reduced.
     let reason: String
+    /// Re-encoding quality (lowest PSNR of its levels against the filtered reference) and mip change, when re-encoded.
+    var quality: String = ""
 }
 
 struct TextureReductionResult {
@@ -87,8 +97,10 @@ struct TextureReductionResult {
 enum TextureReduction {
     struct Plan {
         let drop: Int
-        let newWidth: Int, newHeight: Int, newStride: Int, newMips: Int
-        let skipBytes: Int, oldBytes: Int, newBytes: Int
+        let newWidth: Int, newHeight: Int, newStride: Int
+        var newMips: Int
+        let skipBytes: Int, oldBytes: Int
+        var newBytes: Int
         var resample = false
         /// DXT5 -> DXT1 (opaque alpha verified); applied after any mip drop / resize.
         var convert = false
@@ -222,7 +234,9 @@ enum TextureReduction {
         let single = t.mipLevels == 1
         if single {
             guard policy.resample else { return .keep("no mip chain (enable resizing of textures without mipmaps)") }
-            guard TextureReduction.resampleFormats.contains(t.format) else { return .keep("no mip chain and \(t.formatName) cannot be resized without a full encoder") }
+            guard TextureReduction.resampleFormats.contains(t.format) || (policy.filteredResample && TextureCodec.canCode(t.format)) else {
+                return .keep("no mip chain and \(t.formatName) has no encoder in YTD Studio (BC7 and 10-bit formats are kept)")
+            }
             guard !fmt.blockCompressed || (t.width % 4 == 0 && t.height % 4 == 0) else { return .keep("no mip chain and size is not a multiple of 4") }
         }
 
@@ -241,9 +255,15 @@ enum TextureReduction {
         let total = sizes.reduce(0, +)
         guard total == t.data.count else { return .keep("mip layout does not match stored size") }
         if single {
-            let new = levelSizes(width: w, height: h, mips: 1, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: fmt.blockCompressed)[0]
+            var mips = 1
+            if policy.rebuildMips && policy.filteredResample && TextureCodec.canCode(t.format) {
+                var mw = w, mh = h
+                while mips < 13, min(mw / 2, mh / 2) >= (fmt.blockCompressed ? 4 : 1) { mw /= 2; mh /= 2; mips += 1 }
+            }
+            var new = levelSizes(width: w, height: h, mips: mips, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: fmt.blockCompressed).reduce(0, +)
+            if new > total { mips = 1; new = levelSizes(width: w, height: h, mips: 1, bytesPerBlock: fmt.bytesPerBlock, blockCompressed: fmt.blockCompressed)[0] }
             return .reduce(Plan(drop: drop, newWidth: w, newHeight: h, newStride: t.stride * w / t.width,
-                                newMips: 1, skipBytes: 0, oldBytes: total, newBytes: new, resample: true))
+                                newMips: mips, skipBytes: 0, oldBytes: total, newBytes: new, resample: true))
         }
         let skip = sizes[..<drop].reduce(0, +)
         return .reduce(Plan(drop: drop, newWidth: w, newHeight: h, newStride: t.stride * w / t.width,
@@ -291,7 +311,7 @@ extension YTDDocument {
                 entries.append(TextureReductionEntry(id: t.id, name: t.name, format: t.formatName,
                                                      oldWidth: t.width, oldHeight: t.height, newWidth: t.width, newHeight: t.height,
                                                      oldBytes: t.data.count, newBytes: t.data.count, reduced: false, reason: reason))
-            case .reduce(let p):
+            case .reduce(var p):
                 try Task.checkCancellation()
                 defer { onTexture() }
                 let start = t.graphicsDataOffset
@@ -299,7 +319,28 @@ extension YTDDocument {
                     throw YTDError("Texture \(t.name) storage is outside the resource. Nothing was exported.")
                 }
                 var tail = patched.subdata(in: (start + p.skipBytes)..<(start + p.oldBytes))
-                if p.resample {
+                var quality = ""
+                var reencoded = false
+                if p.resample && policy.filteredResample && TextureCodec.canCode(t.format) {
+                    // Decode → filter → encode; checked against the filtered reference and for lost transparency.
+                    if let r = TextureReencoder.rebuild(top: tail, format: t.format, width: t.width, height: t.height,
+                                                        newWidth: p.newWidth, newHeight: p.newHeight, mips: p.newMips, kind: t.contentKind,
+                                                        // Formats with no block-refit fallback (DXT3) take the encoder's result as it is.
+                                                        minPSNR: TextureReduction.resampleFormats.contains(t.format) ? 20 : 0),
+                       !(r.transparentBefore > 0.01 && abs(r.transparentAfter - r.transparentBefore) > 0.15) {
+                        tail = r.levels.reduce(into: Data()) { $0.append($1.data) }
+                        quality = String(format: "re-encoded (%@), %.1f dB", t.contentKind.rawValue, r.minPSNR) + (p.newMips > 1 ? ", \(p.newMips) mip levels generated" : "")
+                        reencoded = true
+                    } else if p.newMips > 1 {
+                        // The chain can't be produced safely: fall back to one resized level.
+                        p.newMips = 1
+                        let one = TextureFormatInfo.levelBytes(format: t.format, width: p.newWidth, height: p.newHeight) ?? p.newBytes
+                        p.newBytes = p.convert ? one / 2 : one
+                    }
+                }
+                if p.resample && !reencoded {
+                    guard TextureReduction.resampleFormats.contains(t.format) else { throw YTDError("Texture \(t.name) cannot be resized. Nothing was exported.") }
+                    quality = "block refit (encoder check failed or turned off)"
                     for i in 0..<p.drop {
                         guard let half = TextureReduction.halveLevel(tail, format: t.format, width: t.width >> i, height: t.height >> i) else {
                             throw YTDError("Texture \(t.name) cannot be resized. Nothing was exported.")
@@ -322,7 +363,7 @@ extension YTDDocument {
                 plans[t.id] = p
                 entries.append(TextureReductionEntry(id: t.id, name: t.name, format: t.formatName + (p.convert ? " → DXT1 / BC1 (opaque)" : ""),
                                                      oldWidth: t.width, oldHeight: t.height, newWidth: p.newWidth, newHeight: p.newHeight,
-                                                     oldBytes: p.oldBytes, newBytes: p.newBytes, reduced: true, reason: ""))
+                                                     oldBytes: p.oldBytes, newBytes: p.newBytes, reduced: true, reason: "", quality: quality))
             }
         }
         guard !plans.isEmpty else {

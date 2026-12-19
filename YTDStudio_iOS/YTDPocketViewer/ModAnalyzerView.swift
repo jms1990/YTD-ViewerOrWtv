@@ -13,6 +13,8 @@ enum StudioProcessingSettings {
     static let swappedMagicKey = "processing.allowSwappedRPFMagic"
     static let hashKey = "processing.hashFiles"
     static let resizeKey = "processing.resizeTexturesWithoutMips"
+    static let filteredResampleKey = "processing.filteredResample"
+    static let rebuildMipsKey = "processing.rebuildMips"
     static let convertKey = "processing.convertOpaqueDXT5"
     static let recompressKey = "processing.losslessRecompress"
     static let customEdgeKey = "processing.customMaxTextureEdge"
@@ -100,6 +102,8 @@ enum StudioProcessingSettings {
         o.policy.preserveSpecularMaps = d.bool(forKey: preserveSpecularKey)
         o.policy.resample = d.object(forKey: resizeKey) as? Bool ?? true
         o.policy.convertOpaqueDXT5 = d.object(forKey: convertKey) as? Bool ?? true
+        o.policy.filteredResample = d.object(forKey: filteredResampleKey) as? Bool ?? true
+        o.policy.rebuildMips = d.bool(forKey: rebuildMipsKey)
         o.policy.scaleSteps = max(0, min(3, d.integer(forKey: scaleKey)))
         let pct = d.double(forKey: scalePercentKey)
         if pct > 0 && pct < 100 { o.policy.scalePercent = max(5, pct) }
@@ -135,6 +139,8 @@ struct ProcessingSettingsSection: View {
     @AppStorage(StudioProcessingSettings.hashKey) private var hashFiles = true
     @AppStorage(StudioProcessingSettings.resizeKey) private var resize = true
     @AppStorage(StudioProcessingSettings.convertKey) private var convert = true
+    @AppStorage(StudioProcessingSettings.filteredResampleKey) private var filtered = true
+    @AppStorage(StudioProcessingSettings.rebuildMipsKey) private var rebuildMips = false
     @AppStorage(StudioProcessingSettings.recompressKey) private var recompress = true
     @AppStorage(StudioProcessingSettings.customEdgeKey) private var customEdge = 0
     @AppStorage(StudioProcessingSettings.budgetKey) private var budgetMB = 0
@@ -182,6 +188,8 @@ struct ProcessingSettingsSection: View {
                 ForEach([1024, 512, 256, 128], id: \.self) { Text("\($0) px").tag($0) }
             }
             Toggle("Resize textures that have no mipmaps", isOn: $resize)
+            Toggle("Re-encode resized textures with a quality filter (decode, Lanczos, encode)", isOn: $filtered)
+            Toggle("Generate mipmaps for resized textures that had none (+⅓ memory of the resized texture)", isOn: $rebuildMips).disabled(!filtered)
             Toggle("Convert fully opaque DXT5 textures to DXT1 (identical pixels, half size)", isOn: $convert)
             Toggle("Lossless recompression of GTA resources (YDR, YFT, YBN, YMAP…)", isOn: $recompress)
             Toggle("Keep normal maps at full size", isOn: $preserveNormals)
@@ -193,7 +201,7 @@ struct ProcessingSettingsSection: View {
             Text("Processing and optimisation defaults")
         } footer: {
             Text("Graphics memory per texture file: any texture dictionary (for example x64/textures/fxdecal.ytd in a blood mod) whose estimated graphics memory is above this budget is fixed before it reaches the game: first by using a smaller copy of the same file shipped in the download (same file name and the same texture names), otherwise by lowering its texture sizes until it fits. Automatic = 1/48 of this device's RAM, clamped to 32–256 MB; the game does not publish its limit, so pick the value that stops its warning. Custom maximum overrides the size picker when 64 px or more. Texture scale halves every texture relative to its own size (on top of the limits); 75 % is not offered because GTA V mip levels halve, so a 75 % texture would need every level re-encoded, which this app cannot do without quality loss. Category limits apply on top of the general limit; categories come from folder and file names. Originals are never modified. ")
-            + Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are halved: DXT1/DXT5/BC4/BC5 blocks are re-fitted and uncompressed formats are box-filtered. BC7 textures without mipmaps need a full encoder and are kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
+            + Text("Textures with mipmaps are reduced by dropping their largest levels (no re-encoding). Textures without mipmaps (common in decal and blood mods) are decoded, filtered with Lanczos-3 (colour in linear light with premultiplied alpha, BC5 normal maps renormalised, cut-out alpha coverage kept) and encoded again in the same format (DXT1/DXT3/DXT5/BC4/BC5 and 8/16/32-bit). Each result is decoded and checked against the filtered image; if the check fails, the older block re-fit is used. BC7 has no encoder here and is kept. Formats whose layout is unknown (for example ETC) are always preserved. Memory figures are estimates from texture size, format and mip count, not runtime GPU measurements.")
         }
         AudioSettingsSection()
     }

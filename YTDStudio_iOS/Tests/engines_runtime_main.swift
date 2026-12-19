@@ -431,7 +431,10 @@ var rgba = makeDDS(width: 64, height: 64, mips: 1, rgba32: true, fill: 0)
 for i in stride(from: 128, to: rgba.count, by: 8) { rgba[i] = 200 }   // every other pixel's first channel = 200
 var smallPolicy = TextureReductionPolicy(maxEdge: 32); smallPolicy.resample = true; smallPolicy.minEdge = 8
 let rr = try DDSTextureReducer.reduce(rgba, name: "ui.dds", policy: smallPolicy)!
-check(DDSTexture.parse(rr.data)!.width == 32 && rr.data.count == 128 + 32 * 32 * 4 && rr.data[128] == 100, "DDS A8R8G8B8 without mips: box-filtered")
+// Colour is averaged in linear light (sRGB 200 and 0 average to 146, not 100), and texels whose alpha is 0 keep their
+// colour (straight average) instead of turning black.
+check(DDSTexture.parse(rr.data)!.width == 32 && rr.data.count == 128 + 32 * 32 * 4 && abs(Int(rr.data[128]) - 146) <= 1,
+      "DDS A8R8G8B8 without mips: averaged in linear light, colour kept under zero alpha (\(rr.data[128]))")
 let dx10 = makeDDS(width: 512, height: 512, mips: 10, dxgi: 77)
 check(DDSTexture.parse(try DDSTextureReducer.reduce(dx10, name: "x.dds", policy: ddsPolicy)!.data)!.width == 256, "DDS DX10 header BC3 reduced")
 let bc7 = makeDDS(width: 512, height: 512, mips: 1, dxgi: 98)
@@ -2002,6 +2005,134 @@ let szU = file("streamed-back.bin"); try szr.extract(szr.entry("big.bin")!, to: 
 let szSame = try StudioHash.sha256Hex(of: szU) == StudioHash.sha256Hex(of: bigCompressible)
 check(szr.entry("big.bin")!.method == 8 && StudioFiles.size(szURL) < 1 << 20 && szSame,
       "ZIP: an 8 MB member is DEFLATE-compressed in bounded chunks (\(StudioFiles.size(szURL)) bytes) and extracts byte-identical (large members are no longer stored uncompressed)")
+
+
+print("== Texture codec: decode → filter → encode (BC1/BC2/BC3/BC4/BC5, uncompressed)")
+// Original synthetic scene, rendered in linear light with area sampling: soft colour, thin bright lines and a decal-like
+// disc whose alpha falls off at the rim.
+func codecScene(_ u: Double, _ v: Double) -> (Double, Double, Double, Double) {
+    let d = hypot(u - 0.5, v - 0.5)
+    let r = 120 + 80 * sin(u * 9) * cos(v * 5) + (abs(sin((u + v) * 40)) < 0.08 ? 60 : 0)
+    return (min(255, r), 40 + 30 * cos(v * 11), 30 + 25 * sin(u * 7), d < 0.32 ? 255.0 : (d < 0.38 ? 255 * (0.38 - d) / 0.06 : 0))
+}
+func renderScene(_ n: Int, ss: Int) -> RGBAImage {
+    func lin(_ c: Double) -> Double { let x = c / 255; return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+    func srgb(_ l: Double) -> UInt8 { let c = l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1 / 2.4) - 0.055; return UInt8(max(0, min(255, (c * 255).rounded()))) }
+    var img = RGBAImage(width: n, height: n)
+    for y in 0..<n { for x in 0..<n {
+        var acc = (0.0, 0.0, 0.0, 0.0)
+        for sy in 0..<ss { for sx in 0..<ss {
+            let c = codecScene((Double(x) + (Double(sx) + 0.5) / Double(ss)) / Double(n), (Double(y) + (Double(sy) + 0.5) / Double(ss)) / Double(n))
+            acc.0 += lin(c.0) * c.3; acc.1 += lin(c.1) * c.3; acc.2 += lin(c.2) * c.3; acc.3 += c.3
+        } }
+        let o = (y * n + x) * 4, inv = acc.3 > 0 ? 1 / acc.3 : 0
+        img.pixels[o] = srgb(acc.0 * inv); img.pixels[o + 1] = srgb(acc.1 * inv); img.pixels[o + 2] = srgb(acc.2 * inv)
+        img.pixels[o + 3] = UInt8((acc.3 / Double(ss * ss)).rounded())
+    } }
+    return img
+}
+var gradient = RGBAImage(width: 256, height: 256)
+for y in 0..<256 { for x in 0..<256 { let o = (y * 256 + x) * 4; gradient.pixels[o] = UInt8(x); gradient.pixels[o + 1] = UInt8(y); gradient.pixels[o + 2] = UInt8((x + y) / 2); gradient.pixels[o + 3] = UInt8(255 - x / 2) } }
+func roundTrip(_ img: RGBAImage, _ f: UInt32) -> RGBAImage { TextureCodec.decode(TextureCodec.encode(img, format: f)!, format: f, width: img.width, height: img.height)! }
+let gDXT1 = TextureCodec.psnr(gradient, roundTrip(gradient, TextureCodec.dxt1)), gDXT5 = TextureCodec.psnr(gradient, roundTrip(gradient, TextureCodec.dxt5))
+let gDXT5a = TextureCodec.psnr(gradient, roundTrip(gradient, TextureCodec.dxt5), channels: [3]), gDXT3a = TextureCodec.psnr(gradient, roundTrip(gradient, TextureCodec.dxt3), channels: [3])
+let gBC4 = TextureCodec.psnr(gradient, roundTrip(gradient, TextureCodec.bc4), channels: [0]), gBC5 = TextureCodec.psnr(gradient, roundTrip(gradient, TextureCodec.bc5), channels: [0, 1])
+check(gDXT1 > 40 && gDXT5 > 40 && gDXT5a > 45 && gDXT3a > 28 && gBC4 > 45 && gBC5 > 45,
+      String(format: "smooth gradient round trip: BC1 %.1f, BC3 %.1f (alpha %.1f), BC2 alpha %.1f (4-bit), BC4 %.1f, BC5 %.1f dB", gDXT1, gDXT5, gDXT5a, gDXT3a, gBC4, gBC5))
+func exactRGB(_ f: UInt32) -> Bool {
+    let b = roundTrip(gradient, f)
+    for p in 0..<(256 * 256) { for c in 0..<3 where b.pixels[p * 4 + c] != gradient.pixels[p * 4 + c] { return false } }
+    return true
+}
+let a8Back = roundTrip(gradient, 28)
+let a8Exact = stride(from: 3, to: a8Back.pixels.count, by: 4).allSatisfy { a8Back.pixels[$0] == gradient.pixels[$0] }
+check(exactRGB(21) && exactRGB(22) && exactRGB(32) && a8Exact && TextureCodec.encode(gradient, format: 0x20374342) == nil,
+      "uncompressed A8R8G8B8 / X8R8G8B8 / A8B8G8R8 / A8 are bit-exact; BC7 is refused (no encoder), never faked")
+var cut = gradient
+for p in 0..<(256 * 256) { cut.pixels[p * 4 + 3] = (p % 256) < 100 ? 0 : 255 }
+let cutBack = roundTrip(cut, TextureCodec.dxt1)
+check(cutBack.transparentFraction == cut.transparentFraction, "BC1 punch-through: every transparent texel stays transparent (\(cut.transparentFraction) → \(cutBack.transparentFraction))")
+
+let scene512 = renderScene(512, ss: 4), truth256 = renderScene(256, ss: 8), truth128 = renderScene(128, ss: 8)
+let scene512DXT5 = TextureCodec.encode(scene512, format: TextureCodec.dxt5)!
+let refit = TextureCodec.decode(BlockResampler.halve(scene512DXT5, width: 512, height: 512, bc3: true), format: TextureCodec.dxt5, width: 256, height: 256)!
+let filteredHalf = TextureReencoder.rebuild(top: scene512DXT5, format: TextureCodec.dxt5, width: 512, height: 512, newWidth: 256, newHeight: 256, mips: 1, kind: .color)!
+let filteredImg = TextureCodec.decode(filteredHalf.levels[0].data, format: TextureCodec.dxt5, width: 256, height: 256)!
+let pRefit = TextureCodec.psnr(truth256, refit, weightByAlpha: true), pFiltered = TextureCodec.psnr(truth256, filteredImg, weightByAlpha: true)
+let aRefit = TextureCodec.psnr(truth256, refit, channels: [3]), aFiltered = TextureCodec.psnr(truth256, filteredImg, channels: [3])
+check(pFiltered > pRefit + 0.5 && aFiltered >= aRefit,
+      String(format: "512 → 256 DXT5 against an area-sampled reference: decode+filter+encode %.2f dB colour / %.2f alpha vs the old block refit %.2f / %.2f", pFiltered, aFiltered, pRefit, aRefit))
+
+print("== Mip chains, alpha coverage, normal maps")
+let splatImg: RGBAImage = { var i = RGBAImage(width: 256, height: 256); for y in 0..<256 { for x in 0..<256 {
+    let o = (y * 256 + x) * 4, d = hypot(Double(x) - 128, Double(y) - 128) + 10 * sin(Double(x) / 9) * cos(Double(y) / 13)
+    i.pixels[o] = 120; i.pixels[o + 1] = 8; i.pixels[o + 2] = 10; i.pixels[o + 3] = d < 70 || (x % 37 < 3 && y % 41 < 3) ? 255 : 0 } }; return i }()
+let chainCut = TextureFilter.mipChain(splatImg, levels: 9, kind: .color)
+let covTop = TextureFilter.coverage(splatImg), cov32 = TextureFilter.coverage(chainCut[3])
+var plainChain = [splatImg]; while plainChain.count < 4 { let q = plainChain.last!; plainChain.append(TextureFilter.resize(q, width: q.width / 2, height: q.height / 2, kind: .color)) }
+check(TextureFilter.isCutout(splatImg) && chainCut.count == 9 && chainCut.last!.width == 1 && abs(cov32 - covTop) < 0.02,
+      String(format: "cut-out splat: 9 levels to 1×1; alpha-test coverage at 32 px %.3f vs top %.3f (unpreserved filtering: %.3f)", cov32, covTop, TextureFilter.coverage(plainChain[3])))
+var normalImg = RGBAImage(width: 128, height: 128)
+for y in 0..<128 { for x in 0..<128 {
+    let u = (Double(x) - 64) / 40, v = (Double(y) - 64) / 40, r2 = u * u + v * v
+    let n = r2 < 1 ? (u, v, (1 - r2).squareRoot()) : (0, 0, 1)
+    let o = (y * 128 + x) * 4; normalImg.pixels[o] = UInt8(((n.0 + 1) * 127.5).rounded()); normalImg.pixels[o + 1] = UInt8(((n.1 + 1) * 127.5).rounded()); normalImg.pixels[o + 3] = 255
+} }
+let normalHalf = TextureFilter.resize(normalImg, width: 64, height: 64, kind: .normal)
+let maxLen = (0..<(64 * 64)).map { p -> Double in let x = Double(normalHalf.pixels[p * 4]) / 127.5 - 1, y = Double(normalHalf.pixels[p * 4 + 1]) / 127.5 - 1; return x * x + y * y }.max()!
+let centre = (Int(normalHalf.pixels[(32 * 64 + 32) * 4]), Int(normalHalf.pixels[(32 * 64 + 32) * 4 + 1]))
+let rim = (0..<(64 * 64)).filter { p in let x = p % 64 - 32, y = p / 64 - 32; return x * x + y * y > 30 * 30 }
+check(maxLen <= 1.03 && abs(centre.0 - 129) <= 3 && abs(centre.1 - 129) <= 3 && rim.allSatisfy { abs(Int(normalHalf.pixels[$0 * 4]) - 128) <= 1 },
+      String(format: "BC5 normal map: filtered as vectors and renormalised (max x²+y² = %.3f); centre (%d, %d), flat area stays flat", maxLen, centre.0, centre.1))
+
+print("== YTD: textures without mip chains resized by the codec, chains generated")
+let noMipYTD = try synthYTD([SynthTex(name: "blood_drip_single", w: 1024, h: 1024, format: 0x35545844, mips: 1, splat: true),
+                             SynthTex(name: "smoke_dxt3", w: 512, h: 512, format: 0x33545844, mips: 1),
+                             SynthTex(name: "already_mipped", w: 1024, h: 1024, format: 0x31545844, mips: 11)])
+let noMipURL = file("nomip.ytd"); try noMipYTD.write(to: noMipURL)
+let noMipDoc = try YTDDocument.open(url: noMipURL, data: noMipYTD)
+var mipPolicy = TextureReductionPolicy(maxEdge: 256); mipPolicy.resample = true; mipPolicy.rebuildMips = true
+let mipRes = try noMipDoc.reduceTextures(policy: mipPolicy)
+let mipBack = try YTDDocument.open(url: noMipURL, data: mipRes.data)
+func tex(_ d: YTDDocument, _ n: String) -> YTDTexture { d.textures.first { $0.name == n }! }
+let dripBefore = TextureCodec.decode(tex(noMipDoc, "blood_drip_single").data, format: TextureCodec.dxt5, width: 1024, height: 1024)!
+let dripAfter = TextureCodec.decode(tex(mipBack, "blood_drip_single").data, format: TextureCodec.dxt5, width: 256, height: 256)!
+let dripEntry = mipRes.entries.first { $0.name == "blood_drip_single" }!
+check(tex(mipBack, "blood_drip_single").width == 256 && tex(mipBack, "blood_drip_single").mipLevels == 7 && dripEntry.quality.contains("dB") && dripEntry.quality.contains("7 mip levels")
+      && abs(dripAfter.transparentFraction - dripBefore.transparentFraction) < 0.05,
+      "single-mip DXT5 decal 1024 → 256 with a generated 7-level chain (256…4 px): \(dripEntry.quality); transparent area \(String(format: "%.3f → %.3f", dripBefore.transparentFraction, dripAfter.transparentFraction))")
+check(tex(mipBack, "smoke_dxt3").width == 256 && tex(mipBack, "smoke_dxt3").format == TextureCodec.dxt3 && tex(mipBack, "already_mipped").mipLevels == 9
+      && tex(mipBack, "already_mipped").data == tex(noMipDoc, "already_mipped").data.suffix(tex(mipBack, "already_mipped").data.count),
+      "DXT3 without mips is now resized (encoder); a texture with a chain still drops levels byte-identically")
+check(mipRes.declaredGraphicsAfter < mipRes.declaredGraphicsBefore && GraphicsBudget.estimatedBytes(mipBack) < GraphicsBudget.estimatedBytes(noMipDoc) / 8,
+      "declared graphics memory \(GraphicsBudget.mb(mipRes.declaredGraphicsBefore)) → \(GraphicsBudget.mb(mipRes.declaredGraphicsAfter)), estimated texture memory \(GraphicsBudget.mb(GraphicsBudget.estimatedBytes(noMipDoc))) → \(GraphicsBudget.mb(GraphicsBudget.estimatedBytes(mipBack))) (chains included)")
+var oldPolicy = mipPolicy; oldPolicy.filteredResample = false
+let oldRes = try noMipDoc.reduceTextures(policy: oldPolicy)
+let oldBack = try YTDDocument.open(url: noMipURL, data: oldRes.data)
+check(oldRes.entries.first { $0.name == "smoke_dxt3" }?.reduced == false && oldRes.entries.first { $0.name == "blood_drip_single" }?.quality.contains("block refit") == true
+      && oldBack.textures.first { $0.name == "blood_drip_single" }?.mipLevels == 1,
+      "encoder turned off: the old block refit is used, DXT3 is kept, no chain is generated")
+var ddsDXT3 = makeDDS(width: 512, height: 512, mips: 1, fourCC: 0x33545844)
+ddsDXT3.replaceSubrange(128..<ddsDXT3.count, with: TextureCodec.encode(renderScene(512, ss: 1), format: TextureCodec.dxt3)!)
+let ddsDXT3Red = try DDSTextureReducer.reduce(ddsDXT3, name: "smoke.dds", policy: { var p = TextureReductionPolicy(maxEdge: 256); p.resample = true; return p }())
+check(ddsDXT3Red?.newWidth == 256 && DDSTexture.parse(ddsDXT3Red!.data)?.format == 0x33545844, "loose DXT3 DDS without mips: 512 → 256 through the encoder, re-parsed")
+
+print("== Reconstruction (classical: deblock, Lanczos-3, halo-free sharpening; no ML model)")
+let scene256DXT = TextureCodec.decode(TextureCodec.encode(truth256, format: TextureCodec.dxt5)!, format: TextureCodec.dxt5, width: 256, height: 256)!
+let rec = TextureFilter.reconstruct(scene256DXT, factor: 2, kind: .color, fromBlockCompressed: true)
+let lan = TextureFilter.resize(scene256DXT, width: 512, height: 512, kind: .color)
+var nearest2 = RGBAImage(width: 512, height: 512)
+for y in 0..<512 { for x in 0..<512 { for c in 0..<4 { nearest2.pixels[(y * 512 + x) * 4 + c] = scene256DXT.pixels[((y / 2) * 256 + x / 2) * 4 + c] } } }
+let pRec = TextureCodec.psnr(scene512, rec, weightByAlpha: true), pLan = TextureCodec.psnr(scene512, lan, weightByAlpha: true), pNear = TextureCodec.psnr(scene512, nearest2, weightByAlpha: true)
+check(pRec > pNear + 1 && pRec >= pLan, String(format: "2× enlargement of a compressed 256 px texture vs the 512 px original: reconstruction %.2f dB, Lanczos alone %.2f, pixel doubling %.2f", pRec, pLan, pNear))
+let direct128 = TextureFilter.resize(TextureCodec.decode(scene512DXT5, format: TextureCodec.dxt5, width: 512, height: 512)!, width: 128, height: 128, kind: .color)
+let detour128 = TextureFilter.resize(TextureFilter.reconstruct(TextureCodec.decode(scene512DXT5, format: TextureCodec.dxt5, width: 512, height: 512)!, factor: 2, kind: .color, fromBlockCompressed: true), width: 128, height: 128, kind: .color)
+let pDirect = TextureCodec.psnr(truth128, direct128, weightByAlpha: true), pDetour = TextureCodec.psnr(truth128, detour128, weightByAlpha: true)
+check(abs(pDetour - pDirect) < 1, String(format: "upscale-then-downscale 512 → 1024 → 128: %.2f dB vs direct 512 → 128: %.2f dB — a gain under 1 dB for 4× the work, so the optimiser resizes directly", pDetour, pDirect))
+let enl = TextureReconstruction.enlargedDDS(tex(noMipDoc, "already_mipped"), factor: 2)
+let enlDDS = enl.flatMap { DDSTexture.parse($0.dds) }
+check(enlDDS?.width == 2048 && enlDDS?.mipCount == 10 && enlDDS?.format == 0x31545844 && (enl?.report.bytesAfter ?? 0) > 3 * (enl?.report.bytesBefore ?? .max) / 2 && enl?.report.line.contains("never saves memory") == true,
+      "2× reconstructed DDS: \(enl?.report.line ?? "none")")
 
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

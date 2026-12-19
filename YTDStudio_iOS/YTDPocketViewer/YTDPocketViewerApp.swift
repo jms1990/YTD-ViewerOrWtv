@@ -538,6 +538,7 @@ struct ContentView: View {
 
             Text("TEXTURES").font(.system(size: 10, weight: .heavy)).tracking(2).foregroundStyle(.white.opacity(0.4))
             ExportAllDDSButton(textures: doc.textures).id(doc.sourceURL)
+            ExportEnlargedDDSButton(textures: doc.textures).id("enlarge-" + doc.sourceURL.path)
             ForEach(doc.textures) { texture in
                 Button {
                     selectedTexture = texture.id
@@ -1012,6 +1013,46 @@ struct ImageShare: Transferable {
     let data: Data
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .png) { $0.data }
+    }
+}
+
+/// Reconstructed 2× copies as DDS (deblocking, Lanczos-3, halo-free sharpening, new mip chain, same format).
+/// They need 4× the texture memory: for editing on a computer or for a device with room, never for saving memory.
+struct ExportEnlargedDDSButton: View {
+    let textures: [YTDTexture]
+    @State private var urls: [URL] = []
+    @State private var lines: [String] = []
+    @State private var working = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(working ? "Reconstructing…" : "Export reconstructed 2× copies (DDS)") { prepare() }.disabled(working)
+            Text("Enlarged copies need 4× the graphics memory. Use them to edit or for a device with room, not to fix memory errors.")
+                .font(.caption2).foregroundStyle(.secondary)
+            if !urls.isEmpty { ShareLink("Share or save \(urls.count) DDS file(s)", items: urls) }
+            ForEach(lines, id: \.self) { Text($0).font(.caption2) }
+        }
+    }
+
+    private func prepare() {
+        working = true
+        let list = textures
+        Task.detached(priority: .userInitiated) {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("dds-2x-" + UUID().uuidString)
+            var written: [URL] = [], report: [String] = [], skipped: [String] = []
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                for t in list {
+                    let r: (dds: Data, report: TextureReconstruction.Report)? = studioAutoreleasepool { TextureReconstruction.enlargedDDS(t, factor: 2) }
+                    guard let r else { skipped.append(t.name); continue }
+                    let url = folder.appendingPathComponent("\(t.id)_" + ModDocumentExporter.sanitizedFilename(t.name) + "_2x.dds")
+                    try r.dds.write(to: url)
+                    written.append(url); report.append(r.report.line)
+                }
+                if !skipped.isEmpty { report.append("Not exported (no encoder for the format, or a volume texture): " + skipped.joined(separator: ", ")) }
+            } catch { report.append(error.localizedDescription) }
+            await MainActor.run { urls = written; lines = report; working = false }
+        }
     }
 }
 

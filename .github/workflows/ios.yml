@@ -80,6 +80,7 @@ jobs:
             "YTDPocketViewer/MemoryFit.swift" \
             "YTDPocketViewer/DiagnosticsView.swift" \
             "YTDPocketViewer/AudioOptimizer.swift" \
+            "YTDPocketViewer/TextureCodec.swift" \
             "YTDPocketViewer/ModAnalyzerView.swift" \
             "Tests/test_engines_runtime.sh"; do
             if [ ! -f "$SOURCE_ROOT/$required" ]; then

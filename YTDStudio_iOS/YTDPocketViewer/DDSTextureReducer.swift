@@ -100,7 +100,9 @@ enum DDSTextureReducer {
         let single = t.mipCount == 1
         if single {
             guard policy.resample else { return .keep("no mip chain (enable resizing of textures without mipmaps)") }
-            guard TextureReduction.resampleFormats.contains(t.format) else { return .keep("no mip chain and \(t.formatName) cannot be resized without a full encoder") }
+            guard TextureReduction.resampleFormats.contains(t.format) || (policy.filteredResample && TextureCodec.canCode(t.format)) else {
+                return .keep("no mip chain and \(t.formatName) has no encoder in YTD Studio")
+            }
             guard !fmt.blockCompressed || (t.width % 4 == 0 && t.height % 4 == 0) else { return .keep("no mip chain and size is not a multiple of 4") }
         }
         let floorEdge = max(policy.minEdge, fmt.blockCompressed ? 4 : 1)
@@ -139,7 +141,19 @@ enum DDSTextureReducer {
         guard drop > 0 || convert else { return nil }
         var body: Data
         let newMips: Int
-        if resample {
+        let stem = ((name as NSString).lastPathComponent as NSString).deletingPathExtension.lowercased()
+        let kind: TextureContentKind = ["_n", "_nm", "_nrm", "_normal", "_bump"].contains(where: { stem.hasSuffix($0) })
+            ? (t.format == 0x32495441 ? .normal : .data)
+            : (["_s", "_spec", "_specular", "_mask"].contains(where: { stem.hasSuffix($0) }) || t.format == 0x31495441 ? .data : .color)
+        if resample, policy.filteredResample, TextureCodec.canCode(t.format),
+           let r = TextureReencoder.rebuild(top: chainData.prefix(sizes[0]), format: t.format, width: t.width, height: t.height,
+                                            newWidth: nw, newHeight: nh, mips: 1, kind: kind,
+                                            minPSNR: TextureReduction.resampleFormats.contains(t.format) ? 20 : 0),
+           !(r.transparentBefore > 0.01 && abs(r.transparentAfter - r.transparentBefore) > 0.15) {
+            body = r.levels[0].data
+            newMips = 1
+        } else if resample {
+            guard TextureReduction.resampleFormats.contains(t.format) else { throw YTDError("\(t.formatName) cannot be resized.") }
             body = chainData.prefix(sizes[0])
             for i in 0..<drop {
                 guard let half = TextureReduction.halveLevel(body, format: t.format, width: t.width >> i, height: t.height >> i) else {
