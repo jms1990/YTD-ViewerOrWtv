@@ -1537,6 +1537,67 @@ check(logCaps.matched.contains { $0.hasSuffix("fxdecal.ytd") } && logCaps.caps[w
       "log feedback: only the blamed files get smaller caps (never below the floor); working assets are left alone")
 check(PortLogParser.parse("EXC_RESOURCE RESOURCE_TYPE_MEMORY (limit=3072 MB)\nzstd: not enough memory").findings.filter { $0.kind == .outOfMemory }.count == 2, "log: out-of-memory crash lines recognised")
 
+print("== Black Port: per-file graphics limit learned from the port's refusal (Blood of the Fallen fxdecal regression)")
+// Reproduces the reported failure with original synthetic assets: a decal dictionary that is far under the mod-wide
+// Balanced budget, so Balanced leaves it alone, while the port refuses the whole file ("needs 99 MB of graphics
+// memory, too much to load") and every decal in it disappears. Most decals are already at the 256 px floor.
+var refusalTex: [SynthTex] = (0..<20).map { SynthTex(name: String(format: "blood_splat_%02d", $0), w: 256, h: 256, format: 0x35545844, mips: 9, splat: true) }
+refusalTex += (0..<4).map { SynthTex(name: "blood_pool_\($0)", w: 512, h: 512, format: 0x35545844, mips: 10, splat: true) }
+refusalTex += [SynthTex(name: "bullet_hole_decal", w: 128, h: 128, format: 0x31545844, mips: 8, splat: true),
+               SynthTex(name: "fx_blood_spray_single", w: 512, h: 512, format: 0x35545844, mips: 1, splat: true)]
+let refusalURL = file("fxdecal.ytd")
+try synthYTD(refusalTex).write(to: refusalURL)
+let rBal = try BlackPortOptimizer.optimize(refusalURL, outputDirectory: tmp.appendingPathComponent("bp-refusal-bal"), runtime: rtDecoded, preset: .balanced, base: bpBase)
+let rBalFig = rBal.after?.files.first?.graphicsFigure ?? 0
+check(rBal.withinBudget && rBalFig > 0 && rBalFig >= (rBal.before.files.first?.graphicsFigure ?? 0) * 9 / 10,
+      "root cause reproduced: Balanced is a mod-wide budget (\(GraphicsBudget.mb(rBal.budget))) — the decal file stays at \(GraphicsBudget.mb(rBalFig)) and nothing tells it the port refuses the file")
+let refusalLog = PortLogParser.parse("x64/textures/fxdecal.ytd needs 99 MB of graphics memory, too much to load. Run make_mod_rpf.py on a computer.")
+check(refusalLog.findings.contains { $0.kind == .needsMemory && $0.megabytes == 99 && $0.file == "fxdecal.ytd" } && refusalLog.findings.contains { $0.kind == .pcOnlyStep },
+      "log: the port's per-file refusal (file, 99 MB) and the make_mod_rpf.py mention are read")
+var rule = PortFileMemoryRule()
+check(rule.targetBytes == nil && rule.summary.hasPrefix("No per-file limit"), "no per-file limit is invented before the port refuses a file")
+// The fixture is smaller than the real 99 MB file; the port's figure for it is taken as 4× YTD Studio's (as if it
+// counted DXT5 decoded to RGBA8) to exercise the calibration. The real ratio comes from the user's own log.
+let reportedMB = (Double(rBalFig) * 4 / 1_048_576 * 10).rounded() / 10
+let scaledLog = PortLogParser.parse(String(format: "x64/textures/fxdecal.ytd needs %.1f MB of graphics memory, too much to load", reportedMB))
+let added = rule.record(scaledLog, loaded: rBal.after)
+let ratio = rule.ratio ?? 0
+check(added.count == 1 && added[0].modelBytes == rBalFig && abs(ratio - reportedMB * 1_048_576 / Double(rBalFig)) < 1e-6 && abs(ratio - 4) < 0.05,
+      "calibration: port figure ÷ YTD Studio figure for the same exported file = \(String(format: "%.3f", ratio))")
+check(rule.portCeilingMB == reportedMB / 2 && rule.targetBytes.map { abs(Double($0) - reportedMB / 2 * 1_048_576 / ratio) < 2 } == true,
+      "target = half of the refused figure (an upper bound, no exact limit assumed), converted to YTD Studio's measure: \(GraphicsBudget.mb(rule.targetBytes ?? 0))")
+check(rule.record(scaledLog, loaded: rBal.after).isEmpty, "the same refusal recorded twice is kept once")
+let rFix = try BlackPortOptimizer.optimize(refusalURL, outputDirectory: tmp.appendingPathComponent("bp-refusal-fix"), runtime: rtDecoded, preset: .balanced, base: bpBase, fileRule: rule)
+let rFixFig = rFix.after?.files.first?.graphicsFigure ?? Int.max
+check(rFix.withinFileLimit && rFix.fileLimit == rule.targetBytes && rFixFig <= rule.targetBytes! && rFixFig < rBalFig,
+      "fixed: fxdecal.ytd \(GraphicsBudget.mb(rBalFig)) → \(GraphicsBudget.mb(rFixFig)) (limit \(GraphicsBudget.mb(rule.targetBytes ?? 0))); in the port's measure ≈ \(String(format: "%.1f", Double(rFixFig) * ratio / 1_048_576)) MB vs \(reportedMB) MB refused")
+let rChanges = rFix.textureChanges
+check(rChanges.count == refusalTex.count && rFix.validation?.passed == true && rFix.port?.optimize?.integrity?.passed == true,
+      "every texture kept and re-read from the export (\(rChanges.count)/\(refusalTex.count)); format, mips and transparency validated")
+check(rChanges.allSatisfy { max($0.widthAfter, $0.heightAfter) >= PortFileMemoryRule.minimumEdge && abs($0.transparencyAfter - $0.transparencyBefore) <= 0.15 && $0.formatAfter == $0.formatBefore }
+      && rChanges.filter { $0.mipsBefore > 1 }.allSatisfy { $0.mipsAfter > 1 },
+      "decals not dropped: none below \(PortFileMemoryRule.minimumEdge) px, alpha coverage within 15 points, formats and mip chains kept")
+check(rChanges.contains { $0.name.hasPrefix("blood_splat") && $0.widthAfter < 256 } && rFix.steps.contains { $0.toEdge < 256 },
+      "floors give way only for the refused file: 256 px decals reduced because a refused file shows none of them")
+check(rChanges.contains { $0.method.contains("dropped") } && rChanges.first { $0.name == "fx_blood_spray_single" }.map { $0.method.contains("resampled") || $0.method == "unchanged" } == true,
+      "report names the method: mip levels dropped (no re-encode) vs resampled single-level texture")
+if verbose { for c in rChanges { print("   " + c.line) } }
+// A second refusal tightens the ceiling again; the planner never ignores "keep".
+let secondLog = PortLogParser.parse(String(format: "x64/textures/fxdecal.ytd needs %.1f MB of graphics memory, too much to load", Double(rFixFig) * ratio / 1_048_576 + 0.3))
+var rule2 = rule; rule2.record(secondLog, loaded: rFix.after)
+check((rule2.portCeilingMB ?? 99) < (rule.portCeilingMB ?? 0) && (rule2.targetBytes ?? Int.max) < (rule.targetBytes ?? 0), "a new refusal lowers the target again (\(GraphicsBudget.mb(rule2.targetBytes ?? 0)))")
+let rEst = rBal.before
+let keepName = rEst.files[0].path
+let keepPlan2 = BlackPortPlanner.plan(rEst, budget: Int.max, existing: [keepName: ["blood_pool_0": 0]], fileLimit: 1 << 16)
+check(!keepPlan2.steps.contains { $0.texture == "blood_pool_0" } && keepPlan2.overFileLimit == [keepName] && keepPlan2.steps.allSatisfy { $0.toEdge >= PortFileMemoryRule.minimumEdge },
+      "an impossible per-file limit: \"keep\" honoured, nothing below \(PortFileMemoryRule.minimumEdge) px, the file reported as still over")
+let noRule = BlackPortPlanner.plan(rEst, budget: Int.max)
+check(noRule.steps.isEmpty && noRule.overFileLimit.isEmpty, "without a refusal or a limit of yours nothing changes (no invented limit)")
+// The Mod Optimizer's Automatic per-file budget uses the learned limit when it is lower.
+rule.save()
+check(GraphicsBudget.automaticBytes <= rule.targetBytes!, "Mod Optimizer Automatic budget follows the learned per-file limit (\(GraphicsBudget.mb(GraphicsBudget.automaticBytes)))")
+UserDefaults.standard.removeObject(forKey: PortFileMemoryRule.key)
+
 // MARK: Memory controller, diagnostics, crash reports (synthetic measurements; no device)
 print("== Memory governor: states, headroom, admission, safe pause")
 func snap(limitMB: UInt64, availMB: UInt64) -> MemorySnapshot {
@@ -2134,7 +2195,154 @@ let enlDDS = enl.flatMap { DDSTexture.parse($0.dds) }
 check(enlDDS?.width == 2048 && enlDDS?.mipCount == 10 && enlDDS?.format == 0x31545844 && (enl?.report.bytesAfter ?? 0) > 3 * (enl?.report.bytesBefore ?? .max) / 2 && enl?.report.line.contains("never saves memory") == true,
       "2× reconstructed DDS: \(enl?.report.line ?? "none")")
 
+// MARK: Black Port install workflow — acceptance tests B–F (synthetic files only)
+func rscStub(_ version: UInt32, bytes: Int = 4096) -> Data {
+    // Flag words carry the version in their top nibbles (as RPF tables copy them).
+    var d = Data("RSC7".utf8); var v = version; d.append(Data(bytes: &v, count: 4))
+    var sys = UInt32((version >> 4) & 0xF) << 28, gfx = UInt32(version & 0xF) << 28
+    d.append(Data(bytes: &sys, count: 4)); d.append(Data(bytes: &gfx, count: 4)); d.append(Data(repeating: 0x5A, count: bytes)); return d
+}
+func zipMod(_ name: String, _ members: [(String, Data)]) throws -> URL {
+    let u = file(name); try? FileManager.default.removeItem(at: u)
+    let w = try ZipArchiveWriter(creating: u); for (p, d) in members { try w.add(path: p, data: d) }; _ = try w.finish(); return u
+}
+let awcBytes = try Data(contentsOf: awcFile)
+
+print("== Acceptance B: sound mod with config dependencies → Black Port package")
+let contentXML = """
+<?xml version="1.0" encoding="UTF-8"?>
+<CDataFileMgr__ContentsOfDataFileXml><dataFiles>
+<Item><filename>dlc_myengine:/%PLATFORM%/audio/config/myengine_game.dat</filename><fileType>AUDIO_GAMEDATA</fileType></Item>
+<Item><filename>dlc_myengine:/%PLATFORM%/audio/config/myengine_sounds.dat</filename><fileType>AUDIO_SOUNDDATA</fileType></Item>
+<Item><filename>dlc_myengine:/%PLATFORM%/audio/config/myengine_amp.dat</filename><fileType>AUDIO_SYNTHDATA</fileType></Item>
+<Item><filename>dlc_myengine:/%PLATFORM%/audio/sfx/dlc_myengine</filename><fileType>AUDIO_WAVEPACK</fileType></Item>
+</dataFiles></CDataFileMgr__ContentsOfDataFileXml>
+"""
+let sfxArchive = file("resident_test.rpf")
+try RPF7ArchiveWriter.write(files: [RPF7WriteFile(path: "explosions.awc", sourceURL: awcFile)], to: sfxArchive)
+let soundZip = try zipMod("EngineSound.zip", [
+    ("EngineSound/update/x64/dlcpacks/myengine/setup2.xml", Data("<SSetupData><deviceName>dlc_myengine</deviceName></SSetupData>".utf8)),
+    ("EngineSound/update/x64/dlcpacks/myengine/content.xml", Data(contentXML.utf8)),
+    ("EngineSound/update/x64/dlcpacks/myengine/x64/audio/config/myengine_game.dat151.rel", Data(repeating: 1, count: 512)),
+    ("EngineSound/update/x64/dlcpacks/myengine/x64/audio/config/myengine_sounds.dat54.rel", Data(repeating: 2, count: 512)),
+    ("EngineSound/update/x64/dlcpacks/myengine/x64/audio/sfx/dlc_myengine/myengine.awc", awcBytes),
+    ("EngineSound/x64/audio/sfx/RESIDENT.rpf", try Data(contentsOf: sfxArchive)),
+    ("EngineSound/x64/audio/audio_rel.rpf", try Data(contentsOf: sfxArchive)),
+    ("EngineSound/broken.awc", Data("ADAT".utf8) + Data(count: 6)),
+    ("EngineSound/readme.txt", Data("Install with OpenIV".utf8)),
+])
+let soundRep = try BlackPortCompatibilityValidator.validate(soundZip)
+func vfor(_ r: BlackPortCompatibilityReport, _ suffix: String) -> BlackPortFileVerdict? { r.files.first { $0.path.lowercased().hasSuffix(suffix.lowercased()) } }
+check(soundRep.modFolder == "EngineSound" && soundRep.categories.contains(GTAModCategory.sound.rawValue), "B: mod folder and the sound category detected (\(soundRep.categories))")
+check(vfor(soundRep, "content.xml").map { $0.packInner == "content.xml" && $0.destination == "EngineSound/update/x64/dlcpacks/myengine/dlc.rpf" } == true
+      && vfor(soundRep, "myengine.awc")?.packInner == "x64/audio/sfx/dlc_myengine/myengine.awc",
+      "B: the unpacked add-on pack (setup2.xml) is planned as Mods/EngineSound/update/x64/dlcpacks/myengine/dlc.rpf with its own folder layout inside")
+check(soundRep.audio.contains { $0.path.hasSuffix("myengine.awc") && $0.ok } && soundRep.audio.contains { $0.path.hasSuffix("broken.awc") && !$0.ok }
+      && soundRep.audio.contains { $0.path.hasSuffix("_game.dat151.rel") && $0.ok },
+      "B: AWC containers parsed (valid one passes, a damaged one is reported); game.dat151 has its sounds.dat54 pair")
+check(soundRep.audio.contains { !$0.ok && $0.message.contains("myengine_amp.dat") } && soundRep.audio.filter { $0.path.hasSuffix("content.xml") && $0.ok }.count == 3,
+      "B: content.xml dependencies: game/sounds data and the wave folder found, the missing amp.dat10 reported")
+check(vfor(soundRep, "content.xml")?.status == .unverifiable && vfor(soundRep, "RESIDENT.rpf").map { [.compatible, .afterConversion].contains($0.status) && $0.destination == "EngineSound/x64/audio/sfx/RESIDENT.rpf" } == true
+      && vfor(soundRep, "audio_rel.rpf")?.status == .unverifiable && vfor(soundRep, "readme.txt")?.leftOut == true,
+      "B: whole audio archive under x64/audio/sfx placed as the port's guide says; audio_rel.rpf 'Cannot be verified'; readme left out")
+let soundPkg = try BlackPortPackager.build(soundZip, outputDirectory: tmp.appendingPathComponent("bp-pkg-sound"), report: soundRep)
+let soundZipOut = try ZipArchiveReader(url: soundPkg.url)
+let packEntry = soundZipOut.entries.first { $0.path == "EngineSound/update/x64/dlcpacks/myengine/dlc.rpf" }
+let builtPack = tmp.appendingPathComponent("built-dlc.rpf")
+if let packEntry { try soundZipOut.extract(packEntry, to: builtPack) }
+let builtList = packEntry == nil ? [] : (try RPF7ArchiveReader(url: builtPack).entries.filter { $0.kind != .directory }.map { $0.path.lowercased() })
+check(soundPkg.valid && Set(soundZipOut.entries.filter { !$0.isDirectory }.map(\.path)) == ["EngineSound/update/x64/dlcpacks/myengine/dlc.rpf", "EngineSound/x64/audio/sfx/RESIDENT.rpf", "EngineSound/x64/audio/audio_rel.rpf"],
+      "B: package holds the built dlc.rpf and both audio archives, nothing else (\(soundPkg.validationIssues))")
+let builtPackProblems = try IOSPortCompatibility.check(builtPack).problems
+check(Set(builtList).isSuperset(of: ["content.xml", "setup2.xml", "x64/audio/config/myengine_game.dat151.rel", "x64/audio/sfx/dlc_myengine/myengine.awc"])
+      && builtPackProblems.isEmpty && builtPack.le32At(12) == IOSPortRules.openMarker,
+      "B: the built dlc.rpf re-reads with every file and the OPEN header the port accepts (\(builtList.count) entries)")
+
+print("== Acceptance C: vehicle mod (models, textures, metadata, dependencies)")
+let carTex = try synthYTD([SynthTex(name: "oracle_body", w: 1024, h: 1024, format: 0x35545844, mips: 11)])
+let carZip = try zipMod("MyOracle.zip", [
+    ("MyOracle/x64e.rpf/levels/gta5/vehicles.rpf/oracle.yft", rscStub(162)),
+    ("MyOracle/x64e.rpf/levels/gta5/vehicles.rpf/oracle_hi.yft", rscStub(171)),
+    ("MyOracle/x64e.rpf/levels/gta5/vehicles.rpf/oracle.ytd", carTex),
+    ("MyOracle/update/update.rpf/common/data/levels/gta5/handling.meta", Data("<CHandlingDataMgr/>".utf8)),
+    ("MyOracle/carcols.meta", Data("<CVehicleModelInfoVarGlobal/>".utf8)),
+])
+let carProfile = try ModIntegrity.profile(carZip, options: UniversalModEngine.Options())
+let carEst = BlackPortEstimator.estimate(carProfile, runtime: rtDecoded)
+var carRule = PortFileMemoryRule(); carRule.userLimitMB = 1
+let carRep = try BlackPortCompatibilityValidator.validate(carZip, estimate: carEst, fileRule: carRule)
+check(vfor(carRep, "oracle.yft").map { $0.status == .unverifiable && $0.destination == "MyOracle/x64e.rpf/levels/gta5/vehicles.rpf/oracle.yft" && $0.reasons.joined().contains("file index") } == true,
+      "C: a model replacing a file inside vehicles.rpf: game path kept, 'Cannot be verified' until the game's file index confirms it")
+check(vfor(carRep, "oracle_hi.yft")?.status == .unsupported && vfor(carRep, "oracle_hi.yft")?.reasons.joined().contains("Enhanced") == true,
+      "C: an Enhanced (version 171) model is 'Unsupported by Black Port' with the reason")
+check(vfor(carRep, "oracle.ytd")?.status == .afterOptimization && vfor(carRep, "handling.meta").map { $0.status == .compatible && $0.destination == "MyOracle/update/update.rpf/common/data/levels/gta5/handling.meta" && $0.reasons.joined().contains("common/data/levels/gta5/handling.meta") } == true
+      && vfor(carRep, "carcols.meta")?.status == .manual,
+      "C: texture over the per-file limit → after optimization; handling.meta kept at its update.rpf path (the port's guide accepts it; game path common/data/…); carcols.meta without a location → manual")
+check(carRep.overall == .partial && carRep.categories.contains(GTAModCategory.vehicle.rawValue), "C: overall 'Partially compatible' (one model can't load), vehicle category detected")
+let carIndex = PortGameIndex.parse("# game file index v1 test\nx64/levels/gta5/vehicles.rpf/oracle.yft\nx64/levels/gta5/vehicles.rpf/oracle.ytd\ncommon/data/carcols.meta\n")
+let carRepIdx = try BlackPortCompatibilityValidator.validate(carZip, index: carIndex)
+check(vfor(carRepIdx, "oracle.yft")?.status == .compatible && vfor(carRepIdx, "carcols.meta").map { $0.status == .compatible && $0.destination == "MyOracle/common/data/carcols.meta" } == true,
+      "C: with the game's file index the replacement is confirmed and carcols.meta is placed at the only game path with that name")
+let carPkg = try BlackPortPackager.build(carZip, outputDirectory: tmp.appendingPathComponent("bp-pkg-car"), report: carRep)
+let carPkgEntries = try ZipArchiveReader(url: carPkg.url).entries
+check(!carPkg.valid && carPkg.validationIssues.contains { $0.contains("oracle.ytd") && $0.contains("Optimise") }
+      && !carPkgEntries.contains { $0.path.hasSuffix("oracle_hi.yft") || $0.path.hasSuffix("carcols.meta") },
+      "C: a package with a texture still over the limit is not called valid; unsupported and manual files are not packaged")
+
+print("== Acceptance D: nested RPF")
+let adderStub = file("adder_stub.yft"); try rscStub(162).write(to: adderStub)
+let innerVeh = file("inner_vehicles.rpf"); try RPF7ArchiveWriter.write(files: [RPF7WriteFile(path: "adder.yft", sourceURL: adderStub)], to: innerVeh)
+let addonRPF = file("addon_dlc.rpf"); try RPF7ArchiveWriter.write(files: [RPF7WriteFile(path: "x64/levels/gta5/vehicles.rpf", sourceURL: innerVeh), RPF7WriteFile(path: "setup2.xml", sourceURL: soundZip)], to: addonRPF)
+var addonBytes = try Data(contentsOf: addonRPF); addonBytes.replaceSubrange(12..<16, with: Data(count: 4))   // NONE marker, as some tools save it
+let nestedZip = try zipMod("NestedPack.zip", [
+    ("NestedPack/update/x64/dlcpacks/patchday1ng/dlc.rpf/x64/levels/gta5/vehicles.rpf/adder.yft", rscStub(162)),
+    ("NestedPack/update/x64/dlcpacks/mycar/dlc.rpf", addonBytes),
+])
+let nestedRep = try BlackPortCompatibilityValidator.validate(nestedZip)
+check(vfor(nestedRep, "adder.yft").map { $0.status == .unsupported && $0.packInner == nil && $0.reasons.joined().contains("archive within an archive") } == true,
+      "D: a file in an archive inside the game's own DLC pack (no setup2.xml in the mod) is 'Unsupported by Black Port', not packed as a new pack")
+check(vfor(nestedRep, "mycar/dlc.rpf").map { $0.status == .afterConversion && $0.fixHeader } == true, "D: an add-on dlc.rpf saved without encryption → 'Compatible after conversion' (header fix)")
+let nestedPkg = try BlackPortPackager.build(nestedZip, outputDirectory: tmp.appendingPathComponent("bp-pkg-nested"), report: nestedRep)
+let nz = try ZipArchiveReader(url: nestedPkg.url)
+let fixedOut = tmp.appendingPathComponent("fixed-addon.rpf")
+if let e = nz.entries.first(where: { $0.path.hasSuffix("mycar/dlc.rpf") }) { try nz.extract(e, to: fixedOut) }
+let fixedProblems = try IOSPortCompatibility.check(fixedOut).problems
+let fixedSize = (try? Data(contentsOf: fixedOut))?.count ?? -1
+check(nestedPkg.valid && fixedOut.le32At(12) == IOSPortRules.openMarker && fixedProblems.isEmpty
+      && fixedSize == addonBytes.count && nz.entries.filter { !$0.isDirectory }.count == 1,
+      "D: the packaged dlc.rpf has the OPEN header (nested vehicles.rpf walked, nothing the port stops on), same size; the unsupported file stays out")
+let nestedOrig = try ZipArchiveReader(url: nestedZip)
+let origAddon = try nestedOrig.data(nestedOrig.entries.first { $0.path.hasSuffix("mycar/dlc.rpf") }!)
+check(origAddon == addonBytes, "D: the mod's own file is unchanged (the fix went on a copy)")
+
+print("== Acceptance E: export validation catches a damaged package")
+var tampered = soundPkg
+tampered.validationIssues = []; tampered.validation = []
+let wrongHashes = Dictionary(uniqueKeysWithValues: soundPkg.entries.map { ($0.destination, String(repeating: "0", count: 64)) })
+try BlackPortPackager.verify(&tampered, hashes: wrongHashes, folder: "EngineSound", work: tmp)
+check(!tampered.valid && tampered.validationIssues.count == 3 && tampered.validationIssues.allSatisfy { $0.contains("contents differ") }, "E: a package whose contents don't match what was written is not valid (\(tampered.validationIssues.count) issue(s))")
+var wrongFolder = soundPkg; wrongFolder.validationIssues = []
+try BlackPortPackager.verify(&wrongFolder, hashes: [:], folder: "Other", work: tmp)
+check(wrongFolder.validationIssues.contains { $0.contains("not inside the mod folder") }, "E: files outside the mod's own folder are reported")
+let emptyRep = try BlackPortCompatibilityValidator.validate(try zipMod("OnlyDocs.zip", [("OnlyDocs/readme.txt", Data("x".utf8))]))
+check(emptyRep.overall == .unverifiable && emptyRep.counted.isEmpty, "E: a download with nothing installable is 'Cannot be verified', never 'Compatible'")
+
+print("== Acceptance F: Black Port usability — structure vs. in-game evidence")
+let goodZip = try zipMod("GoodData.zip", [("GoodData/common.rpf/data/ai/vehicleaihandlinginfo.meta", Data("<x/>".utf8))])
+let goodRep = try BlackPortCompatibilityValidator.validate(goodZip)
+let goodPkg = try BlackPortPackager.build(goodZip, outputDirectory: tmp.appendingPathComponent("bp-pkg-good"), report: goodRep)
+check(goodRep.overall == .compatible && goodPkg.valid && vfor(goodRep, "vehicleaihandlinginfo.meta")?.destination == "GoodData/common.rpf/data/ai/vehicleaihandlinginfo.meta",
+      "F: a data-file mod is 'Compatible' (structure) and packaged at the port's documented path")
+check(goodRep.markdown.contains("Not tested in the game") && !BlackPortStatus.allCases.contains { $0.rawValue.lowercased().contains("tested") || $0.rawValue.lowercased().contains("works") }
+      && BlackPortPackager.instructions(goodPkg).contains("GTA V Port › Mods"),
+      "F: statuses describe structure only; in-game results are separate (recorded by you); install instructions name the Mods folder without claiming YTD Studio writes there")
+let bpOivRep = try BlackPortCompatibilityValidator.validate(bpOIV)
+check(bpOivRep.files.first.map { $0.destination == "blood_port_test/blood_port_test.oiv" } == true && bpOivRep.overall == .partial
+      && bpOivRep.files.contains { $0.status == .unsupported && $0.path.contains("core_blood.ypt") },
+      "F: an .oiv goes into the mod's folder as it is; the operations the port leaves out make it 'Partially compatible'")
+
 print("engine runtime tests: \(passes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)
 
+extension URL { func le32At(_ o: Int) -> UInt32? { guard let d = try? Data(contentsOf: self), d.count >= o + 4 else { return nil }; return d.le32Test(o) } }
 extension Data { func le32Test(_ o: Int) -> UInt32 { UInt32(self[startIndex + o]) | UInt32(self[startIndex + o + 1]) << 8 | UInt32(self[startIndex + o + 2]) << 16 | UInt32(self[startIndex + o + 3]) << 24 } }

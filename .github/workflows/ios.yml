@@ -81,6 +81,7 @@ jobs:
             "YTDPocketViewer/DiagnosticsView.swift" \
             "YTDPocketViewer/AudioOptimizer.swift" \
             "YTDPocketViewer/TextureCodec.swift" \
+            "YTDPocketViewer/BlackPortPackage.swift" \
             "YTDPocketViewer/ModAnalyzerView.swift" \
             "Tests/test_engines_runtime.sh"; do
             if [ ! -f "$SOURCE_ROOT/$required" ]; then

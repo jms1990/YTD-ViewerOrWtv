@@ -15,6 +15,10 @@ struct BlackPortView: View {
     @State private var preset: BlackPortPreset = .balanced
     @State private var customMB: Double = 256
     @State private var protection = BlackPortProtection.current()
+    @State private var fileRule = PortFileMemoryRule.current()
+    @State private var compat: BlackPortCompatibilityReport?
+    @State private var package: BlackPortPackage?
+    @State private var packageReport: URL?
     @State private var inspector: [BloodInspectorEntry] = []
     @State private var source: URL?
     @State private var estimate: ModRuntimeEstimate?
@@ -53,11 +57,12 @@ struct BlackPortView: View {
                     SwiftUI.Section {
                         Button { optimize(extraCaps: result?.caps ?? [:]) } label: { Label("Optimise for \(preset.rawValue)", systemImage: "memorychip") }
                     } footer: {
-                        Text("Reduces the textures with the largest GPU cost first (whole mip levels; single-level textures resampled), keeps formats, alpha and mip chains, never takes blood, decal or wound textures below 256 px, exports through the iOS port path, then measures the export again.")
+                        Text("Reduces the textures with the largest GPU cost first (whole mip levels; single-level textures resampled), keeps formats, alpha and mip chains, and keeps blood, decal and wound textures at their floor (256 px), except in a file over the per-file limit the port refused: there they go down to \(PortFileMemoryRule.minimumEdge) px, because a refused file shows none of its textures. Exports through the iOS port path, then measures the export again.")
                     }
                 }
                 if let result { resultSections(result) }
                 if result != nil || estimate != nil { compatibilitySection }
+                if source != nil { packageSection }
                 feedbackSection
             }
             .navigationTitle("Black Port Runtime")
@@ -126,6 +131,20 @@ struct BlackPortView: View {
                 Text("Other textures are reduced first, then alpha-heavy, ground, particles, blood, and blood decals last. \"Never\" keeps that kind at full size.").font(.caption2).foregroundStyle(.secondary)
             }.font(.footnote)
             .onChange(of: protection) { p in p.save() }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(fileRule.summary).font(.caption2)
+                Toggle("Set a per-file limit yourself", isOn: Binding(get: { fileRule.userLimitMB != nil }, set: { fileRule.userLimitMB = $0 ? 64 : nil })).font(.footnote)
+                if let l = fileRule.userLimitMB {
+                    Stepper("Per-file limit: \(l) MB (port's measure)", value: Binding(get: { l }, set: { fileRule.userLimitMB = $0 }), in: 4...1024, step: 4).font(.footnote)
+                }
+                if !fileRule.refusals.isEmpty {
+                    ForEach(Array(fileRule.refusals.enumerated()), id: \.offset) { _, r in
+                        Text(String(format: "Refused: %@ at %.1f MB", r.file, r.reportedMB) + (r.modelBytes.map { " (YTD Studio's figure \(GraphicsBudget.mb($0)))" } ?? "")).font(.caption2.monospaced())
+                    }
+                    Button("Forget the learned limit", role: .destructive) { fileRule.refusals = [] }.font(.footnote)
+                }
+            }
+            .onChange(of: fileRule) { r in r.save() }
         } header: { Text("Preset") } footer: {
             Text("Ultra/High/Balanced/Aggressive/Extreme take 40/25/15/8/4 % of the texture headroom left after the game's own 1800 MB (YTD Studio's choice, shown so you can check it). Custom sets the budget in MB. The budget is compared with the estimated peak (resident + loads at once), not the file size.")
         }
@@ -203,6 +222,12 @@ struct BlackPortView: View {
                 .foregroundStyle(r.withinBudget ? .green : .orange).font(.footnote)
             Text("Estimated peak \(GraphicsBudget.mb(r.before.peak)) → \(GraphicsBudget.mb(r.after?.peak ?? r.before.peak)) • GPU \(GraphicsBudget.mb(r.before.gpuTextures)) → \(GraphicsBudget.mb(r.after?.gpuTextures ?? r.before.gpuTextures)) • archive \(GraphicsBudget.mb(r.before.archiveStorage)) → \(GraphicsBudget.mb(r.after?.archiveStorage ?? r.before.archiveStorage)) • \(r.passes) pass(es)")
                 .font(.caption)
+            if let l = r.fileLimit {
+                Label(r.withinFileLimit ? "Every file within the per-file limit \(GraphicsBudget.mb(l)) (estimate)" : "\(r.overFileLimit.count) file(s) over the per-file limit \(GraphicsBudget.mb(l))",
+                      systemImage: r.withinFileLimit ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(r.withinFileLimit ? Color.green : Color.orange).font(.footnote)
+                ForEach(Self.graphicsLines(r), id: \.self) { Text($0).font(.caption2.monospaced()).lineLimit(2) }
+            }
             if let v = r.validation {
                 Label(v.passed ? "Re-read export: \(v.texturesChecked) textures keep format, mips, alpha and size limits" : "Re-read export: \(v.issues.count) problem(s)",
                       systemImage: v.passed ? "checkmark.seal" : "xmark.seal").font(.caption).foregroundStyle(v.passed ? .green : .red)
@@ -210,6 +235,12 @@ struct BlackPortView: View {
             ForEach(r.log, id: \.self) { Text($0).font(.caption2).foregroundStyle(.secondary) }
             ForEach(r.overBudgetResponsible.prefix(6)) { f in
                 Text("Responsible: \(f.path) \(GraphicsBudget.mb(f.peakBytes))").font(.caption2.monospaced()).foregroundStyle(.orange)
+            }
+            let changes = r.textureChanges
+            if !changes.isEmpty {
+                DisclosureGroup("Every texture, before → after (\(changes.filter(\.changed).count) changed of \(changes.count))") {
+                    ForEach(changes) { c in Text(c.line).font(.caption2.monospaced()).foregroundStyle(c.changed ? Color.primary : Color.secondary) }
+                }.font(.caption)
             }
             if !r.steps.isEmpty {
                 DisclosureGroup("\(r.steps.count) texture step(s)") {
@@ -246,6 +277,75 @@ struct BlackPortView: View {
         .onChange(of: testedInGame) { t in if !t { confirmedInGame = false } }
     }
 
+    /// The largest files' graphics figure, before → after (YTD Studio's measure).
+    static func graphicsLines(_ r: BlackPortResult) -> [String] {
+        let files = (r.after?.files ?? []).filter { $0.graphicsFigure > 0 }.sorted { $0.graphicsFigure > $1.graphicsFigure }.prefix(6)
+        return files.map { f in
+            let lf = f.path.lowercased()
+            let b = r.before.files.first { $0.path.lowercased() == lf || lf.hasSuffix($0.path.lowercased()) }
+            return "\(f.path): graphics \(b.map { GraphicsBudget.mb($0.graphicsFigure) } ?? "?") → \(GraphicsBudget.mb(f.graphicsFigure))"
+        }
+    }
+
+    private var packageSection: some View {
+        SwiftUI.Section {
+            Button { buildPackage() } label: {
+                Label(result?.outputURL != nil ? "Check & package the optimised export for the Mods folder" : "Check & package this mod for the Mods folder", systemImage: "shippingbox")
+            }.disabled(busy)
+            if let c = compat {
+                Label("Overall: \(c.overall.rawValue)", systemImage: c.overall == .compatible ? "checkmark.circle.fill" : (c.overall.installable ? "wrench.and.screwdriver" : "exclamationmark.triangle.fill"))
+                    .foregroundStyle(c.overall == .compatible ? Color.green : (c.overall.installable ? Color.orange : Color.red)).font(.footnote)
+                Text(BlackPortStatus.allCases.filter { c.count($0) > 0 }.map { "\($0.rawValue): \(c.count($0))" }.joined(separator: " • ")).font(.caption2)
+                if !c.categories.isEmpty { Text("Categories: " + c.categories.joined(separator: ", ")).font(.caption2).foregroundStyle(.secondary) }
+                DisclosureGroup("Every file (\(c.files.count))") {
+                    ForEach(c.files) { f in PackageFileRow(f: f) }
+                }.font(.caption)
+                if !c.audio.isEmpty {
+                    DisclosureGroup("Sound checks (\(c.audio.filter { !$0.ok }.count) problem(s))") {
+                        ForEach(c.audio) { a in Text((a.ok ? "✓ " : "⚠️ ") + a.path + ": " + a.message).font(.caption2) }
+                    }.font(.caption)
+                }
+            }
+            if let p = package {
+                Label(p.valid ? "Package verified: \(p.entries.count) file(s)" : "Package problems: \(p.validationIssues.count)", systemImage: p.valid ? "checkmark.seal" : "xmark.seal")
+                    .foregroundStyle(p.valid ? Color.green : Color.red).font(.footnote)
+                ForEach(p.validation + p.validationIssues, id: \.self) { Text($0).font(.caption2) }
+                Text(BlackPortPackager.instructions(p)).font(.caption2).foregroundStyle(.secondary)
+                if p.valid {
+                    SaveToFilesButton(title: "Save \(p.url.lastPathComponent) to Files", filename: p.url.lastPathComponent, source: .file(p.url),
+                                      onSaved: { StudioStorage.exportSaved($0, policy: .current()) })
+                }
+            }
+            if let packageReport { ShareLink(item: packageReport) { Label("Share compatibility report", systemImage: "doc.text") } }
+        } header: { Text("Black Port install package") } footer: {
+            Text("Statuses: Compatible • Compatible after optimization • Compatible after conversion • Partially compatible • Unsupported by Black Port • Requires manual installation • Cannot be verified. Paths follow the port's Mods guide (each mod in its own folder, game paths as on PC, .oiv and .asi at the top of the mod's folder). The port's Mods folder belongs to its app, so the package is saved through Files. Structure only: nothing here was run in the game.")
+        }
+    }
+
+    private func buildPackage() {
+        guard let original = source else { return }
+        let input = result?.outputURL ?? original
+        let index = gameIndex, est = result?.after ?? estimate, rule = fileRule
+        let flag = CancelFlag(); cancel = flag
+        busy = true; status = "Checking against the port's install rules…"; package = nil; compat = nil; packageReport = nil
+        Task.detached(priority: .userInitiated) {
+            do {
+                let c = try BlackPortCompatibilityValidator.validate(input, index: index, estimate: est, fileRule: rule, cancel: flag)
+                let dir = try StudioStorage.makeExportDirectory()
+                let p = c.files.contains(where: { !$0.leftOut && $0.status.installable && $0.destination != nil })
+                    ? try BlackPortPackager.build(input, outputDirectory: dir, report: c, cancel: flag) : nil
+                let file = FileManager.default.temporaryDirectory.appendingPathComponent("black_port_compatibility.md")
+                try? c.markdown.write(to: file, atomically: true, encoding: .utf8)
+                await MainActor.run {
+                    compat = c; package = p; packageReport = file; busy = false
+                    if p == nil { errorText = "Nothing in this mod can be packaged for the Mods folder: see the report." }
+                }
+            } catch {
+                await MainActor.run { busy = false; errorText = flag.isSet ? "Cancelled." : error.localizedDescription }
+            }
+        }
+    }
+
     private func evidence(_ label: String, _ ok: Bool, _ detail: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Label(label, systemImage: ok ? "checkmark.circle.fill" : "xmark.circle").foregroundStyle(ok ? .green : .orange).font(.footnote)
@@ -276,7 +376,7 @@ struct BlackPortView: View {
                 }
             }
         } header: { Text("Game testing feedback") } footer: {
-            Text("The port's log is in its Settings › This device. Lines about left-out mods, files over 16 MB, versions and memory are read; the blamed files' textures are halved once more (never below their floor) and everything else keeps its current settings.")
+            Text("The port's log is in its Settings › This device. Lines about left-out mods, files over 16 MB, versions and memory are read; the blamed files' textures are halved once more and everything else keeps its current settings. A \"needs N MB of graphics memory, too much to load\" line sets the per-file limit to half of N (the port's limit is lower than N but not published), calibrated against the file this screen last exported — or the imported mod if nothing was exported here — and halves again with each new refusal.")
         }
     }
 
@@ -298,7 +398,7 @@ struct BlackPortView: View {
         ModDocumentPicker.present(folder: false, multiple: false) { urls in
             guard let url = urls.first else { return }
             release()
-            busy = true; status = "Copying into app storage…"; estimate = nil; chain = nil; result = nil; resultChain = nil; install = []
+            busy = true; status = "Copying into app storage…"; estimate = nil; chain = nil; result = nil; resultChain = nil; install = []; compat = nil; package = nil; packageReport = nil
             testedInGame = false; confirmedInGame = false
             Task.detached(priority: .userInitiated) {
                 do {
@@ -343,7 +443,7 @@ struct BlackPortView: View {
 
     private func optimize(extraCaps: [String: [String: Int]]) {
         guard let input = source else { return }
-        let rt = runtime, pr = preset, mb = Int(customMB), plan = install, original = profileCache, prot = protection
+        let rt = runtime, pr = preset, mb = Int(customMB), plan = install, original = profileCache, prot = protection, rule = fileRule
         let base = StudioProcessingSettings.options()
         let flag = CancelFlag(); cancel = flag
         busy = true; status = "Starting…"; testedInGame = false; confirmedInGame = false
@@ -351,7 +451,7 @@ struct BlackPortView: View {
             do {
                 let dir = try StudioStorage.makeExportDirectory()
                 let r = try BlackPortOptimizer.optimize(input, outputDirectory: dir, runtime: rt, preset: pr, customMB: mb, base: base, extraCaps: extraCaps,
-                                                        protection: prot, cancel: flag) { s in Task { @MainActor in status = s } }
+                                                        protection: prot, fileRule: rule, cancel: flag) { s in Task { @MainActor in status = s } }
                 var c: BloodChainReport?
                 var insp: [BloodInspectorEntry] = []
                 if let out = r.outputURL, let original, let after = r.after {
@@ -360,7 +460,7 @@ struct BlackPortView: View {
                     insp = BloodEffectInspector.inspect(original: original, estimate: after, install: plan, exported: exported, portReport: r.port?.after)
                 }
                 let inspected = insp
-                await MainActor.run { result = r; resultChain = (c?.assets.isEmpty ?? true) ? nil : c; inspector = inspected; busy = false }
+                await MainActor.run { result = r; resultChain = (c?.assets.isEmpty ?? true) ? nil : c; inspector = inspected; compat = nil; package = nil; busy = false }
             } catch {
                 await MainActor.run { busy = false; errorText = flag.isSet ? "Cancelled." : error.localizedDescription }
             }
@@ -375,6 +475,10 @@ struct BlackPortView: View {
         if a.limitMB != nil || a.gpuReadsBC != nil { rt = a.apply(to: rt); runtime = rt }
         let caps = PortLogParser.caps(for: a, estimate: base, existing: result?.caps ?? [:])
         if caps.matched.isEmpty { errorText = "None of the files the log names are in this mod."; return }
+        // The files the game loaded: this screen's last export if there is one, otherwise the imported mod.
+        var rule = fileRule
+        rule.record(a, loaded: result?.after ?? estimate)
+        fileRule = rule; rule.save()
         optimize(extraCaps: caps.caps)
     }
 
@@ -440,12 +544,33 @@ struct BlackPortView: View {
         if let r = result, !r.withinBudget { s += "Responsible: " + r.overBudgetResponsible.prefix(8).map { "\($0.path) \(GraphicsBudget.mb($0.peakBytes))" }.joined(separator: ", ") + "\n\n" }
         if !install.isEmpty { s += "## Port install plan\n\n" + install.map { "- \($0.operation) `\($0.gamePath)`: \($0.status.rawValue). \($0.message)" }.joined(separator: "\n") + "\n\n" }
         if let c = resultChain ?? chain { s += c.markdown }
+        if let r = result {
+            if let l = r.fileLimit {
+                s += "## Per-file graphics limit\n\n\(fileRule.summary)\n\nLimit used: \(GraphicsBudget.mb(l)) • "
+                s += (r.withinFileLimit ? "every file within it (estimate)" : "over: " + r.overFileLimit.map { "\($0.path) \(GraphicsBudget.mb($0.graphicsFigure))" }.joined(separator: ", ")) + "\n\n"
+            }
+            let changes = r.textureChanges
+            if !changes.isEmpty { s += "## Textures before → after (re-read from the export)\n\n" + changes.map { "- " + $0.line }.joined(separator: "\n") + "\n\n" }
+        }
+        if let c = compat { s += c.markdown + "\n" }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("black_port_report.md")
         try? s.write(to: file, atomically: true, encoding: .utf8)
         reportFile = file
     }
 }
 
+
+/// One file of the Black Port compatibility report.
+struct PackageFileRow: View {
+    let f: BlackPortFileVerdict
+    private var color: Color { f.leftOut ? .secondary : (f.status == .compatible ? .green : (f.status.installable ? .orange : .red)) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(f.path + (f.destination.map { " → Mods/" + $0 } ?? "")).font(.caption2.monospaced()).lineLimit(3)
+            Text((f.leftOut ? "Left out" : f.status.rawValue) + ": " + f.reasons.joined(separator: " ")).font(.caption2).foregroundStyle(color)
+        }
+    }
+}
 
 /// Shows the Blood Effect Dependency Inspector categories (used by Black Port and Mod Lab).
 struct BloodInspectorSections: View {

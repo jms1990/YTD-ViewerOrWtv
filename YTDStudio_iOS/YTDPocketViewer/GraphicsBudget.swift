@@ -40,9 +40,12 @@ struct GraphicsBudget: Equatable {
 
     /// Automatic budget: 1/48 of this device's RAM, clamped to 32–256 MB. A heuristic, not the game's own
     /// limit (which its error message does not state); Settings shows the formula.
+    /// When the port has refused a file for graphics memory (PortFileMemoryRule, learned on the Black Port screen),
+    /// the learned per-file limit is used when it is lower: a file the port refused must not pass as "within budget".
     static var automaticBytes: Int {
         let ram = Double(ProcessInfo.processInfo.physicalMemory)
-        return Int(min(256.0, max(32.0, ram / 48 / 1_048_576)) * 1_048_576)
+        let heuristic = Int(min(256.0, max(32.0, ram / 48 / 1_048_576)) * 1_048_576)
+        return min(heuristic, PortFileMemoryRule.current().targetBytes ?? Int.max)
     }
 
     /// What a budget is checked against: the larger of the texture estimate and the graphics memory the

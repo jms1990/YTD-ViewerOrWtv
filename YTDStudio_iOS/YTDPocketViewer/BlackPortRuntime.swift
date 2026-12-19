@@ -145,6 +145,10 @@ struct FileRuntimeCost: Codable, Identifiable {
     /// Resident estimate: engine allocation + GPU textures (upper bound: assumes the engine keeps its copy).
     var residentBytes: Int { engineSystemBytes + engineGraphicsBytes + gpuBytes }
     var peakBytes: Int { residentBytes + loadTransientBytes }
+    /// The file's graphics figure in YTD Studio's measure: the larger of the graphics segment its RSC7 page flags
+    /// declare (what a loader can read before loading) and its stored texture chains. The port's own per-file
+    /// figure ("… needs N MB of graphics memory, too much to load") is compared with this one to calibrate it.
+    var graphicsFigure: Int { max(engineGraphicsBytes, textures.reduce(0) { $0 + $1.storedBytes }) }
 }
 
 /// The five figures, for a whole mod.
@@ -227,6 +231,83 @@ enum BlackPortPreset: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+// MARK: Per-file limit learned from the port
+
+/// The port refuses a whole file whose graphics memory is above a limit it does not publish ("x64/textures/fxdecal.ytd
+/// needs 99 MB of graphics memory, too much to load"); every texture in a refused file is then missing, which is why
+/// splatter and floor decals disappear while the rest of the mod works. The mod-wide preset budget can't prevent
+/// that: one file can be under the mod's budget and still over the port's per-file limit.
+///
+/// What is known is only an upper bound: the refused figure. The target is half of the smallest refused figure
+/// (in the port's measure) and halves again with each new refusal; the port's figure is converted to YTD Studio's
+/// measure with the ratio between the two for the same file (calibration). No exact limit is assumed.
+struct PortFileMemoryRule: Codable, Equatable {
+    struct Refusal: Codable, Equatable {
+        /// Lower-cased file name as the port named it.
+        var file: String
+        /// The port's figure, MB.
+        var reportedMB: Double
+        /// YTD Studio's figure (graphicsFigure) for the same file as it was loaded; nil when the file wasn't in the mod.
+        var modelBytes: Int?
+    }
+    var refusals: [Refusal] = []
+    /// Your own per-file limit in the port's measure (MB); nil = learn from refusals only.
+    var userLimitMB: Int? = nil
+    /// Share of the smallest refused figure the plan aims for.
+    static let refusedShare = 0.5
+    /// Smallest longest edge a texture in a file over the limit may be given (category floors give way to this:
+    /// a smaller decal shows, a refused file shows nothing). A texture marked "keep" is still never reduced.
+    static let minimumEdge = 64
+    static let key = "blackport.fileRule"
+
+    /// Port figure ÷ YTD Studio figure (median over the refusals that could be matched), clamped to 1/8…16.
+    var ratio: Double? {
+        let rs = refusals.compactMap { r -> Double? in
+            guard let m = r.modelBytes, m > 0 else { return nil }
+            return r.reportedMB * 1_048_576 / Double(m)
+        }.sorted()
+        guard !rs.isEmpty else { return nil }
+        return min(16, max(0.125, rs[rs.count / 2]))
+    }
+    /// The per-file ceiling in the port's measure (MB).
+    var portCeilingMB: Double? {
+        let learned = refusals.map(\.reportedMB).min().map { $0 * Self.refusedShare }
+        return [learned, userLimitMB.map(Double.init)].compactMap { $0 }.min()
+    }
+    /// The per-file limit in YTD Studio's measure (graphicsFigure); nil when nothing is known.
+    var targetBytes: Int? { portCeilingMB.map { max(1 << 16, Int($0 * 1_048_576 / (ratio ?? 1))) } }
+    var refusedNames: Set<String> { Set(refusals.map(\.file)) }
+
+    /// Adds the files the log says the port refused for graphics memory. `loaded` is the estimate of the files the
+    /// game actually loaded (the export when one was installed), used for the calibration. Returns the new refusals.
+    @discardableResult
+    mutating func record(_ log: PortLogAnalysis, loaded: ModRuntimeEstimate?) -> [Refusal] {
+        var added: [Refusal] = []
+        for f in log.findings where f.kind == .needsMemory {
+            guard let mb = f.megabytes, mb > 0, let name = f.file?.lowercased() else { continue }
+            let match = loaded?.files.filter { (($0.path.lowercased() as NSString).lastPathComponent) == name }.map(\.graphicsFigure).max()
+            let r = Refusal(file: name, reportedMB: mb, modelBytes: match)
+            if refusals.contains(where: { $0.file == r.file && abs($0.reportedMB - r.reportedMB) < 0.05 }) { continue }
+            refusals.append(r); added.append(r)
+        }
+        return added
+    }
+
+    var summary: String {
+        guard let ceiling = portCeilingMB, let t = targetBytes else { return "No per-file limit: the port hasn't refused a file yet (paste its message below), and none is set." }
+        var s = String(format: "Per-file limit: %.1f MB in the port's measure", ceiling)
+        if let r = ratio { s += String(format: " = %@ in YTD Studio's measure (port figure ÷ YTD Studio figure = %.2f, from %d refusal(s))", GraphicsBudget.mb(t), r, refusals.count) }
+        else { s += " (no calibration: the refused file wasn't in this mod, so the two measures are taken as equal)" }
+        if let m = refusals.map(\.reportedMB).min() { s += String(format: ". The port refused %.1f MB, so its limit is lower; the target is half of that and halves again if it is refused again", m) }
+        return s + "."
+    }
+
+    static func current(_ d: UserDefaults = .standard) -> PortFileMemoryRule {
+        d.data(forKey: key).flatMap { try? JSONDecoder().decode(PortFileMemoryRule.self, from: $0) } ?? PortFileMemoryRule()
+    }
+    func save(_ d: UserDefaults = .standard) { if let data = try? JSONEncoder().encode(self) { d.set(data, forKey: Self.key) } }
+}
+
 // MARK: Budget planning
 
 /// What a texture is for, so each kind gets its own floor and reduction priority.
@@ -279,9 +360,9 @@ enum BlackPortPlanner {
     /// their floor. `existing` caps are kept (iterations only tighten). Returns the caps, the steps and the
     /// estimated peak after them.
     static func plan(_ e: ModRuntimeEstimate, budget: Int, existing: [String: [String: Int]] = [:], protectBlood: Bool = true,
-                     protection: BlackPortProtection = BlackPortProtection())
-        -> (caps: [String: [String: Int]], steps: [BudgetPlanStep], peak: Int) {
-        struct Item { let file: Int; let tex: Int; var edge: Int; let floor: Int; let tier: Int }
+                     protection: BlackPortProtection = BlackPortProtection(), fileLimit: Int? = nil)
+        -> (caps: [String: [String: Int]], steps: [BudgetPlanStep], peak: Int, overFileLimit: [String]) {
+        struct Item { let file: Int; let tex: Int; var edge: Int; let floor: Int; let tier: Int; let keep: Bool }
         var caps = existing
         var items: [Item] = []
         for (fi, f) in e.files.enumerated() {
@@ -291,7 +372,7 @@ enum BlackPortPlanner {
                 // A cap of 0 is the user's "keep this texture": the planner never reduces it.
                 let cat = TextureCategory.classify(role: f.role, name: t.name, transparency: t.transparency)
                 let floor = caps[f.path]?[t.name.lowercased()] == 0 ? Int.max : protection.floor(cat)
-                items.append(Item(file: fi, tex: ti, edge: edge, floor: floor, tier: protectBlood ? cat.tier : 0))
+                items.append(Item(file: fi, tex: ti, edge: edge, floor: floor, tier: protectBlood ? cat.tier : 0, keep: caps[f.path]?[t.name.lowercased()] == 0))
             }
         }
         func cost(_ i: Item) -> TextureRuntimeCost {
@@ -316,7 +397,41 @@ enum BlackPortPlanner {
             }
             return resident + loads.sorted(by: >).prefix(max(1, e.runtime.concurrentLoads)).reduce(0, +)
         }
+        /// The file's graphics figure after the caps (as FileRuntimeCost.graphicsFigure).
+        func figure(_ fi: Int) -> Int {
+            let f = e.files[fi], cs = byFile[fi].map { costs[$0] }
+            let orig = f.textures.reduce(0) { $0 + $1.storedBytes }, now = cs.reduce(0) { $0 + $1.storedBytes }
+            return max(max(0, f.engineGraphicsBytes - (orig - now)), now)
+        }
         var steps: [BudgetPlanStep] = []
+        func halve(_ pick: Int) {
+            let before = costs[pick].gpuBytes, from = items[pick].edge
+            items[pick].edge = from / 2
+            costs[pick] = cost(items[pick])
+            let f = e.files[items[pick].file], t = f.textures[items[pick].tex]
+            caps[f.path, default: [:]][t.name.lowercased()] = items[pick].edge
+            steps.append(BudgetPlanStep(path: f.path, texture: t.name, fromEdge: from, toEdge: items[pick].edge, savedBytes: before - costs[pick].gpuBytes))
+        }
+        // Per-file limit first (a file over it is refused whole by the port): within each such file, lowest tier and
+        // largest texture first, the category floors first, then down to PortFileMemoryRule.minimumEdge.
+        var overFileLimit: [String] = []
+        if let limit = fileLimit {
+            for fi in e.files.indices where figure(fi) > limit {
+                for relaxed in [false, true] {
+                    while figure(fi) > limit {
+                        let open = byFile[fi].filter { i in
+                            let it = items[i], t = e.files[it.file].textures[it.tex]
+                            let floor = relaxed ? min(it.floor, Self.relaxedFloor) : it.floor
+                            return !it.keep && floor != Int.max && it.edge / 2 >= floor && (t.mips > 1 || it.edge / 2 >= 8)
+                        }
+                        guard let tier = open.map({ items[$0].tier }).min(),
+                              let pick = open.filter({ items[$0].tier == tier }).max(by: { costs[$0].storedBytes < costs[$1].storedBytes }) else { break }
+                        halve(pick)
+                    }
+                }
+                if figure(fi) > limit { overFileLimit.append(e.files[fi].path) }
+            }
+        }
         var current = peak()
         while current > budget {
             // Lowest tier first (other textures before alpha-heavy, ground, particles, blood, decals).
@@ -327,16 +442,13 @@ enum BlackPortPlanner {
             guard let tier = open.map({ items[$0].tier }).min() else { break }
             let pool = open.filter { items[$0].tier == tier }
             guard let pick = pool.max(by: { costs[$0].gpuBytes < costs[$1].gpuBytes }) else { break }
-            let before = costs[pick].gpuBytes, from = items[pick].edge
-            items[pick].edge = from / 2
-            costs[pick] = cost(items[pick])
-            let f = e.files[items[pick].file], t = f.textures[items[pick].tex]
-            caps[f.path, default: [:]][t.name.lowercased()] = items[pick].edge
-            steps.append(BudgetPlanStep(path: f.path, texture: t.name, fromEdge: from, toEdge: items[pick].edge, savedBytes: before - costs[pick].gpuBytes))
+            halve(pick)
             current = peak()
         }
-        return (caps, steps, current)
+        return (caps, steps, current, overFileLimit)
     }
+    /// Floor used for a file over the per-file limit once the category floors are exhausted.
+    static var relaxedFloor: Int { PortFileMemoryRule.minimumEdge }
 }
 
 // MARK: Optimising for the runtime
@@ -362,6 +474,61 @@ struct BlackPortResult {
     var structurallyValid: Bool { port?.optimize?.integrity?.passed != false && port?.ready == true }
     /// Files still responsible for going over, largest first.
     var overBudgetResponsible: [FileRuntimeCost] { withinBudget ? [] : (after?.responsible ?? []) }
+    /// The per-file limit used (YTD Studio's measure), from PortFileMemoryRule; nil when none is known.
+    var fileLimit: Int?
+    /// Files of the export still above the per-file limit (the port would refuse them, by the learned limit).
+    var overFileLimit: [FileRuntimeCost] {
+        guard let l = fileLimit else { return [] }
+        return (after ?? before).files.filter { $0.graphicsFigure > l }.sorted { $0.graphicsFigure > $1.graphicsFigure }
+    }
+    var withinFileLimit: Bool { overFileLimit.isEmpty }
+    /// Before → after for every texture of the mod (dimensions, format, mips, GPU estimate, transparency, method).
+    var textureChanges: [BlackPortTextureChange] { after.map { BlackPortTextureChange.compare(before: before, after: $0) } ?? [] }
+}
+
+/// One texture before and after, read back from the export (not from the plan).
+struct BlackPortTextureChange: Codable, Identifiable {
+    var id: String { path + "/" + name }
+    let path: String, name: String
+    let formatBefore: String, formatAfter: String
+    let widthBefore: Int, heightBefore: Int, mipsBefore: Int
+    let widthAfter: Int, heightAfter: Int, mipsAfter: Int
+    let gpuBefore: Int, gpuAfter: Int
+    let storedBefore: Int, storedAfter: Int
+    let transparencyBefore: Double, transparencyAfter: Double
+    /// How it was rebuilt, from what the export shows: unchanged, top mip levels dropped (no re-encoding), or
+    /// resampled and re-encoded (a single-level texture, or a new chain).
+    let method: String
+    var changed: Bool { widthAfter != widthBefore || heightAfter != heightBefore || mipsAfter != mipsBefore || formatAfter != formatBefore }
+    var line: String {
+        String(format: "%@ %@: %d×%d %@ %d mip(s) → %d×%d %@ %d mip(s) • GPU %@ → %@ • alpha %d%% → %d%% • %@",
+               (path as NSString).lastPathComponent, name, widthBefore, heightBefore, formatBefore, mipsBefore, widthAfter, heightAfter, formatAfter, mipsAfter,
+               GraphicsBudget.mb(gpuBefore), GraphicsBudget.mb(gpuAfter), Int((transparencyBefore * 100).rounded()), Int((transparencyAfter * 100).rounded()), method)
+    }
+
+    static func compare(before: ModRuntimeEstimate, after: ModRuntimeEstimate) -> [BlackPortTextureChange] {
+        var out: [BlackPortTextureChange] = []
+        for b in before.files {
+            let lb = b.path.lowercased()
+            guard let a = after.files.first(where: { $0.path.lowercased() == lb })
+                    ?? after.files.first(where: { $0.path.lowercased().hasSuffix(lb) || lb.hasSuffix($0.path.lowercased()) }) else { continue }
+            let byName = Dictionary(a.textures.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { x, _ in x })
+            for t in b.textures {
+                guard let n = byName[t.name.lowercased()] else { continue }
+                let method: String
+                if n.width == t.width && n.height == t.height && n.mips == t.mips && n.format == t.format { method = "unchanged" }
+                else if n.width == t.width && n.height == t.height { method = n.format != t.format ? "format changed (opaque DXT5 → DXT1, lossless)" : "mip chain changed" }
+                else if t.mips > 1, n.mips < t.mips, n.mips >= 1, max(1, t.width >> (t.mips - n.mips)) == n.width, max(1, t.height >> (t.mips - n.mips)) == n.height {
+                    method = "top \(t.mips - n.mips) mip level(s) dropped (kept levels not re-encoded)"
+                } else { method = "resampled and re-encoded" + (n.mips > 1 && t.mips == 1 ? ", \(n.mips) mip levels generated" : "") }
+                out.append(BlackPortTextureChange(path: b.path, name: t.name, formatBefore: TextureFormatInfo.name(t.format), formatAfter: TextureFormatInfo.name(n.format),
+                                                  widthBefore: t.width, heightBefore: t.height, mipsBefore: t.mips, widthAfter: n.width, heightAfter: n.height, mipsAfter: n.mips,
+                                                  gpuBefore: t.gpuBytes, gpuAfter: n.gpuBytes, storedBefore: t.storedBytes, storedAfter: n.storedBytes,
+                                                  transparencyBefore: t.transparency, transparencyAfter: n.transparency, method: method))
+            }
+        }
+        return out
+    }
 }
 
 enum BlackPortOptimizer {
@@ -380,9 +547,10 @@ enum BlackPortOptimizer {
     /// 3 times. `extraCaps` (e.g. from a game log) are kept. The original is never changed.
     static func optimize(_ input: URL, outputDirectory: URL, runtime: BlackPortRuntime, preset: BlackPortPreset, customMB: Int = 256,
                          base: UniversalModEngine.Options, extraCaps: [String: [String: Int]] = [:],
-                         protection: BlackPortProtection = BlackPortProtection(),
+                         protection: BlackPortProtection = BlackPortProtection(), fileRule: PortFileMemoryRule = PortFileMemoryRule(),
                          cancel: CancelFlag = CancelFlag(), progress: @escaping UniversalModEngine.Progress = { _ in }) throws -> BlackPortResult {
         let budget = preset.budgetBytes(runtime, customMB: customMB)
+        let fileLimit = fileRule.targetBytes
         let target = Int(Double(budget) * max(0, min(0.9, 1 - protection.safetyMarginPercent / 100)))
         var opts = budgetOptions(base)
         progress("Measuring the mod for the runtime")
@@ -390,6 +558,8 @@ enum BlackPortOptimizer {
         let before = BlackPortEstimator.estimate(original, runtime: runtime)
         var result = BlackPortResult(preset: preset, budget: budget, before: before)
         result.planningTarget = target
+        result.fileLimit = fileLimit
+        if let fileLimit { result.log.append("Per-file limit \(GraphicsBudget.mb(fileLimit)) (learned from the port's refusals; see the Black Port screen). Files above it lose textures in tier order, down to \(PortFileMemoryRule.minimumEdge) px if their category floor isn't enough.") }
         var exportedProfile: ModFunctionalityProfile?
         var caps = extraCaps
         let fm = FileManager.default
@@ -398,7 +568,7 @@ enum BlackPortOptimizer {
         var current = before
         for pass in 0..<3 {
             if cancel.isSet { throw ZipError.cancelled }
-            let p = BlackPortPlanner.plan(current, budget: target, existing: caps, protection: protection)
+            let p = BlackPortPlanner.plan(current, budget: target, existing: caps, protection: protection, fileLimit: fileLimit)
             caps.merge(p.caps) { old, new in old.merging(new) { min($0, $1) } }
             result.steps += p.steps
             opts.textureOverrides = caps
@@ -415,7 +585,9 @@ enum BlackPortOptimizer {
             exportedProfile = exported
             result.after = current
             result.log.append("Pass \(pass + 1): estimated peak \(GraphicsBudget.mb(current.peak)) (budget \(GraphicsBudget.mb(budget))), GPU textures \(GraphicsBudget.mb(current.gpuTextures)).")
-            if current.peak <= target || p.steps.isEmpty { break }
+            let filesOver = fileLimit.map { l in current.files.filter { $0.graphicsFigure > l } } ?? []
+            if !filesOver.isEmpty { result.log.append("Pass \(pass + 1): over the per-file limit: " + filesOver.map { "\($0.path) \(GraphicsBudget.mb($0.graphicsFigure))" }.joined(separator: ", ")) }
+            if (current.peak <= target && filesOver.isEmpty) || p.steps.isEmpty { break }
         }
         result.caps = caps
         // Move the final export next to the other exports.
@@ -432,6 +604,12 @@ enum BlackPortOptimizer {
         }
         if result.withinBudget && !result.withinSafetyMargin {
             result.log.append("Within the budget but inside the \(Int(protection.safetyMarginPercent)) % safety margin: estimates can be off; test in the game.")
+        }
+        if fileLimit != nil {
+            let over = result.overFileLimit
+            result.log.append(over.isEmpty ? "Every file is within the per-file limit (estimate in YTD Studio's measure; the port's own check decides)."
+                              : "Still over the per-file limit: " + over.map { "\($0.path) \(GraphicsBudget.mb($0.graphicsFigure))" }.joined(separator: ", ")
+                                + ". Textures marked keep, or already at \(PortFileMemoryRule.minimumEdge) px, were not reduced further.")
         }
         if !result.withinBudget {
             result.log.append("Still over the budget. Responsible: " + (result.after ?? before).responsible.prefix(5).map { "\($0.path) \(GraphicsBudget.mb($0.peakBytes))" }.joined(separator: ", ")

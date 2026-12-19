@@ -16,12 +16,12 @@ Builds through commit a27264b reached `IOS-BUILD` (GitHub Actions, verified IPA)
 - Engines are Foundation-only Swift files, compiled into the app AND into `Tests/test_engines_runtime.sh`
   (swiftc on Linux/macOS): `StudioPlatform`, `YTDCore`, `BlockResampler`, `YTDMipOptimizer`, `RPF7ArchiveEditor`,
   `RPFTexturePipeline`, `GTAResourceEngine`, `PluginScriptAnalyzer`, `ZipArchive`, `AudioEngine`, `OIVPackage`,
-  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`, `IOSPortCompatibility`, `BlackPortRuntime`, `BlackPortDiagnostics`, `MemoryGovernor`, `MemoryFit`, `AudioOptimizer`, `StudioStorage`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
+  `UniversalModEngine`, `ModIntegrity`, `ModIntelligence`, `IOSPortCompatibility`, `BlackPortRuntime`, `BlackPortDiagnostics`, `MemoryGovernor`, `MemoryFit`, `AudioOptimizer`, `TextureCodec`, `BlackPortPackage`, `StudioStorage`. SwiftUI screens sit on top (`ModAnalyzerView`, `RPFPipelineView`, existing views).
 - The compiler fixes that `ios.yml` used to patch into the extracted archive at build time are now in the
   source; the workflow only verifies they are present.
 
 ## Branch / commit
-Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pushed** — see Blockers.
+Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`), pushed; draft PR #1. Every push builds the IPA on GitHub Actions.
 
 ## Completion matrix
 | Area | Parse | Modify / rebuild | Evidence | Notes |
@@ -51,6 +51,141 @@ Work branch `claude/complete-ytd-studio` (based on `main` @ `e2b08cd`). **Not pu
 | Universal import → analyse → optimise → export | folder, ZIP, OIV, RPF (nested), single files | textures only; others byte-identical | SWIFT-LINUX | duplicates by SHA-256, unresolved references listed |
 | Mod Analyzer screen, inspector engine panel, processing settings | — | — | **not compiled** | SwiftUI cannot be built on Linux |
 | BinaryHexEditorView.swift | — | — | — | present but not in the target and unused (disconnected) |
+
+## Session 16 — Black Port: per-file graphics limit (Blood of the Fallen "needs 99 MB"), Mods-folder package, sound checks, compatibility statuses
+
+**Reported.** After Black Port Balanced, the port still said "x64/textures/fxdecal.ytd needs 99 MB of graphics
+memory, too much to load" (the original was about 118 MB). Some splatter and floor decals were missing.
+
+**Root cause (found in YTD Studio's code; reproduced with synthetic files).**
+1. Black Port presets are a budget for the *whole mod's* estimated peak: 15 % of the modeled texture ceiling for
+   Balanced, which is 96 MB on a BC-decoding device and more on others. `BlackPortOptimizer.budgetOptions`
+   switched the per-file limit off (`perFileBytes = nil`). One file can be under the mod's budget and still over
+   the port's per-file limit. The new test shows Balanced leaving the decal file at full size
+   ("root cause reproduced").
+2. Blood, decal and wound textures were never reduced below their 256 px floor. Log feedback halved the blamed
+   textures "once more, never below the floor", so a decal dictionary already at 256 px could not get smaller.
+3. The port refuses the **whole file**, so every texture in it is missing. That is why some decals disappeared
+   while the rest of the mod worked. It is not texture damage.
+4. Mod Optimizer's Automatic per-file budget (1/48 of RAM, 32–256 MB, so about 170 MB on 8 GB) is above a file
+   the port refuses at 99 MB.
+
+The port's own limit and formula are **not published**. That message isn't in the newest public source
+(HoopersSkyy fork v1.4.3). The forks kaolatex (empty), omarkebrit and uxsmr are older or empty, and upstream
+kevinerikjs is no longer reachable. No exact limit is assumed.
+
+**Fix.**
+- `PortFileMemoryRule` (BlackPortRuntime.swift) records each refusal ("<file> needs N MB of graphics memory") from
+  the pasted log or screenshot.
+  - Calibration: port figure ÷ YTD Studio figure for the same file as loaded. That is this screen's last export,
+    otherwise the imported mod. YTD Studio's figure (`graphicsFigure`) is the larger of the RSC7-declared graphics
+    segment and the stored chains.
+  - Target: half the smallest refused figure, since the refused figure is only an upper bound. It halves again
+    with each new refusal. You can also set your own limit.
+- `BlackPortPlanner.plan(fileLimit:)` brings every file under the limit first.
+  - Order: lowest category tier first, largest texture first, category floors first.
+  - Then down to 64 px (`PortFileMemoryRule.minimumEdge`) for that file only. A smaller decal shows; a refused
+    file shows nothing.
+  - "Keep" (cap 0) is never reduced. An impossible limit is reported, not called a success.
+- The optimiser re-measures each pass against the per-file limit too, and reports files still over it.
+- `GraphicsBudget.automaticBytes` uses the learned limit when it is lower, so the Mod Optimizer can't call a
+  refused file "within budget".
+- `BlackPortTextureChange` lists every texture, before → after, re-read from the export: dimensions, format,
+  mips, GPU estimate, alpha coverage, and method (unchanged / top mip levels dropped, no re-encode / resampled and
+  re-encoded). It is shown in the Result section and in the report.
+
+**Measured (SWIFT-LINUX, synthetic fxdecal.ytd, 26 decal textures, most already at 256 px).**
+- Balanced alone: 3.5 MB → 3.5 MB.
+- The port's figure is simulated at 4× YTD Studio's, i.e. 14.0 MB refused; target 1.8 MB.
+- After: 1.6 MB, about 6.5 MB in the port's measure. All 26 textures kept, alpha coverage 70–75 % unchanged,
+  formats and mip chains kept, and the export passes functionality verification.
+- A second refusal lowers the target to 0.8 MB.
+- The real 99 MB file was not available, and no in-game result exists.
+
+**Black Port install package (new `BlackPortPackage.swift`).**
+- Rules come from the port's docs/MODS.md, NativeAssets.m, NativeOIV.m, EngineHost.c and CHANGELOG v1.4.2 (MIT;
+  nothing copied).
+- The package is "<mod> (Black Port Mods).zip" with one top folder `<mod>/`, the same layout as the port's own
+  "each mod gets its own folder":
+  - game paths as on PC (x64e.rpf/…, update/update.rpf/common/…, common.rpf/…);
+  - .oiv files, and .asi with their .ini, at the top of the mod's folder;
+  - whole audio archives under x64/audio/sfx/.
+- Conversions YTD Studio really performs:
+  - an **unpacked add-on pack** (a folder with its own setup2.xml) is packed into `dlc.rpf` with the OPEN header
+    and re-read;
+  - archives saved without encryption (NONE) or with "RPF7" header bytes are fixed **on a copy**.
+- Not packaged, and listed with the reason:
+  - unsupported files (.NET / RPH, Enhanced resources, archive inside an archive, new files inside archives);
+  - PC-only files (gameconfig, dlclist, loaders, limit adjusters);
+  - documentation;
+  - files that need manual placement.
+- The package is re-opened and checked file by file: one top folder, every path one the port reads, SHA-256 equal
+  to what was written. A file still over the per-file limit, or needing a conversion YTD Studio didn't make,
+  stops it being called valid.
+- The port's Mods folder belongs to its app, so the package is saved through Files. The instructions name
+  "On My iPhone › GTA V Port › Mods" (from MODS.md). YTD Studio never claims to write there.
+
+**Compatibility statuses** (`BlackPortCompatibilityValidator`), per file and overall:
+- **Compatible**
+- **Compatible after optimization** (16 MB-in-archive limit, per-file graphics limit)
+- **Compatible after conversion** (header fix, unpacked pack → dlc.rpf)
+- **Partially compatible**
+- **Unsupported by Black Port**
+- **Requires manual installation** (no game folder and no unique match in the port's game file index; settings
+  files the game has in several places)
+- **Cannot be verified**:
+  - replacements inside archives without the game file index;
+  - .asi scripts;
+  - audio_rel.rpf from another PC version (untested per MODS.md);
+  - a sound definition that names a missing file.
+
+The statuses describe structure only. "Tested in game" and "Confirmed working" stay your own toggles.
+
+**Sound checks:**
+- AWC containers parse (encrypted ones are identified; damaged and console files are reported).
+- `<x>_game.dat151.rel` is checked for its `<x>_sounds.dat54.rel` pair.
+- Every audio `<filename>` in content.xml / setup2.xml is checked against the mod's files (wave folders and
+  `.dat` → `.dat151.rel` naming).
+- Hashes inside .rel files are not resolved.
+
+**Acceptance tests (engines 548/0, SWIFT-LINUX; all synthetic, no private mod files):**
+- **A:** the fxdecal regression above.
+- **B:** an engine-sound mod: unpacked pack → dlc.rpf, dependencies found, missing amp.dat10 reported, audio archive
+  placed, audio_rel.rpf flagged, readme left out, package re-read with the OPEN header.
+- **C:** a vehicle mod:
+  - a model in vehicles.rpf is "Cannot be verified" without the game file index and "Compatible" with it;
+  - the Enhanced model is unsupported;
+  - a texture over the limit is "after optimization", and the package isn't valid until it is optimised;
+  - handling.meta is placed and carcols.meta is manual; with the index, carcols.meta is placed;
+  - overall: "Partially compatible".
+- **D:** a nested path into the game's own DLC pack is unsupported (not mistaken for a new pack); an add-on
+  dlc.rpf with a nested vehicles.rpf and a NONE header is fixed on a copy, same size, original unchanged.
+- **E:** tampered contents and a wrong top folder are caught; a download with nothing installable is "Cannot be
+  verified", never "Compatible".
+- **F:** a data-file mod is Compatible and packaged at the documented path; no status claims in-game results; an
+  .oiv goes into the mod's folder as it is and is "Partially compatible" when the port leaves operations out.
+
+**Format matrix for the Black Port target (what YTD Studio does, as of this session).**
+
+| Format | Analyse | Optimise | Black Port placement / check |
+|---|---|---|---|
+| YTD (and embedded textures in YDR/YDD/YFT/YPT) | textures, formats, mips, alpha, declared memory | mip drop (lossless), filtered resample + re-encode, generated mip chains, per-file limit | game path; 16 MB inside archives; per-file graphics limit; Legacy/Enhanced version |
+| YFT/YDR/YDD | RSC7 header, version, embedded textures | embedded textures only (geometry never) | game path; version 162/165 vs 171/159 Enhanced |
+| YPT | particle textures | textures only | game path; archive-within-archive |
+| RPF (OPEN/NONE, nested) | tables, nested archives, versions | rebuild with reduced resources; NONE → OPEN; RPF7 → 7FPR | x64/audio/sfx whole archives; add-on dlc.rpf |
+| Unpacked DLC pack folder | setup2/content.xml | packed into dlc.rpf (OPEN) | update/x64/dlcpacks/<pack>/dlc.rpf |
+| OIV | assembly, operations, conflicts | content optimised | placed as-is; operations the port leaves out listed |
+| AWC | streams, codec, chunks, encrypted/console | PCM → GTA ADPCM, safe resample (Session 13) | structure check |
+| REL (dat151/dat54/dat10) | type/length; content.xml references; game/sounds pair | never modified | dependency check; audio_rel.rpf "Cannot be verified" |
+| META/XML/DAT | parse, references | never modified | game path, or manual when ambiguous |
+| ASI/INI | PE analysis | never modified | top of the mod folder; "Cannot be verified" |
+| DLL (.NET/RPH) | PE/CLR analysis | never | Unsupported by Black Port |
+| YBN/YNV/YCD/YMAP/YTYP | headers / meta | never modified | game path |
+
+**Not done / limits.** No in-game or on-device run. The port's per-file limit is learned from its messages, never
+assumed. Packaging a mod that ships both an unpacked pack folder and the same dlc.rpf keeps the dlc.rpf and reports
+the conflict. The SwiftUI changes (Black Port screen: per-file limit row, texture before → after list, install
+package section) can only be compiled on the macOS CI.
 
 ## Session 15 — texture codec: decode → filter → encode, generated mip chains, reconstruction
 
@@ -597,6 +732,15 @@ mipmaps, loose DDS or model-embedded textures, so the repacked OIV came out the 
 - No real AWC, real embedded-texture YDR/YFT, or the user's `_ios_car_textures.rpf` were available.
 
 ## Exact next task
+00000. Blood of the Fallen "needs 99 MB": open **Black Port runtime** and import the original OIV.
+       - Tap Optimise (Balanced) and install the export.
+       - When the game refuses fxdecal.ytd, paste the message (or a screenshot) under Game testing feedback and tap
+         "Re-optimise only the files the log blames". This records the refusal: the per-file limit becomes half the
+         refused figure, calibrated against that export.
+       - Install the new export. Repeat if the port names a new, smaller figure; each refusal halves the target.
+       - Share the "Every texture, before → after" list and the port's last message.
+       - Then tap "Check & package … for the Mods folder", save the package to Files and move its folder into
+         GTA V Port › Mods. Report every file whose status the port contradicts.
 0000. Gun sounds: in Settings ▸ Processing ▸ Audio choose **High** (ADPCM, rates kept).
       - Optimise the gun-sound mod and put the export in the port's Mods folder. Fire each weapon.
       - If a sound is silent or the log shows an audio error, open Mod Lab ▸ Weapon Audio Inspector on the
